@@ -368,6 +368,38 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     });
   });
 
+  it('does not take a moved file\'s lineage from a same-content file the merge keeps in place', async () => {
+    // tools/new.txt has the same bytes as Nia's lib/new.txt and stays put; Ola's mode change makes it the newer record.
+    const s = scratch();
+    const text = 'nia one\nnia two\nnia three\n';
+    mkdirSync(join(dir, 'merge', 'lib'));
+    mkdirSync(join(dir, 'merge', 'tools'));
+    s.g(1, 'Alice', 'mv', 'a.txt', 'lib/x.txt');
+    s.put('tools/new.txt', text);
+    s.g(1, 'Alice', 'add', 'tools/new.txt');
+    s.g(1, 'Alice', 'commit', '-qm', 'lib/x.txt and tools/new.txt');
+    s.g(1, 'Alice', 'branch', 'side');
+    s.g(2, 'Carol', 'mv', 'lib', 'src');
+    s.g(2, 'Carol', 'commit', '-qm', 'rename lib to src');
+    s.g(3, 'Nia', 'checkout', '-q', 'side');
+    s.put('lib/new.txt', text);
+    s.g(3, 'Nia', 'add', 'lib/new.txt');
+    s.g(3, 'Nia', 'commit', '-qm', 'add lib/new.txt');
+    s.g(4, 'Ola', 'checkout', '-q', 'main');
+    s.g(4, 'Ola', 'update-index', '--chmod=+x', 'tools/new.txt');
+    s.g(4, 'Ola', 'commit', '-qm', 'make tools/new.txt executable');
+    s.g(5, 'Mel', '-c', 'merge.directoryRenames=true', 'merge', '-q', '--no-ff', '--no-edit', 'side');
+    expect(readFileSync(join(dir, 'merge', 'src', 'new.txt'), 'utf8')).toBe(text);
+    expect(await s.mined()).toEqual({
+      rows: [
+        ['src/new.txt', 'Nia', 1, 1, 0, 3, 0],
+        ['src/x.txt', 'Alice', 1, 2, 1, 3, 0], ['src/x.txt', 'Carol', 0, 1, 2, 0, 0],
+        ['tools/new.txt', 'Alice', 1, 1, 1, 3, 0], ['tools/new.txt', 'Ola', 0, 1, 1, 0, 0],
+      ],
+      stats: { commits: 5, authors: 4 },
+    });
+  });
+
   it('keeps the lineage of a file a merge moved by directory-rename detection', async () => {
     // Carol renames lib/ to src/ on main while Nia adds lib/new.txt on a branch; the merge puts it at src/new.txt. Cat's
     // copy with the same bytes, on a branch merged later, is listed before that merge but is not one of its parents' files.

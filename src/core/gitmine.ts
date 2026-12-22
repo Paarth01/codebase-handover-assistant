@@ -156,10 +156,13 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
   };
   /**
    * For a path no parent had, a move the merge made (git's directory-rename detection keeps the file name): the lineage
-   * of a file with that name and blob in another parent, not one the merge still has (`taken`, which the pick joins).
+   * of a file with that name and blob in another parent that the merge does not keep in place. `taken` holds the paths
+   * the merge changed and the sources already picked (the pick joins it); `removed`, the paths its diff deletes or
+   * renames away. Any other path keeps the first parent's file, so a candidate whose lineage that is stayed put.
    * Candidates sharing a longer path tail come first, then the most recently changed, and only they are walked.
    */
-  const movedFrom = (path: string, blob: string | undefined, parents: (number | undefined)[], taken: Set<string>): Lineage | undefined => {
+  const movedFrom = (path: string, blob: string | undefined, parents: (number | undefined)[], taken: Set<string>,
+    removed: Set<string>): Lineage | undefined => {
     if (!present(blob)) return undefined;
     const segments = path.split('/').reverse();
     const tail = (q: string) => {
@@ -172,7 +175,7 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
       .filter(([, n]) => n > 0).sort((x, y) => y[1] - x[1] || y[2] - x[2]);
     for (const [q] of ranked) {
       const e = parents.slice(1).map((p) => live(q, p)).find((e) => e?.[1] === blob);
-      if (e) {
+      if (e && (removed.has(q) || live(q, parents[0])?.[0] !== e[0])) {
         taken.add(q);
         return e[0];
       }
@@ -208,8 +211,9 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
       }
       // Deepest first, so nested files of a moved directory each take their own source.
       const taken = new Set(c.changes.filter((f) => c.status.get(f.path) !== 'D').map((f) => f.path));
+      const removed = new Set([...gone, ...c.changes.filter((f) => c.status.get(f.path) === 'D').map((f) => f.path)]);
       moves.sort(([a], [b]) => b.split('/').length - a.split('/').length);
-      for (const [path, blob] of moves) set.push([path, movedFrom(path, blob, parents, taken) ?? new Map<string, Share>(), blob]);
+      for (const [path, blob] of moves) set.push([path, movedFrom(path, blob, parents, taken, removed) ?? new Map<string, Share>(), blob]);
       for (const path of gone) record(path, i, null, undefined);
       for (const [path, l, blob] of set) record(path, i, l, blob);
       continue;
