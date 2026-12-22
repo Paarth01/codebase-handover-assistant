@@ -124,6 +124,15 @@ describe('snapshot rows (FR-08, DD-15, DD-17)', () => {
     expect(count('SELECT count(*) AS n FROM repos')).toBe(1);
   });
 
+  it('refuses a snapshot of another repository, even at the same SHA (one file per repository, 04 section 4)', () => {
+    const a = upsertSnapshot(db, SNAP);
+    for (const s of [{ ...SNAP, repo_root: '/fork' }, { ...SNAP, repo_root: '/other', sha: 'b'.repeat(40) }]) {
+      expect(() => upsertSnapshot(db, s)).toThrow(expect.objectContaining({ kind: 'invalid', code: 'repo_mismatch' }));
+    }
+    expect(upsertSnapshot(db, { ...SNAP, sha: 'c'.repeat(40) }).id).not.toBe(a.id); // same repository, another SHA
+    expect(count('SELECT count(*) AS n FROM repos')).toBe(2);
+  });
+
   it('picks the newest ready snapshot matching the embedding settings (DD-15)', () => {
     const a = upsertSnapshot(db, SNAP);
     const b = upsertSnapshot(db, { ...SNAP, sha: 'b'.repeat(40) });

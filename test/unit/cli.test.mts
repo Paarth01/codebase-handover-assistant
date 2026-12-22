@@ -94,6 +94,14 @@ describe('cha index: a valid run creates the snapshot row (FR-01, FR-08, CHA-12)
     expect(rows()).toEqual(before);
   });
 
+  it('refuses to index another repository into the same database file, adding no row (04 section 4)', async () => {
+    await index();
+    expect(await run(['index', '--repo', resolve('.fixtures/history'), '--sha', 'af0eade17a4cfabd51b19075c25cc8045a2dda68',
+      '--visibility', 'public', '--db', db, '--json'], ENV)).toBe(2);
+    expect(JSON.parse(out)).toMatchObject({ error: { kind: 'invalid', code: 'repo_mismatch' } });
+    expect(rows()).toEqual([expect.objectContaining({ repo_root: CONTENT })]);
+  });
+
   it('allows a private repository on the declared paid tier (TC-74 d)', async () => {
     expect(await index(['--visibility', 'private'], { CHA_GEMINI_TIER: 'paid' })).toBe(1);
     expect(rows()).toEqual([expect.objectContaining({ visibility: 'private', error: 'cassette_miss' })]);
@@ -210,5 +218,13 @@ describe('CLI contract (FR-32, 04 section 5.4)', () => {
     expect(err).toContain('evil');
     expect(err).not.toContain('\u001b');
     expect(JSON.parse(out)).toMatchObject({ error: { kind: 'invalid', code: 'bad_argument' } });
+  });
+
+  it('--json is read as parseArgs reads it: after -- it is the question, not the option', async () => {
+    expect(await run(['ask', '--retrieve-only', '--db', db, '--', '--json'], ENV)).toBe(2);
+    expect(out).toBe('');
+    expect(err).toContain('not indexed');
+    expect(await run(['ask', '--retrieve-only', '--json', '--db', db, '--', 'q'], ENV)).toBe(2);
+    expect(JSON.parse(out)).toMatchObject({ error: { kind: 'not_found', code: 'not_indexed' } });
   });
 });

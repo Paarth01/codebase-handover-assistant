@@ -264,12 +264,18 @@ export function getSnapshot(db: Database, id: number): RepoRow {
 /**
  * Creates or reuses the snapshot row on its unique key (04 section 3.4.1 step 3, FR-08). A `ready` row is
  * returned unchanged; any other row goes back to `indexing` with its error cleared, so a re-run resumes.
- * The first snapshot's visibility binds every later one in the file (DD-17). module_root is not in the key, but
+ * The first snapshot binds the file to its repository (one file per repository, 04 section 4; repo_root is what
+ * 3.13.1's repoKey hashes) and its visibility binds every later one (DD-17). module_root is not in the key, but
  * files.module was derived from it, so a re-run with another module root is refused rather than silently ignored.
  */
 export function upsertSnapshot(db: Database, s: NewSnapshot, now = Date.now()): RepoRow {
   return tx(db, () => {
-    const first = db.prepare('SELECT visibility FROM repos ORDER BY id LIMIT 1').get() as { visibility: Visibility } | undefined;
+    const first = db.prepare('SELECT repo_root, visibility FROM repos ORDER BY id LIMIT 1').get() as
+      Pick<RepoRow, 'repo_root' | 'visibility'> | undefined;
+    if (first && first.repo_root !== s.repo_root) {
+      throw new ChaError('invalid', 'repo_mismatch',
+        `This database file belongs to the repository at ${first.repo_root}: index ${s.repo_root} into another --db file.`);
+    }
     if (first && first.visibility !== s.visibility) {
       throw new ChaError('invalid', 'visibility_mismatch',
         `This repository was first indexed as ${first.visibility}; purge it to change the visibility (DD-17).`);

@@ -3,19 +3,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, join } from 'node:path';
+// The planted secrets come from the W0 spike generator, so the fixture and TC-139 share one set of values. It is a
+// dependency-free module imported with its .ts extension, so plain `node` loads it too (rewriteRelativeImportExtensions).
+import { spikeSecretSamples } from '../../src/core/secret-samples.ts';
 
 export const FIXTURES_DIR = join(process.cwd(), '.fixtures');
-
-// The planted secrets come from the W0 spike generator, so the fixture and TC-139 share one set of values.
-// ponytail: plain `node` cannot load src/*.ts (extensionless imports, parameter properties), so a direct run reads
-// the tsc output in out/, which pretest:ext and CI's extension job compile just before. Running the builder from
-// out/ (`node out/test/fixtures/build.mjs`) would drop this branch.
-const direct = process.argv[1]?.endsWith('build.mts') ?? false;
-const { spikeSecretSamples } = (direct
-  ? await import(pathToFileURL(resolve('out/src/core/spikes.js')).href)
-  : await import('../../src/core/spikes.js')) as typeof import('../../src/core/spikes.js');
 
 type Person = readonly [name: string, email: string];
 const AVERY: Person = ['Avery Lane', 'avery@fixture.invalid'];

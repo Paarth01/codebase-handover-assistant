@@ -29,7 +29,8 @@ export class GitError extends Error {
  * GIT_CONFIG_PARAMETERS, ...) are dropped so every call sees only this repository and these settings. CHA's own
  * secrets (CHA_SALT, GEMINI_API_KEY, GOOGLE_*) are dropped too: git and anything it starts never see them (SEC-13, SEC-17).
  * Never compare with the working tree (ADR-009): a worktree diff runs clean filters, which no option disables.
- * The only per-call `-c` keys a caller may add are mailmap.blob and mailmap.file (mining pins the .mailmap, 04 section 3.5).
+ * The only per-call `-c` keys a caller may add are mailmap.blob and mailmap.file (mining pins the .mailmap, 04 section 3.5);
+ * such a call also gets --work-tree=. (the folder it runs in: mining's git directory), so core.worktree cannot add the work tree's .mailmap.
  */
 const NO_DIFF_PROGRAMS = ['--no-ext-diff', '--no-textconv'];
 const READ_ONLY = new Map<string, string[]>([
@@ -79,7 +80,10 @@ function command(cwd: string, args: string[], config: string[] = []): { file: st
   }
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!DROPPED_ENV.test(k)) env[k] = v;
-  const argv = [...GLOBAL_OPTIONS, ...config.flatMap((c) => ['-c', c]), sub!, ...flags, ...rest];
+  // git reads `<work tree>/.mailmap` before mailmap.blob, and core.worktree brings a work tree back even inside the
+  // git directory, so a call that pins the mailmap makes its own folder the work tree.
+  const pin = config.length > 0 ? ['--work-tree=.'] : [];
+  const argv = [...GLOBAL_OPTIONS, ...pin, ...config.flatMap((c) => ['-c', c]), sub!, ...flags, ...rest];
   return { file: gitPath, argv, env: { ...env, ...HARDENED_ENV } };
 }
 
@@ -125,7 +129,11 @@ export function blobReader(cwd: string): { read(sha: string, path: string): Prom
   const child = spawn(file, argv, { cwd, env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
   const waiting: { name: string; resolve: (b: Buffer) => void; reject: (e: Error) => void }[] = [];
   let pending = Buffer.alloc(0);
-  const failAll = (e: Error) => { for (const w of waiting.splice(0)) w.reject(e); };
+  let failure: Error | undefined; // once git has failed or stopped, every later read rejects with the first cause
+  const failAll = (e: Error) => {
+    failure ??= e;
+    for (const w of waiting.splice(0)) w.reject(failure);
+  };
   child.on('error', failAll);
   child.stdin.on('error', failAll);
   child.on('close', (code) => failAll(new GitError('git cat-file --batch stopped', code)));
@@ -154,6 +162,7 @@ export function blobReader(cwd: string): { read(sha: string, path: string): Prom
     read(sha, path) {
       // The request line is "<sha>:<path>\n": a newline or NUL in the path would split or end it.
       if (!isFullSha(sha) || path === '' || /[\n\r\0]/.test(path)) return Promise.reject(new Error(`Unreadable object name for ${JSON.stringify(path)}`));
+      if (failure) return Promise.reject(failure); // a write to the closed pipe would never be answered
       const name = `${sha}:${path}`;
       return new Promise((res, rej) => {
         waiting.push({ name, resolve: res, reject: rej });
@@ -167,7 +176,8 @@ export function blobReader(cwd: string): { read(sha: string, path: string): Prom
 /** The work tree's top folder for a directory inside it (SEC-06: an existing directory inside a git work tree). */
 export async function repoRoot(dir: string): Promise<string> {
   try {
-    return resolve((await git(dir, ['rev-parse', '--show-toplevel'])).toString('utf8').trim());
+    // Only git's newline goes: a folder name may end in whitespace.
+    return resolve((await git(dir, ['rev-parse', '--show-toplevel'])).toString('utf8').replace(/\n$/, ''));
   } catch (e) {
     if (e instanceof GitError) throw new ChaError('invalid', 'bad_repo', `${dir} is not inside a git work tree (${e.message}).`);
     throw e;

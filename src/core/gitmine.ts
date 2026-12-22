@@ -8,11 +8,12 @@ import { keptPaths, replaceAuthorship, type AuthorRow, type AuthorshipRow, type 
 // FR-10's command, oldest commit first; git.ts adds --no-ext-diff and --no-textconv after `log`. --root and
 // --encoding=UTF-8 override log.showRoot=false (which drops the root commit's numstat) and i18n.logOutputEncoding
 // (which re-encodes names), so the user's git configuration cannot change the result (checked on git 2.43, W1).
-const LOG = ['log', '--use-mailmap', '--no-merges', '--find-renames', '--numstat', '-z', '--reverse', '--root', '--encoding=UTF-8',
-  '--format=%x1e%H%x00%at%x00%aN%x00%aE'];
+// --raw adds each file's status, which tells a new file (A) from an edit; numstat alone cannot.
+const LOG = ['log', '--use-mailmap', '--no-merges', '--find-renames', '--raw', '--numstat', '-z', '--reverse', '--root',
+  '--encoding=UTF-8', '--format=%x1e%H%x00%at%x00%aN%x00%aE'];
 
 interface Change { path: string; from: string | undefined; added: number; deleted: number }
-interface Commit { timeMs: number; name: string; email: string; changes: Change[] }
+interface Commit { timeMs: number; name: string; email: string; changes: Change[]; created: Set<string> }
 
 const truncated = () => new Error('git log output ended inside a record');
 
@@ -33,8 +34,9 @@ async function* fields(chunks: AsyncIterable<Buffer>): AsyncGenerator<string> {
 
 /**
  * Commits from `git log -z --numstat` with the LOG format; layout checked on fixtures with git 2.43 (W1):
- * "\x1e<sha>\0<at>\0<aN>\0<aE>\0", then, if files changed, "\n" and per file "<added>\t<deleted>\t<path>\0",
- * or "<added>\t<deleted>\t\0<old path>\0<new path>\0" for a rename. Binary files show "-" for both counts.
+ * "\x1e<sha>\0<at>\0<aN>\0<aE>\0", then, if files changed, "\n", per file the --raw record
+ * ":<mode> <mode> <oid> <oid> <status>\0<path>\0" (status R<score> has "<old path>\0<new path>\0"), and then per file
+ * "<added>\t<deleted>\t<path>\0", or "<added>\t<deleted>\t\0<old path>\0<new path>\0" for a rename. Binary files show "-" for both counts.
  * An empty commit is its header alone. Header values and rename paths are taken by position, so no name or
  * path can break the parse. Errors never quote a field: an e-mail must not reach a log (SEC-13).
  */
@@ -51,7 +53,15 @@ async function* commits(chunks: AsyncIterable<Buffer>): AsyncGenerator<Commit> {
       if (commit) yield commit;
       const at = await next();
       if (!isFullSha(field.slice(1)) || !/^\d+$/.test(at)) throw new Error('Unexpected git log header');
-      commit = { timeMs: Number(at) * 1000, name: await next(), email: await next(), changes: [] };
+      commit = { timeMs: Number(at) * 1000, name: await next(), email: await next(), changes: [], created: new Set() };
+      continue;
+    }
+    const raw = /^\n?:\d+ \d+ [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/.exec(field);
+    if (raw) {
+      if (!commit) throw new Error('Unexpected git log record');
+      const path = await next();
+      if (raw[1] === 'A') commit.created.add(path);
+      else if (raw[1] === 'R' || raw[1] === 'C') await next(); // the numstat record carries the rename
       continue;
     }
     const m = /^\n?(\d+|-)\t(\d+|-)\t(.*)$/s.exec(field);
@@ -79,13 +89,14 @@ export interface History { commits: number; authors: AuthorRow[]; rows: Authorsh
  * keyed by the salt (SEC-13); the raw address is never kept. FA is the author of the commit in which a
  * lineage first appears; DL their commits to it; AC the other non-bot authors' commits (FR-11). Bot rows are
  * kept, so they can be listed as excluded identities.
- * ponytail: numstat cannot tell a deleted file from an emptied one, so a path deleted and later re-added
- * continues its old lineage (and its creator). Add `--raw` and read the D status if that matters.
+ * ponytail: the --raw status is read only for A, so a path deleted and later re-added continues its old lineage
+ * (and its creator). End the lineage on status D if that matters.
  */
 export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botPatterns: string[], signal?: AbortSignal): Promise<History> {
   if (salt === '') throw new ChaError('invalid', 'bad_setting', 'The author-hash salt is empty; author e-mails are never hashed without a key (SEC-13).');
   const authors = new Map<string, AuthorRow>();
   const lineage = new Map<string, Lineage>(); // current path -> its history; a rename moves the entry
+  const renamedAway = new Map<string, Lineage>(); // a path renamed away -> the history that moved with it
   let count = 0;
   for await (const c of commits(log)) {
     if (signal?.aborted) throw new ChaError('cancelled', 'cancelled', 'Indexing was cancelled.');
@@ -113,9 +124,16 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
     const renames = c.changes.filter((f) => f.from !== undefined);
     const moved = renames.map((f) => lineage.get(f.from!));
     for (const f of renames) lineage.delete(f.from!);
-    renames.forEach((f, i) => lineage.set(f.path, moved[i] ?? start()));
+    renames.forEach((f, i) => {
+      const l = moved[i] ?? start();
+      lineage.set(f.path, l);
+      renamedAway.set(f.from!, l);
+    });
     for (const f of c.changes) {
-      let l = lineage.get(f.path);
+      // An edit to a path renamed away comes from a branch that forked before the rename, and a merge carries it into
+      // the renamed file, so it counts there; a new file (status A) at that path starts its own lineage.
+      // ponytail: such a branch edit listed after the old path was re-created counts for the new file; walk the merges if that matters.
+      let l = lineage.get(f.path) ?? (c.created.has(f.path) ? undefined : renamedAway.get(f.path));
       if (!l) lineage.set(f.path, (l = start()));
       const s = l.get(hash) ?? { created_file: 0, changes: 0, lines_added: 0, lines_deleted: 0, last_change_at: c.timeMs };
       if (born.has(l)) s.created_file = 1;
@@ -153,17 +171,18 @@ export interface MineContext {
  * Runs after the inventory: only files at the SHA without a skip reason keep authorship (FR-02), whether
  * or not they lie under the index prefix.
  * The .mailmap is the one at the SHA (FR-01, NFR-04): in a work tree git reads `<work tree>/.mailmap` first, so
- * the log runs inside the git directory (no work tree), with mailmap.blob pinned to `<sha>:.mailmap` and
- * mailmap.file emptied (a user's global mailmap.file would otherwise apply). git.ts's binary check ran
- * against the work tree for the rev-parse just before. Checked on git 2.43 (W1).
- * ponytail: a repository whose config sets core.worktree (old-style submodule) still has its work-tree .mailmap
- * read, and a user setting safe.bareRepository=explicit makes git 2.43 refuse to run inside the git directory
- * (later git may exempt .git folders: not checked); parse the .mailmap blob in CHA if either matters.
+ * the log runs inside the git directory, which git.ts makes the work tree for this call (--work-tree=., so a core.worktree
+ * setting cannot bring the work tree back), with mailmap.blob pinned to `<sha>:.mailmap` and mailmap.file emptied
+ * (a user's global mailmap.file would otherwise apply). git.ts's binary check ran against the work tree for the
+ * rev-parse just before. Checked on git 2.43 (W1; the core.worktree case in gitmine.test.mts).
+ * ponytail: a .mailmap put by hand inside the git directory is still read, and a user setting
+ * safe.bareRepository=explicit makes git 2.43 refuse to run inside the git directory (later git may exempt .git
+ * folders: not checked); parse the .mailmap blob in CHA if either matters.
  */
 export async function mine(ctx: MineContext): Promise<void> {
   const { db, snapshot } = ctx;
   if (!isFullSha(snapshot.sha)) throw new ChaError('invalid', 'bad_sha', 'Expected a full hexadecimal commit SHA.');
-  const gitDir = (await git(ctx.root, ['rev-parse', '--absolute-git-dir'])).toString('utf8').trim();
+  const gitDir = (await git(ctx.root, ['rev-parse', '--absolute-git-dir'])).toString('utf8').replace(/\n$/, '');
   const log = gitStream(gitDir, [...LOG, snapshot.sha, '--'], [`mailmap.blob=${snapshot.sha}:.mailmap`, 'mailmap.file=']);
   const history = await mineHistory(log, ctx.salt, ctx.config.botPatterns, ctx.signal);
   const kept = new Set(keptPaths(db, snapshot.id));

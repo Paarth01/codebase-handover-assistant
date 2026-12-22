@@ -271,10 +271,17 @@ function report(e: unknown, json: boolean): number {
   return exitCode(err);
 }
 
+/**
+ * --json as parseArgs reads it (after `--` it is a positional), so errors from a strict parse can still be JSON.
+ * Strict parsing never takes `--json` as another option's value, so on success this equals values.json.
+ */
+const wantsJson = (args: string[]) => parseArgs({ args, strict: false, allowPositionals: true, tokens: true })
+  .tokens.some((t) => t.kind === 'option' && t.name === 'json');
+
 /** The CLI in-process (06 level C): returns the exit code instead of exiting. */
 export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env, wasm = BUNDLE_WASM): Promise<number> {
   const [command, ...rest] = argv;
-  const json = rest.includes('--json');
+  const json = wantsJson(rest);
   try {
     if (command === 'index') {
       printSnapshot(await indexCommand(rest, env, wasm), json);

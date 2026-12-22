@@ -189,6 +189,20 @@ describe('timeout and retries (NFR-11)', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it.each(['', '<html>Service Unavailable</html>'])('keeps the HTTP status of an error whose JSON-typed body does not parse: %j', async (body) => {
+    const broken = (status: number) => () => new Response(body, { status, headers: { 'content-type': 'application/json' } });
+    use('live', KEY);
+    stubFetch(broken(503), generated('{}'));
+    expect(await generateJson('p', SCHEMA)).toMatchObject({ attempts: 2 });
+    calls = [];
+    stubFetch(broken(503), embedded);
+    expect(await embed(['a'])).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    calls = [];
+    stubFetch(broken(400));
+    await expect(generateJson('p', SCHEMA)).rejects.toThrow(/after 1 attempt\(s\): HTTP 400/);
+  });
+
   it('cancellation stops at once: no request when already aborted, no retry when aborted in flight', async () => {
     stubFetch('hang');
     use('live', KEY);

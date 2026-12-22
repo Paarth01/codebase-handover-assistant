@@ -1,5 +1,6 @@
 import * as cp from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { blobReader, commitTimeMs, findGit, git, GitError, gitStream, lsTree, repoRoot, resolveCommit } from '../../src/core/git.js';
@@ -176,6 +177,27 @@ describe('git queries for the snapshot and the inventory (CHA-12, CHA-13)', () =
     await expect(reader.read('HEAD', 'README.md')).rejects.toThrow(/Unreadable/);
     expect((await reader.read(HISTORY_HEAD, 'README.md')).toString()).toMatch(/^# Fixture repository\n/);
     reader.close();
+  });
+
+  it('blob reader rejects reads once git cat-file has stopped, instead of waiting forever', async () => {
+    const reader = blobReader(HISTORY);
+    expect((await reader.read(HISTORY_HEAD, 'README.md')).length).toBeGreaterThan(0);
+    const child = vi.mocked(cp.spawn).mock.results.at(-1)?.value as cp.ChildProcess;
+    await new Promise((done) => { child.once('close', done); child.kill(); }); // git exits between two reads
+    const waiting = new Promise((done) => setTimeout(done, 2_000, 'still waiting').unref());
+    await expect(Promise.race([reader.read(HISTORY_HEAD, 'README.md'), waiting])).rejects.toBeInstanceOf(GitError);
+  });
+
+  it('keeps trailing whitespace of the top folder name: only git\'s newline is removed', async () => {
+    // U+00A0 can end a folder name on Windows too, and String.prototype.trim removes it.
+    const repo = join(realpathSync.native(mkdtempSync(join(tmpdir(), 'cha-git-'))), 'repo\u00a0');
+    try {
+      mkdirSync(repo);
+      cp.execFileSync('git', ['init', '-q', repo]);
+      expect(await repoRoot(repo)).toBe(repo);
+    } finally {
+      rmSync(dirname(repo), { recursive: true, force: true });
+    }
   });
 
   it('streams git log, fails on a git error, and stops git when the reader stops early', async () => {

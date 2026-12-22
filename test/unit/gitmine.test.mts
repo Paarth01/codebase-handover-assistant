@@ -1,6 +1,6 @@
 import * as cp from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -109,8 +109,8 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     await mine(ctx);
     const calls = vi.mocked(cp.spawn).mock.calls as unknown as [string, string[], { cwd: string }][];
     expect(calls.map(([, argv]) => argv.slice(4))).toEqual([[
-      '-c', `mailmap.blob=${HEAD}:.mailmap`, '-c', 'mailmap.file=',
-      'log', '--no-ext-diff', '--no-textconv', '--use-mailmap', '--no-merges', '--find-renames', '--numstat', '-z', '--reverse',
+      '--work-tree=.', '-c', `mailmap.blob=${HEAD}:.mailmap`, '-c', 'mailmap.file=',
+      'log', '--no-ext-diff', '--no-textconv', '--use-mailmap', '--no-merges', '--find-renames', '--raw', '--numstat', '-z', '--reverse',
       '--root', '--encoding=UTF-8', '--format=%x1e%H%x00%at%x00%aN%x00%aE', HEAD, '--',
     ]]);
     expect(resolve(calls[0]![2].cwd)).toBe(join(HISTORY, '.git'));
@@ -132,6 +132,60 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     git('config', 'i18n.logOutputEncoding', 'UTF-16LE'); // NUL bytes in every field
     await mine({ ...ctx, root: copy });
     expect({ shares: shares(), authors: authors() }).toEqual(expected);
+  });
+
+  it('takes the .mailmap at the SHA when the repository config sets core.worktree (FR-01, NFR-04)', async () => {
+    await mine(ctx);
+    const expected = { shares: shares(), authors: authors() };
+    const copy = join(dir, 'history');
+    cpSync(HISTORY, copy, { recursive: true });
+    writeFileSync(join(copy, '.mailmap'), 'Zed <blake@fixture.invalid>\n'); // uncommitted
+    cp.execFileSync('git', ['-C', copy, 'config', 'core.worktree', copy]);
+    // Positive control: inside the git directory, with the blob pinned, plain git still reads the work tree's file.
+    const pinned = ['-c', `mailmap.blob=${HEAD}:.mailmap`, '-c', 'mailmap.file=', 'log', '--use-mailmap', '--format=%aN', HEAD];
+    expect(cp.execFileSync('git', pinned, { cwd: join(copy, '.git'), encoding: 'utf8' })).toContain('Zed');
+    await mine({ ...ctx, root: copy });
+    expect({ shares: shares(), authors: authors() }).toEqual(expected);
+  });
+
+  it('keeps a parallel branch\'s edit to a renamed file with the file it became, and a re-created old path apart', async () => {
+    const repo = join(dir, 'merge');
+    mkdirSync(repo);
+    writeFileSync(join(dir, 'empty.gitconfig'), '');
+    const g = (n: number, who: string, ...args: string[]) => {
+      const [email, date] = [`${who.toLowerCase()}@fixture.invalid`, `2026-01-0${n}T09:00:00Z`];
+      return cp.execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8', env: {
+        ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(dir, 'empty.gitconfig'), GIT_AUTHOR_NAME: who,
+        GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: date, GIT_COMMITTER_NAME: who, GIT_COMMITTER_EMAIL: email, GIT_COMMITTER_DATE: date,
+      } });
+    };
+    g(1, 'Alice', 'init', '-q', '-b', 'main');
+    writeFileSync(join(repo, 'a.txt'), 'one\ntwo\nthree\n');
+    g(1, 'Alice', 'add', 'a.txt');
+    g(1, 'Alice', 'commit', '-qm', 'create a.txt');
+    g(1, 'Alice', 'branch', 'side');
+    g(2, 'Carol', 'mv', 'a.txt', 'b.txt');
+    g(2, 'Carol', 'commit', '-qm', 'rename a.txt to b.txt');
+    g(3, 'Bob', 'checkout', '-q', 'side');
+    writeFileSync(join(repo, 'a.txt'), 'one\ntwo\nTHREE\n');
+    g(3, 'Bob', 'commit', '-qam', 'edit a.txt'); // later than the rename, so the log lists it after
+    g(4, 'Carol', 'checkout', '-q', 'main');
+    g(4, 'Carol', 'merge', '-q', '--no-ff', '--no-edit', 'side');
+    expect(readFileSync(join(repo, 'b.txt'), 'utf8')).toBe('one\ntwo\nTHREE\n'); // the clean merge carried Bob's edit
+    writeFileSync(join(repo, 'a.txt'), 'new\n');
+    g(5, 'Dana', 'add', 'a.txt');
+    g(5, 'Dana', 'commit', '-qm', 'a new a.txt'); // linear history: a new file at the old path
+    db.close();
+    db = open(join(dir, 'merge.sqlite'), { create: true }); // one database file per repository
+    const snapshot = upsertSnapshot(db, { ...SNAPSHOT, repo_root: repo, sha: g(5, 'Dana', 'rev-parse', 'HEAD').trim() });
+    await inventory({ db, snapshot, root: repo, config: CONFIG, stats: {} });
+    await mine({ ...ctx, db, snapshot, root: repo });
+    expect(shares(snapshot.id).map((r) => [r.path, r.name, r.fa, r.dl, r.ac, r.added, r.deleted])).toEqual([
+      ['a.txt', 'Dana', 1, 1, 0, 1, 0],
+      ['b.txt', 'Alice', 1, 1, 2, 3, 0],
+      ['b.txt', 'Carol', 0, 1, 2, 0, 0],
+      ['b.txt', 'Bob', 0, 1, 2, 1, 1],
+    ]);
   });
 
   it('mines files outside the index prefix too, with the rows of a run without one (FR-02, TC-106)', async () => {

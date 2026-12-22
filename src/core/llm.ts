@@ -104,7 +104,9 @@ export async function embed(texts: string[], signal?: AbortSignal): Promise<Floa
 /**
  * A client per model call (no network in the constructor). The SDK is ESM-only, so it loads through import(),
  * which also defers it to the first call. The injected fetch reads the global at call time, so test stubs see
- * every request.
+ * every request. It also relabels an error body that claims JSON but does not parse as text: the SDK calls
+ * response.json() on it before building ApiError (throwErrorIfNotOK, 3.12.0), and the SyntaxError would hide
+ * the HTTP status that retryable() needs.
  */
 async function gemini() {
   const { GoogleGenAI } = await import('@google/genai');
@@ -115,7 +117,12 @@ async function gemini() {
       baseUrl: GEMINI_API,
       timeout: limits.timeoutMs, // per attempt; the SDK combines it with config.abortSignal
       retryOptions: { attempts: 1 }, // no SDK retries: withRetries owns all of them, 4 attempts in total (NFR-11)
-      fetch: (url, init) => globalThis.fetch(url, init),
+      fetch: async (url, init) => {
+        const res = await globalThis.fetch(url, init);
+        if (res.ok || !res.headers.get('content-type')?.includes('application/json')) return res;
+        const text = await res.text();
+        try { JSON.parse(text); return new Response(text, res); } catch { return new Response(text, { status: res.status, statusText: res.statusText }); }
+      },
     },
   });
 }

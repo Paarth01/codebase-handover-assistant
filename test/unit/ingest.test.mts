@@ -44,9 +44,9 @@ afterEach(async () => {
 const all = <T,>(sql: string, ...params: (string | number)[]) => db.prepare(sql).all(...params) as T[];
 const span = (kind: Span['kind'], symbol: string | null, start: number, end: number): Span => ({ kind, symbol, start, end });
 
-function snapshot(indexPrefix = ''): RepoRow {
+function snapshot(indexPrefix = '', repo_root = CONTENT, sha = P): RepoRow {
   return upsertSnapshot(db, {
-    repo_root: CONTENT, sha: P, commit_time_ms: Date.UTC(2026, 0, 2, 9), visibility: 'public', embed_model: 'fixture-embed',
+    repo_root, sha, commit_time_ms: Date.UTC(2026, 0, 2, 9), visibility: 'public', embed_model: 'fixture-embed',
     embed_dim: 768, embed_prefix_version: 'none', grammar_versions: '{}', module_root: '', index_prefix: indexPrefix,
   });
 }
@@ -369,7 +369,7 @@ describe('chunk stage on the content fixture (TC-04, TC-06, FR-03, FR-05)', () =
     writeFileSync(join(repo, 'Log.java'), 'class Log {\n  String m = "[REDACTED:email] stays";\n  String to = "ops@corp.invalid";\n}\n');
     git('add', '-A');
     git('commit', '-q', '-m', 'one file');
-    const snap = upsertSnapshot(db, { ...snapshot(), sha: git('rev-parse', 'HEAD').trim(), repo_root: repo });
+    const snap = snapshot('', repo, git('rev-parse', 'HEAD').trim()); // a fresh file: one repository per database
     const ctx: StageContext = { db, snapshot: snap, root: repo, config: DEFAULTS, stats: {} };
     await chunkFiles(ctx, await inventory(ctx), WASM);
     expect(all('SELECT start_line, end_line, redactions FROM chunks WHERE repo_id = ?', snap.id)).toEqual([{ start_line: 1, end_line: 4, redactions: 1 }]);
