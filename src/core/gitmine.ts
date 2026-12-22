@@ -1,5 +1,6 @@
 // Git history mining (04 section 3.5; FR-10, FR-11, SEC-13): authors and per-file authorship at the pinned SHA.
 // DOA and truck factor are analysis.ts (CHA-22, CHA-23); this module only records their inputs.
+import { isUtf8 } from 'node:buffer';
 import { createHmac } from 'node:crypto';
 import { ChaError, isFullSha, wildcardMatch, type Config } from './config';
 import { git, gitStream } from './git';
@@ -27,20 +28,27 @@ interface Commit {
 
 const truncated = () => new Error('git log output ended inside a record');
 
-/** The stream's NUL-terminated fields, each decoded once complete (a UTF-8 character can span two chunks). */
+/**
+ * The stream's NUL-terminated fields as Latin-1 strings, one character per byte, so a file name that is not UTF-8 keeps
+ * its bytes and cannot collide with another (UTF-8 decoding turns every invalid byte into U+FFFD). `text` decodes a
+ * name or e-mail; mineHistory decodes paths on output.
+ */
 async function* fields(chunks: AsyncIterable<Buffer>): AsyncGenerator<string> {
   let rest = Buffer.alloc(0);
   for await (const chunk of chunks) {
     const buf = Buffer.concat([rest, chunk]);
     let start = 0;
     for (let nul = buf.indexOf(0); nul >= 0; nul = buf.indexOf(0, start)) {
-      yield buf.toString('utf8', start, nul);
+      yield buf.toString('latin1', start, nul);
       start = nul + 1;
     }
     rest = buf.subarray(start);
   }
   if (rest.length > 0) throw truncated();
 }
+
+/** A field's bytes as UTF-8 (--encoding=UTF-8 re-encodes names and e-mails). */
+const text = (field: string) => Buffer.from(field, 'latin1').toString('utf8');
 
 /**
  * Commits from `git log -z --numstat` with the LOG format; layout checked on fixtures with git 2.43 (W1):
@@ -49,6 +57,9 @@ async function* fields(chunks: AsyncIterable<Buffer>): AsyncGenerator<string> {
  * "<added>\t<deleted>\t<path>\0", or "<added>\t<deleted>\t\0<old path>\0<new path>\0" for a rename. Binary files show "-" for both counts.
  * An empty commit, or a merge with its first parent's tree, is its header alone. Header values and rename paths are
  * taken by position, so no name or path can break the parse. Errors never quote a field: an e-mail must not reach a log (SEC-13).
+ * git prints an empty %at for an author date it cannot read (none, or a malformed date or time zone: fsck badDate, badTimezone,
+ * missingSpaceBeforeDate); such a commit counts as time 0. An author line git cannot split (fsck missingEmail) also prints
+ * %aN and %aE as literal text; that is still an error, so such commits never merge into one made-up author.
  */
 async function* commits(chunks: AsyncIterable<Buffer>): AsyncGenerator<Commit> {
   const it = fields(chunks);
@@ -64,8 +75,10 @@ async function* commits(chunks: AsyncIterable<Buffer>): AsyncGenerator<Commit> {
       const sha = field.slice(1);
       const parents = (await next()).split(' ').filter(Boolean); // a root commit has none
       const at = await next();
-      if (!isFullSha(sha) || !parents.every(isFullSha) || !/^\d+$/.test(at)) throw new Error('Unexpected git log header');
-      commit = { sha, parents, timeMs: Number(at) * 1000, name: await next(), email: await next(), changes: [], status: new Map(), blob: new Map() };
+      const [name, email] = [text(await next()), text(await next())];
+      const unsplit = at === '' && name === '%aN' && email === '%aE'; // git's output for an author line it cannot split
+      if (!isFullSha(sha) || !parents.every(isFullSha) || !/^\d*$/.test(at) || unsplit) throw new Error('Unexpected git log header');
+      commit = { sha, parents, timeMs: Number(at) * 1000, name, email, changes: [], status: new Map(), blob: new Map() };
       continue;
     }
     const raw = /^\n?:\d+ \d+ [0-9a-f]+ ([0-9a-f]+) ([A-Z])\d*$/.exec(field);
@@ -109,6 +122,7 @@ export interface History { commits: number; authors: AuthorRow[]; rows: Authorsh
  * version (blob) it kept; else the first parent's (for a rename, the old path's); else, for a path the first parent
  * lacked, another parent's; else that of a same-named file with that blob in another parent (a move the merge made, as
  * git's directory-rename detection and subtree imports do). The rows are the paths as they stand at the snapshot SHA.
+ * Lineages are keyed by a path's bytes, so two names that are not UTF-8 stay apart; such names get no row.
  * ponytail: a delete (D) does not end a lineage, so a path deleted and later re-added continues its old lineage (and
  * its creator); record D as null if that matters. Every change is recorded, so memory grows with the history's file
  * changes; that keeps each walk down to the path's previous change on its chain.
@@ -269,9 +283,12 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
   const isBot = (h: string) => authors.get(h)?.is_bot === 1;
   const rows: AuthorshipRow[] = [];
   const head = firstParent.length - 1;
-  for (const path of paths.keys()) {
-    const l = at(path, head);
-    if (!l) continue;
+  for (const raw of paths.keys()) {
+    const l = at(raw, head);
+    const bytes = Buffer.from(raw, 'latin1');
+    // A name that is not UTF-8 has no row: the inventory reads it as U+FFFD and skips it (unsafe_path, ingest.ts).
+    if (!l || !isUtf8(bytes)) continue;
+    const path = bytes.toString('utf8');
     let human = 0;
     for (const [h, s] of l) if (!isBot(h)) human += s.changes;
     for (const [h, s] of l) rows.push({ path, email_hash: h, ...s, others_changes: human - (isBot(h) ? 0 : s.changes) });

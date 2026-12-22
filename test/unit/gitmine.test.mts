@@ -153,11 +153,12 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     const repo = join(dir, 'merge');
     mkdirSync(repo);
     writeFileSync(join(dir, 'empty.gitconfig'), '');
+    const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(dir, 'empty.gitconfig') };
     const g = (n: number, who: string, ...args: string[]) => {
       const [email, date] = [`${who.toLowerCase()}@fixture.invalid`, `2026-01-0${n}T09:00:00Z`];
       return cp.execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, encoding: 'utf8', env: {
-        ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(dir, 'empty.gitconfig'), GIT_AUTHOR_NAME: who,
-        GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: date, GIT_COMMITTER_NAME: who, GIT_COMMITTER_EMAIL: email, GIT_COMMITTER_DATE: date,
+        ...env, GIT_AUTHOR_NAME: who, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: date, GIT_COMMITTER_NAME: who, GIT_COMMITTER_EMAIL: email,
+        GIT_COMMITTER_DATE: date,
       } });
     };
     const put = (path: string, text: string) => writeFileSync(join(repo, path), text);
@@ -167,6 +168,8 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     g(1, 'Alice', 'commit', '-qm', 'create a.txt');
     return {
       g, put,
+      /** git plumbing with `input` on stdin, for objects porcelain cannot make (raw file names, broken dates). */
+      feed: (input: string, ...args: string[]) => cp.execFileSync('git', args, { cwd: repo, input, encoding: 'utf8', env }).trim(),
       rename: (n: number) => { g(n, 'Carol', 'mv', 'a.txt', 'b.txt'); g(n, 'Carol', 'commit', '-qm', 'rename a.txt to b.txt'); },
       recreate: (n: number) => { put('a.txt', 'new\n'); g(n, 'Dana', 'add', 'a.txt'); g(n, 'Dana', 'commit', '-qm', 'a new a.txt'); },
       edit: (n: number) => { put('a.txt', 'one\ntwo\nTHREE\n'); g(n, 'Bob', 'commit', '-qam', 'edit the original a.txt'); },
@@ -434,6 +437,49 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     });
   });
 
+  it('keeps files whose names are not UTF-8 apart by their bytes', async () => {
+    // Ann adds caf\351.txt and Bob caf\350.txt (Latin-1 é and è: both "caf\ufffd.txt" if read as UTF-8); Cat renames
+    // Bob's file to café.txt in UTF-8, the text Ann's bytes would give if read as Latin-1, so each row's name must come
+    // from its own bytes. A Windows work tree cannot hold such names, so fast-import writes the commits.
+    const s = scratch();
+    const commit = (n: number, who: string, change: string) =>
+      `commit refs/heads/main\ncommitter ${who} <${who.toLowerCase()}@fixture.invalid> ${day(n) / 1000} +0000\ndata 0\n${change}\n`;
+    s.feed('reset refs/heads/main\nfrom refs/heads/main^0\n\n' // each commit then follows the one before
+      + commit(2, 'Ann', 'M 100644 inline "caf\\351.txt"\ndata 4\nann\n')
+      + commit(3, 'Bob', 'M 100644 inline "caf\\350.txt"\ndata 8\nbob\nbob\n')
+      + commit(4, 'Cat', 'R "caf\\350.txt" "caf\\303\\251.txt"'), 'fast-import', '--quiet');
+    expect(s.g(4, 'Cat', 'ls-tree', '-z', '--name-only', 'HEAD~1')).toBe('a.txt\0caf\ufffd.txt\0caf\ufffd.txt\0'); // positive control
+    expect(await s.mined()).toEqual({
+      rows: [['a.txt', 'Alice', 1, 1, 0, 3, 0], ['café.txt', 'Bob', 1, 1, 1, 2, 0], ['café.txt', 'Cat', 0, 1, 1, 0, 0]],
+      stats: { commits: 4, authors: 4 },
+    });
+  });
+
+  it('mines commits whose dates git cannot parse at time 0, but not an author line git cannot split', async () => {
+    // git fsck's badDate (Cy) and missingSpaceBeforeDate (Dan, no date at all): git log prints an empty %at for both.
+    const s = scratch();
+    const commit = (n: number, who: string, path: string, ident: string) => {
+      s.put(path, `${who}\n`);
+      s.g(n, who, 'add', path);
+      const object = `tree ${s.g(n, who, 'write-tree').trim()}\nparent ${s.g(n, who, 'rev-parse', 'HEAD').trim()}\n`
+        + `author ${ident}\ncommitter ${ident}\n\nbroken ident\n`;
+      s.g(n, who, 'update-ref', 'HEAD', s.feed(object, 'hash-object', '-t', 'commit', '-w', '--literally', '--stdin'));
+    };
+    commit(2, 'Cy', 'a.txt', 'Cy <cy@fixture.invalid> -5 +0000');
+    commit(3, 'Dan', 'b.txt', 'Dan <dan@fixture.invalid>');
+    expect(s.g(3, 'Dan', 'log', '--format=[%at]')).toBe(`[]\n[]\n[${day(1) / 1000}]\n`); // positive control
+    expect(await s.mined()).toEqual({
+      rows: [['a.txt', 'Alice', 1, 1, 1, 3, 0], ['a.txt', 'Cy', 0, 1, 1, 1, 3], ['b.txt', 'Dan', 1, 1, 0, 1, 0]],
+      stats: { commits: 3, authors: 3 },
+    });
+    expect(authors()).toMatchObject([{ display_name: 'Alice', first_commit_at: day(1) }, { display_name: 'Cy', first_commit_at: 0, last_commit_at: 0 },
+      { display_name: 'Dan', first_commit_at: 0, last_commit_at: 0 }]);
+    // fsck missingEmail: git prints the %aN and %aE placeholders as text, which would otherwise be one made-up author.
+    commit(4, 'Eve', 'c.txt', `Eve eve@fixture.invalid ${day(4) / 1000} +0000`);
+    expect(s.g(4, 'Eve', 'log', '-1', '--use-mailmap', '--format=[%at][%aN][%aE]')).toBe('[][%aN][%aE]\n'); // positive control
+    await expect(s.mined()).rejects.toThrow(/^Unexpected git log header$/);
+  });
+
   it('mines files outside the index prefix too, with the rows of a run without one (FR-02, TC-106)', async () => {
     await mine(ctx);
     const prefixed = await inventoried('src/vet');
@@ -524,5 +570,7 @@ describe('git log parsing and lineage on canned output', () => {
     await expect(mineHistory(chunked(cut), SALT, [])).rejects.toThrow(/^git log output ended inside a record$/);
     await expect(mineHistory(chunked(`${header(1, 'A', 'a@x.invalid')}\nnot a record\0`), SALT, [])).rejects.toThrow(/^Unexpected git log record$/);
     await expect(mineHistory(chunked('\x1eHEAD\0\x001\0A\0a@x.invalid\0'), SALT, [])).rejects.toThrow(/^Unexpected git log header$/);
+    await expect(mineHistory(chunked(`\x1e${sha(1)}\0\0-5\0A\0a@x.invalid\0`), SALT, [])).rejects.toThrow(/^Unexpected git log header$/);
+    await expect(mineHistory(chunked(`\x1e${sha(1)}\0\0\0%aN\0%aE\0`), SALT, [])).rejects.toThrow(/^Unexpected git log header$/);
   });
 });
