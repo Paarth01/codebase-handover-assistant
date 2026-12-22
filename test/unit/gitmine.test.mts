@@ -111,7 +111,7 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     expect(calls.map(([, argv]) => argv.slice(4))).toEqual([[
       '--work-tree=.', '-c', `mailmap.blob=${HEAD}:.mailmap`, '-c', 'mailmap.file=',
       'log', '--no-ext-diff', '--no-textconv', '--use-mailmap', '--no-merges', '--find-renames', '--raw', '--numstat', '-z', '--reverse',
-      '--root', '--encoding=UTF-8', '--format=%x1e%H%x00%at%x00%aN%x00%aE', HEAD, '--',
+      '--date-order', '--root', '--encoding=UTF-8', '--format=%x1e%H%x00%P%x00%at%x00%aN%x00%aE', HEAD, '--',
     ]]);
     expect(resolve(calls[0]![2].cwd)).toBe(join(HISTORY, '.git'));
   });
@@ -148,7 +148,11 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     expect({ shares: shares(), authors: authors() }).toEqual(expected);
   });
 
-  it('keeps a parallel branch\'s edit to a renamed file with the file it became, and a re-created old path apart', async () => {
+  // Carol renames a.txt to b.txt on main; Bob edits a.txt on a branch that forked before; Dana re-creates a.txt on main.
+  it.each([
+    ['the merge comes before the re-creation', false],
+    ['the re-creation comes before the branch edit, so the log lists it first', true],
+  ])('keeps a parallel branch\'s edit to a renamed file with the file it became, and a re-created old path apart (%s)', async (_, early) => {
     const repo = join(dir, 'merge');
     mkdirSync(repo);
     writeFileSync(join(dir, 'empty.gitconfig'), '');
@@ -166,15 +170,30 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     g(1, 'Alice', 'branch', 'side');
     g(2, 'Carol', 'mv', 'a.txt', 'b.txt');
     g(2, 'Carol', 'commit', '-qm', 'rename a.txt to b.txt');
-    g(3, 'Bob', 'checkout', '-q', 'side');
+    const recreate = (n: number) => {
+      writeFileSync(join(repo, 'a.txt'), 'new\n');
+      g(n, 'Dana', 'add', 'a.txt');
+      g(n, 'Dana', 'commit', '-qm', 'a new a.txt');
+    };
+    if (early) recreate(3);
+    const n = early ? 4 : 3;
+    g(n, 'Bob', 'checkout', '-q', 'side');
     writeFileSync(join(repo, 'a.txt'), 'one\ntwo\nTHREE\n');
-    g(3, 'Bob', 'commit', '-qam', 'edit a.txt'); // later than the rename, so the log lists it after
-    g(4, 'Carol', 'checkout', '-q', 'main');
-    g(4, 'Carol', 'merge', '-q', '--no-ff', '--no-edit', 'side');
-    expect(readFileSync(join(repo, 'b.txt'), 'utf8')).toBe('one\ntwo\nTHREE\n'); // the clean merge carried Bob's edit
-    writeFileSync(join(repo, 'a.txt'), 'new\n');
-    g(5, 'Dana', 'add', 'a.txt');
-    g(5, 'Dana', 'commit', '-qm', 'a new a.txt'); // linear history: a new file at the old path
+    g(n, 'Bob', 'commit', '-qam', 'edit a.txt'); // later than the rename, so the log lists it after
+    g(n + 1, 'Carol', 'checkout', '-q', 'main');
+    if (early) {
+      // main still has an a.txt, so git sees no rename and a.txt conflicts; the merge keeps Dana's file and puts Bob's edit in b.txt.
+      expect(() => g(5, 'Carol', 'merge', '-q', '--no-ff', '--no-edit', 'side')).toThrow();
+      writeFileSync(join(repo, 'a.txt'), 'new\n');
+      writeFileSync(join(repo, 'b.txt'), 'one\ntwo\nTHREE\n');
+      g(5, 'Carol', 'add', 'a.txt', 'b.txt');
+      g(5, 'Carol', 'commit', '-q', '--no-edit');
+      expect(g(5, 'Carol', 'log', '--no-merges', '--reverse', '--date-order', '--format=%an')).toBe('Alice\nCarol\nDana\nBob\n');
+    } else {
+      g(4, 'Carol', 'merge', '-q', '--no-ff', '--no-edit', 'side');
+      expect(readFileSync(join(repo, 'b.txt'), 'utf8')).toBe('one\ntwo\nTHREE\n'); // the clean merge carried Bob's edit
+      recreate(5); // linear history: a new file at the old path
+    }
     db.close();
     db = open(join(dir, 'merge.sqlite'), { create: true }); // one database file per repository
     const snapshot = upsertSnapshot(db, { ...SNAPSHOT, repo_root: repo, sha: g(5, 'Dana', 'rev-parse', 'HEAD').trim() });
@@ -236,7 +255,7 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
 // Canned `git log -z --numstat` output (06 section 2.1), also fed in 1- and 3-byte chunks so that headers, rename
 // records and a two-byte UTF-8 character are split across chunk boundaries.
 const sha = (n: number) => n.toString(16).padStart(40, '0');
-const header = (n: number, name: string, email: string) => `\x1e${sha(n)}\0${n * 86_400}\0${name}\0${email}\0`;
+const header = (n: number, name: string, email: string) => `\x1e${sha(n)}\0${n > 1 ? sha(n - 1) : ''}\0${n * 86_400}\0${name}\0${email}\0`;
 async function* chunked(text: string, size = 3): AsyncGenerator<Buffer> {
   const buf = Buffer.from(text, 'utf8');
   for (let i = 0; i < buf.length; i += size) {
@@ -277,6 +296,6 @@ describe('git log parsing and lineage on canned output', () => {
     const cut = LOG.slice(0, LOG.indexOf('bo@x') + 2);
     await expect(mineHistory(chunked(cut), SALT, [])).rejects.toThrow(/^git log output ended inside a record$/);
     await expect(mineHistory(chunked(`${header(1, 'A', 'a@x.invalid')}\nnot a record\0`), SALT, [])).rejects.toThrow(/^Unexpected git log record$/);
-    await expect(mineHistory(chunked('\x1eHEAD\x001\0A\0a@x.invalid\0'), SALT, [])).rejects.toThrow(/^Unexpected git log header$/);
+    await expect(mineHistory(chunked('\x1eHEAD\0\x001\0A\0a@x.invalid\0'), SALT, [])).rejects.toThrow(/^Unexpected git log header$/);
   });
 });
