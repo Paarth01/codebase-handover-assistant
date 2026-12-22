@@ -58,8 +58,10 @@ const text = (field: string) => Buffer.from(field, 'latin1').toString('utf8');
  * An empty commit, or a merge with its first parent's tree, is its header alone. Header values and rename paths are
  * taken by position, so no name or path can break the parse. Errors never quote a field: an e-mail must not reach a log (SEC-13).
  * git prints an empty %at for an author date it cannot read (none, or a malformed date or time zone: fsck badDate, badTimezone,
- * missingSpaceBeforeDate); such a commit counts as time 0. An author line git cannot split (fsck missingEmail) also prints
- * %aN and %aE as literal text; that is still an error, so such commits never merge into one made-up author.
+ * missingSpaceBeforeDate); such a commit counts as time 0. So does a date too large for a safe integer of milliseconds
+ * (fsck badDateOverflow, which git's own %ad shows as 1970), so stored times stay integers. An author line git cannot
+ * split (fsck missingEmail) also prints %aN and %aE as literal text; that is still an error, so such commits never merge
+ * into one made-up author.
  */
 async function* commits(chunks: AsyncIterable<Buffer>): AsyncGenerator<Commit> {
   const it = fields(chunks);
@@ -78,7 +80,8 @@ async function* commits(chunks: AsyncIterable<Buffer>): AsyncGenerator<Commit> {
       const [name, email] = [text(await next()), text(await next())];
       const unsplit = at === '' && name === '%aN' && email === '%aE'; // git's output for an author line it cannot split
       if (!isFullSha(sha) || !parents.every(isFullSha) || !/^\d*$/.test(at) || unsplit) throw new Error('Unexpected git log header');
-      commit = { sha, parents, timeMs: Number(at) * 1000, name, email, changes: [], status: new Map(), blob: new Map() };
+      const ms = Number(at) * 1000; // 0 for an empty %at
+      commit = { sha, parents, timeMs: Number.isSafeInteger(ms) ? ms : 0, name, email, changes: [], status: new Map(), blob: new Map() };
       continue;
     }
     const raw = /^\n?:\d+ \d+ [0-9a-f]+ ([0-9a-f]+) ([A-Z])\d*$/.exec(field);

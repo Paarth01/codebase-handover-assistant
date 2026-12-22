@@ -455,8 +455,9 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     });
   });
 
-  it('mines commits whose dates git cannot parse at time 0, but not an author line git cannot split', async () => {
+  it('mines commits whose dates git cannot parse or that overflow at time 0, but not an author line git cannot split', async () => {
     // git fsck's badDate (Cy) and missingSpaceBeforeDate (Dan, no date at all): git log prints an empty %at for both.
+    // badDateOverflow (Fay): git prints the digits, which exceed a safe integer of milliseconds.
     const s = scratch();
     const commit = (n: number, who: string, path: string, ident: string) => {
       s.put(path, `${who}\n`);
@@ -467,16 +468,17 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     };
     commit(2, 'Cy', 'a.txt', 'Cy <cy@fixture.invalid> -5 +0000');
     commit(3, 'Dan', 'b.txt', 'Dan <dan@fixture.invalid>');
-    expect(s.g(3, 'Dan', 'log', '--format=[%at]')).toBe(`[]\n[]\n[${day(1) / 1000}]\n`); // positive control
+    commit(4, 'Fay', 'c.txt', 'Fay <fay@fixture.invalid> 99999999999999999999 +0000');
+    expect(s.g(4, 'Fay', 'log', '--format=[%at]')).toBe(`[99999999999999999999]\n[]\n[]\n[${day(1) / 1000}]\n`); // positive control
     expect(await s.mined()).toEqual({
-      rows: [['a.txt', 'Alice', 1, 1, 1, 3, 0], ['a.txt', 'Cy', 0, 1, 1, 1, 3], ['b.txt', 'Dan', 1, 1, 0, 1, 0]],
-      stats: { commits: 3, authors: 3 },
+      rows: [['a.txt', 'Alice', 1, 1, 1, 3, 0], ['a.txt', 'Cy', 0, 1, 1, 1, 3], ['b.txt', 'Dan', 1, 1, 0, 1, 0], ['c.txt', 'Fay', 1, 1, 0, 1, 0]],
+      stats: { commits: 4, authors: 4 },
     });
     expect(authors()).toMatchObject([{ display_name: 'Alice', first_commit_at: day(1) }, { display_name: 'Cy', first_commit_at: 0, last_commit_at: 0 },
-      { display_name: 'Dan', first_commit_at: 0, last_commit_at: 0 }]);
+      { display_name: 'Dan', first_commit_at: 0, last_commit_at: 0 }, { display_name: 'Fay', first_commit_at: 0, last_commit_at: 0 }]);
     // fsck missingEmail: git prints the %aN and %aE placeholders as text, which would otherwise be one made-up author.
-    commit(4, 'Eve', 'c.txt', `Eve eve@fixture.invalid ${day(4) / 1000} +0000`);
-    expect(s.g(4, 'Eve', 'log', '-1', '--use-mailmap', '--format=[%at][%aN][%aE]')).toBe('[][%aN][%aE]\n'); // positive control
+    commit(5, 'Eve', 'd.txt', `Eve eve@fixture.invalid ${day(5) / 1000} +0000`);
+    expect(s.g(5, 'Eve', 'log', '-1', '--use-mailmap', '--format=[%at][%aN][%aE]')).toBe('[][%aN][%aE]\n'); // positive control
     await expect(s.mined()).rejects.toThrow(/^Unexpected git log header$/);
   });
 
