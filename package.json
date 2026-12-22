@@ -1,0 +1,126 @@
+{
+  "name": "cha",
+  "displayName": "Codebase Handover Assistant",
+  "description": "Verified, citation-backed answers about an inherited codebase, git-history knowledge risk and handover packs. Educational student project.",
+  "version": "0.0.1",
+  "publisher": "cha-local",
+  "license": "MIT",
+  "private": true,
+  "icon": "media/icon.png",
+  "engines": {
+    "vscode": "^1.150.0",
+    "node": ">=22.18.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "files": [
+    "dist/extension.js",
+    "dist/web-tree-sitter.wasm",
+    "dist/THIRD_PARTY_NOTICES.txt",
+    "media/activity.svg",
+    "media/icon.png",
+    "media/ask.js",
+    "grammars/*.wasm",
+    "grammars/LICENSE-*",
+    "LICENSE"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "CHA runs git over the folder and can send redacted code to a model provider, so it needs a trusted workspace."
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "cha",
+          "title": "CHA",
+          "icon": "media/activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "cha": [
+        {
+          "type": "webview",
+          "id": "cha.ask",
+          "name": "Ask"
+        },
+        {
+          "id": "cha.risk",
+          "name": "Knowledge Risk"
+        },
+        {
+          "id": "cha.questions",
+          "name": "Open Questions"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "cha.risk",
+        "contents": "Knowledge risk appears here after a repository is indexed (milestone M3)."
+      },
+      {
+        "view": "cha.questions",
+        "contents": "Open questions appear here once handover packs exist (milestones M4 and M5)."
+      }
+    ],
+    "commands": [
+      {
+        "command": "cha.index",
+        "title": "Index Repository",
+        "category": "CHA"
+      },
+      {
+        "command": "cha.provider.switch",
+        "title": "Switch Provider",
+        "category": "CHA"
+      },
+      {
+        "command": "cha.apiKey.set",
+        "title": "Set Gemini API Key",
+        "category": "CHA"
+      },
+      {
+        "command": "cha.apiKey.clear",
+        "title": "Clear Gemini API Key",
+        "category": "CHA"
+      },
+      {
+        "command": "cha.purge",
+        "title": "Purge Index",
+        "category": "CHA"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "vitest run --coverage",
+    "pretest:ext": "node esbuild.mjs && node -e \"require('fs').rmSync('out',{recursive:true,force:true})\" && tsc -p . --outDir out && node test/fixtures/build.mts",
+    "test:ext": "vscode-test",
+    "package": "node esbuild.mjs --production && vsce package --no-rewrite-relative-links",
+    "cha": "node dist/cli.js"
+  },
+  "devDependencies": {
+    "@secretlint/core": "15.1.0",
+    "@types/mocha": "10.0.10",
+    "@types/node": "24.19.5",
+    "@types/vscode": "1.150.0",
+    "@vitest/coverage-v8": "5.1.2",
+    "@vscode/test-cli": "0.0.16",
+    "@vscode/test-electron": "2.5.2",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "eslint": "10.17.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.77.0",
+    "vitest": "5.1.2",
+    "web-tree-sitter": "0.27.3"
+  }
+}

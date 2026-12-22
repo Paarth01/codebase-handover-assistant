@@ -1,0 +1,11 @@
+node_modules/
+dist/
+out/
+coverage/
+media/ask.js*
+*.vsix
+.env
+.env.*
+.fixtures/
+.vscode-test/
+notes/

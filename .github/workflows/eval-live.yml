@@ -1,0 +1,31 @@
+# Live evaluation (06 section 5.2; 04 section 8.9). Manual dispatch only: never on push or pull request.
+# Public question sets and repositories only; never records or commits cassettes.
+# The API key is given only to the steps that need it, never to npm ci or third-party actions.
+name: eval-live
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  eval-live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CHA_LLM_MODE: live
+    steps:
+      - name: Require the API key secret
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: '[ -n "$GEMINI_API_KEY" ] || { echo "::error::Add the GEMINI_API_KEY repository secret first."; exit 1; }'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build -- --production
+      - name: Live evaluation (arrives at M2, CHA-33; fails with "not built yet" until then)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: node dist/cli.js eval

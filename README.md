@@ -1,0 +1,201 @@
+# Codebase Handover Assistant (CHA)
+
+> **Educational student project.** It is built for learning and for software-engineering interview preparation. It is not a product, and nothing here is a business plan. **Version 2.2, 22 December 2026** (v2.1 and v2.0: 22 December 2026; v1.0: 21 December 2026).
+
+## Versions 2.2, 2.1 and 2.0 — 22 December 2026
+
+| Area | What changed in this README |
+|---|---|
+| **v2.2:** status, M5 row, gap table, tech stack | CHA-44 and CHA-55 swapped ([07](docs/07_Project_Plan_and_Roadmap.md) DL-22): the contamination-control set is scheduled in W6, and the local Ollama provider (SEC-02) is not built at baseline; CHA-55 is the first pull-back item. Buffer 6.5 h (was 8 h); fit threshold about 1.03 (was 1.04) |
+| **v2.1:** status, milestones, gap table | Week 6 added ([07](docs/07_Project_Plan_and_Roadmap.md) DL-21, resolving DL-19): W0–W6, M4 on Fri 12 Feb and M5 at the end of W6; G3/G4 and its metrics funded; four items cut at baseline restored (FR-15, FR-38, FR-44, SEC-02) and live runs 2–3 (CHA-64) scheduled; labels follow 07 v2.1 |
+| Status, milestones | Records the 22 December 2026 pivot to an all-in-one TypeScript VS Code extension; six milestones M0–M5, with M5 required ([07](docs/07_Project_Plan_and_Roadmap.md) DL-13, DL-14) |
+| Day 1, layout, quickstart, tech stack | Rewritten for the extension plus a headless Node CLI. No Docker, Python, PostgreSQL/pgvector, FastAPI or Next.js. Pins come from [04](docs/04_Architecture_and_Design.md) section 8.7 |
+| Gap table | Module names are now `src/core/*.ts` and extension views. v1's "W5 optional" label is replaced by 07's "unscheduled" and "cut at baseline" (07 section 10) |
+| Unchanged | The earlier report (docs/00), gaps G1–G9, targets T1–T19, the AI-assistance rules and the licence choice |
+
+## What CHA is and why
+
+CHA is a VS Code extension, with a headless CLI, for an engineer who inherits a repository they do not know. In its **Ask** view it answers questions with file:line evidence that a deterministic validator has checked at a pinned commit SHA; a click opens the cited lines. If no claim survives that check, it refuses explicitly.
+It mines git history to show where knowledge is concentrated (DOA ownership, truck factor and knowledge islands) in a **Knowledge Risk** tree, per file and per module and never scored per person.
+It packages both into a per-module **handover pack**, opened in the editor as a draft that a human reviews and approves, with open questions for the outgoing team.
+None of these capabilities is new on its own. GitLens's free tier already shows line authorship in the editor ([Marketplace: GitLens](https://marketplace.visualstudio.com/items?itemName=eamodio.gitlens)), so CHA claims only aggregated risk next to its answers. The contribution CHA aims for is the combination, plus an evaluation that anyone can rerun ([01](docs/01_Prior_Art_and_Gap_Analysis.md), sections 1, 3.10 and 7).
+Scope: public open-source Java (first) and Python repositories, one repository at a pinned SHA, one platform-neutral VSIX attached to a GitHub release (no Marketplace publishing), and Markdown packs.
+
+## Status
+
+- **Week 0 scaffold built (22 December 2026); features not started.** The manifest, build, lint, CI workflows, fixture builder v0, the three W0 spikes and the extension smoke test exist and pass locally: lint, typecheck, 7 unit tests and 5 extension tests in VS Code 1.151.1. All three spikes passed, two of them after small fixes (07 DL-23 to DL-26). Not done, because they are the student's: the interviews, the model checks with an API key (CHA-07), the PetClinic SHA and development questions (CHA-09), GitHub milestones and issues, and the first push. Everything from M1 onwards (indexing, Q&A, risk, packs) is still a plan.
+- **The pivot.** On 22 December 2026 the student chose an all-in-one TypeScript extension, plus a headless Node CLI over the same core, over the recommended thin client (a TypeScript extension over the v1 Python backend). The extension becomes the main interface after the M2 CLI cut (07 DL-13; 04 ADR-011). 07 section 4.2 estimates its cost at about 39 h of new extension and spike issues.
+- **Three W0 spikes gate M0** (03 TQ-11 to TQ-13): `node:sqlite` with FTS5 in the Extension Development Host; web-tree-sitter and both grammar `.wasm` files after bundling; secretlint in the CJS bundle. Documented fallbacks, not built upfront: MiniSearch, line windows only, and a regex set with a stated ceiling.
+- **Week 6 added (v2.1).** On 22 December 2026 the student added a sixth build week (07 DL-21, resolving DL-19): the plan runs W0–W6, and M5, still required, moves to the end of W6. 4.5 h days do not fit, so the plan stays at 5 h a day: 202.5 h of capacity, 196 h planned (165 h of Must and protected work, 14 h of G3/G4 features, 6 h of their metrics, 6.5 h of restored items, 4.5 h of the contamination-control set) and a 6.5 h buffer (all proposed; v2.2 figures, 8 h of buffer in v2.1). This fits only if actual hours stay within about 1.03 times the estimates; beyond that, 07 section 10's fire order cuts the restored items and the control set first. M3 still lands about Wed 3 Feb (07 section 4.2).
+- **CHA-44 and CHA-55 swapped (v2.2).** On 22 December 2026 the student approved scheduling the contamination-control set (CHA-44a and CHA-44b, 4.5 h in W6) and unscheduling the local Ollama provider and its rerun (CHA-55, 3 h); the extra 1.5 h come from the W6 Saturday buffer, now 3 h (07 DL-22). The control set uses only public code committed after the generation model's documented training cutoff, and its questions are verified by a second person and frozen (`control-v1-frozen`) before any control run. **The local provider is not built at baseline:** `cha.provider: ollama` reports "not built", and SEC-02 is reported as Not built unless CHA-55, the first pull-back item, is pulled back. The cloud block, secret redaction, SecretStorage and the rule that keeps private code off Gemini's unpaid tier still ship.
+- The discovery interviews have not been run, so the user roles in [03](docs/03_Software_Requirements_Specification.md) section 2.2 are unvalidated hypotheses. The G1 novelty claim stays provisional until RepoEviAgent ([arXiv 2611.31873](https://arxiv.org/pdf/2611.31873); seen only as a search snippet) is read before W0 (TQ-01, CHA-10). The PetClinic SHA is pinned at M0 (CHA-09) and recorded here.
+
+| Milestone | Example date (start assumed Mon 4 Jan 2027) | Exit in one line (07 section 4.1 is authoritative) |
+|---|---|---|
+| M0 | Fri 8 Jan 2027 | Discovery summary, three spikes decided, skeleton, CI green including an extension smoke test under `xvfb-run` |
+| M1 | Sat 16 Jan | Headless ingest, store, hybrid retrieval, git mining |
+| M2 | Sat 23 Jan | **Minimum viable cut (CLI):** validated citations and refusal, ownership report, first numbers on 30 development questions |
+| M3 | Wed 3 Feb (W4; W3 cannot hold M3's 41.5 h, DL-21) | **Extension v1:** Ask view with clickable verified citations and refusals, Knowledge Risk tree, provider status, SecretStorage, trust gating, VSIX built in CI; evaluation module indexed; truck factor; 40 evaluation questions (range 40–60) frozen; automated baselines |
+| M4 | Fri 12 Feb (W5) | Pilot and first peer sessions; handover packs in the editor with review and approve, including open questions, and the HEAD-change freshness recheck (funded in W5 Wednesday–Friday since v2.1) |
+| M5 | Sat 20 Feb, end of W6 (**required**; no optional buffer week after it) | Remaining peer sessions, blind grading, final evaluation report (including T12, T13, T17, T18, the restored items and the control set, C1, with SEC-02 stated as Not built unless CHA-55 is pulled back), demo video, README, VSIX attached to a GitHub release |
+
+## Document index
+
+| Document | Purpose |
+|---|---|
+| [01_Prior_Art_and_Gap_Analysis.md](docs/01_Prior_Art_and_Gap_Analysis.md) | Commercial, open-source, research and (new in v2) IDE-extension prior art. Defines gaps G1–G9 (G2 narrowed in v2) and what CHA will not attempt |
+| [02_Discovery_Interview_Guide.md](docs/02_Discovery_Interview_Guide.md) | 30-minute interview script, consent rules, hypotheses H1–H13, decision rules D1–D17 and the one-page M0 discovery summary template |
+| [03_Software_Requirements_Specification.md](docs/03_Software_Requirements_Specification.md) | 86 active requirements (48 FR, 20 NFR, 18 SEC; 61 Must), each with a MoSCoW priority, a milestone and an acceptance criterion. Use cases UC-01 to UC-13; traceability to the gaps |
+| [04_Architecture_and_Design.md](docs/04_Architecture_and_Design.md) | Context and container diagrams, core modules and the thin VS Code layer, SQLite DDL, manifest, webview protocol and CLI contracts, sequence diagrams, ADR-011 to ADR-022 (v1 ADR statuses in 10.1), pins, known ceilings |
+| [05_Evaluation_Plan.md](docs/05_Evaluation_Plan.md) | RQ1–RQ7, datasets, question-set guide, metric formulas, the GILT-style peer study in VS Code, the IDE-assistant comparison (C2), analysis plan, proposed targets T1–T19, consent texts, report template |
+| [06_Test_Plan.md](docs/06_Test_Plan.md) | Test levels (Vitest on core, Mocha in the Extension Development Host), fixtures, cassettes, test cases including extension, packaging and spike tests, CI, entry and exit criteria for M0–M5, acceptance procedures, requirement-to-test matrix |
+| [07_Project_Plan_and_Roadmap.md](docs/07_Project_Plan_and_Roadmap.md) | Milestones, Gantt chart, backlog CHA-01 to CHA-92, day plans, risk register, scope-cut ladder, Day-1 checklist, decision log |
+| [docs/00_Industry_Problem_and_Solution.md](docs/00_Industry_Problem_and_Solution.md) | The earlier report (the 21 December 2026 version, unchanged and kept here so links survive a public push). It explains why inherited-code comprehension was chosen, with evidence and caveats, and gives the first design and success measures |
+
+## Recommended reading order, and day 1
+
+1. **Why:** the earlier report, sections 1 and 4–5. Then 01, sections 3.10 and 5–7 (IDE extensions, the gaps, and the gap → feature → measurement table).
+2. **When:** 07, the "How to use it" table and sections 4, 7, 10 and 11.0.
+3. **First, before Week 0:** read 02, send the recruitment messages and ask the faculty guide the ethics question (CHA-01), and read RepoEviAgent (CHA-10). Interviews happen before any feature code.
+4. **What:** 03, sections 1–2 and 7 (the Musts with milestone M0–M2 form the M2 cut). **How:** 04, sections 0–3, 8 and 10.
+5. **Proof:** 06, sections 5 and 8, then 05, sections 1, 4 and 9.
+
+**Day 1 (W0, Mon 4 Jan 2027, from 07 sections 7 and 11.0; hours proposed).**
+- Environment: Node 24 LTS, VS Code 1.150 or later, git; clone with `core.autocrlf=false`; `npm ci`. **No Docker.**
+- CHA-04 (2.5 h): skeleton in the planned layout, with exact pins and a committed lockfile; create milestones M0–M5, the scheduled issues of 07 section 6 and one tracking issue for the unscheduled list.
+- Interview P1 after a 10-minute dry run (1.5 h); notes cleaned the same day under P-codes and kept outside the repository. Start CHA-71, the extension scaffolding (1 h).
+- End-of-day check: repository pushed; milestones and issues exist; `npm ci`, lint and typecheck pass; P1 notes clean.
+
+## Gap → feature → metric
+
+Gaps come from 01, features and requirements from 03, and metrics from 05. **Every target is proposed, not a fact**; 05 section 9 is the authoritative version. Since v2.1 (Week 6), G3/G4 and its metrics are scheduled and three requirements cut at baseline are restored (FR-15, FR-38, FR-44); SEC-02, restored in v2.1, is not built at baseline since v2.2, when the contamination-control set took its place (07 DL-22). Under an overrun, 07 section 10's fire order cuts the restored items and the control set first, then the G3/G4 metrics, and each cut is reported as Not run or a stated miss. Items still marked **unscheduled** or **cut at baseline** run only if time is pulled back; otherwise they are reported the same way.
+
+| Gap (01) | Closable | CHA feature (03) | Measured by (05) |
+|---|---|---|---|
+| G1 No deterministic check of cited evidence combined with refusal | Partially | `src/core/validator.ts` checks path, line range, quote in span and context; refusal in `answer.ts`; Ask view with clickable verified citations (FR-20–FR-26, FR-41, FR-42) | Raw citation validity ≥ 90% (T4); human-labelled support ≥ 90% (T5); correct refusal ≥ 80% (T7); false refusal ≤ 10% (T8) |
+| G2 Git-derived knowledge risk kept apart from Q&A (narrowed in v2) | Fully, at prototype scope | `gitmine.ts`, `analysis.ts`: DOA, knowledge islands, truck factor, warnings; Knowledge Risk tree and `cha risk` over one result (FR-10–FR-17, FR-43). Churn hotspots (FR-15) restored in v2.1 | Truck factor equal to the [aserg-ufmg tool](https://github.com/aserg-ufmg/Truck-Factor) or the difference explained (T9); manual DOA check ≥ 90% (T10; unscheduled, CHA-61) |
+| G3 No code-grounded handover artefact with open questions | Partially | `pack.ts`: per-module pack, open questions, packs in the editor with a DRAFT banner and Approve (FR-27–FR-30, FR-46, SEC-11; funded in W5 since v2.1); Open Questions tree (FR-44; restored in v2.1) | Pack claims rated correct ≥ 80% (T17); open questions rated specific and worth asking ≥ 70% (T18); both scheduled in W6 (CHA-51) |
+| G4 Freshness by regeneration, not per claim | Partially | Recheck of stored citations at a newer SHA, `cha recheck`, and a recheck when HEAD changes (FR-31, FR-47; funded in W5 since v2.1) | Synthetic edits 100% (T12; CHA-62, W6); precision ≥ 80% on replayed history (T13; CHA-66, W6, the first G3/G4 metric cut under rung 15) |
+| G5 Opaque or LLM-only evaluation | Partially | `eval/` with cassettes at the `llm.ts` boundary, a no-retrieval baseline and blind grading (FR-34–FR-38); a contamination-control set of public code committed after the model's training cutoff (CHA-44a, CHA-44b; scheduled in W6 since v2.2) | Peer study in VS Code: time to correct answer ≥ 25% lower than built-in search (T1), accuracy non-inferior (T2), confident-wrong rate (T3); judge kappa ≥ 0.6 (T6; judge restored in v2.1, W6); memorisation control, no target (C1; Not run if rung 16 fires or no qualifying repository or verified set exists); IDE-assistant comparison, no target (C2) |
+| G6 Privacy and provider constraints on client code | Partially | `llm.ts` as the single model module (provider from settings), `redact.ts`, SecretStorage, cloud block and egress notice, Workspace Trust, webview CSP, no telemetry, purge, `qa_log` (SEC-01, SEC-03–SEC-11, SEC-13–SEC-18). The local Ollama provider (SEC-02) is designed but not built at baseline since v2.2: `cha.provider: ollama` reports "not built" | Security tests in 06 (seeded secrets, injection fixtures, CSP, trust gating, purge); local-provider rerun only if CHA-55, the first pull-back item, is pulled back; otherwise SEC-02 is a stated miss, Not built (07 DL-22) |
+| G7 Legacy-language coverage | Not closed | Stretch only: CardDemo with line windows (FR-39; still cut at baseline) | Exploratory, no target |
+| G8 Tacit knowledge outside the code | Not closed | Refusals and risky files become open questions for the outgoing expert (FR-28) | Descriptive counts only |
+| G9 Enterprise and multi-repository scale | Not closed | One repository at a pinned SHA; one SQLite file; brute-force vector ceiling (NFR-18) | Latency p50 ≤ 10 s and p95 ≤ 30 s (T14); indexing ≤ 30 min (T15); vector-scan footprint, no target |
+
+## Repository layout (W0 files exist; the rest is planned)
+
+```text
+README.md
+docs/                     00 (earlier report) and 01–07 (this planning set)
+package.json              extension manifest: commands; activity-bar container "CHA" with the Ask webview view and the
+                          Knowledge Risk and Open Questions tree views; settings; untrustedWorkspaces {supported: false};
+                          no "*" activation; no telemetry; exact pins and npm scripts
+esbuild.mjs               entries: extension (cjs, node, vscode external), cli (node), webview (browser)
+tsconfig.json             strict
+eslint.config.mjs         typescript-eslint recommendedTypeChecked; no 'vscode' import under src/core/
+.vscodeignore, .vscode-test.mjs, .vscode/launch.json (F5)
+src/core/                 all domain logic, zero 'vscode' imports (config.ts holds validated settings, 04 section 3.1)
+  store.ts                node:sqlite; one DB file per repository; FTS5 (BM25); Float32 BLOB embeddings with model, dims, prefix
+  git.ts                  git CLI via execFile/spawn with argument arrays, no shell, '--' before paths
+  ingest.ts               files read at the pinned SHA via git; web-tree-sitter symbol chunks; line windows; embeddings
+  gitmine.ts              git log --use-mailmap --no-merges --find-renames --numstat -z; bot filter
+  analysis.ts             DOA ownership, truck factor, knowledge islands, churn hotspots, import dependency map
+  retrieval.ts            FTS5 bm25 plus brute-force cosine top-k, fused with reciprocal rank fusion (k = 60)
+  llm.ts                  the only model caller: embed(texts), generateJson(prompt, schema); record/replay cassettes
+  redact.ts               secretlint before any text leaves the machine; .env*/*.pem excluded; untrusted-content wrapping
+  answer.ts, validator.ts prompt, schema, Ajv re-validation, citation validator (git show <sha>:<path>), refusal, freshness
+  pack.ts                 handover pack Markdown and open questions
+src/extension/            thin layer: lazy activation, commands, Ask view, trees, status bar, SecretStorage, HEAD-change hook
+src/webview/ask.ts        webview script source, bundled to media/
+src/cli/cha.ts            headless CLI (node:util parseArgs): index | ask | risk | pack | recheck | eval | purge
+media/                    webview script and CSS
+grammars/                 vendored tree-sitter-java 0.23.5 and tree-sitter-python 0.25.0 .wasm
+eval/                     questions/*.jsonl, run_eval.ts, rubric.md, cassettes/, judge.ts, study_chat.ts
+test/                     unit/ (Vitest), extension/ (Mocha via @vscode/test-cli), fixtures/ (fixture-repository builder)
+.github/workflows/        ci.yml (lint, typecheck, unit, extension under xvfb-run, eval replay, VSIX artifact; no secrets)
+                          eval-live.yml (manual dispatch with the API key secret)
+```
+
+## Developing (works now)
+
+Clone into a folder whose path has **no spaces** and is **not cloud-synced**: VS Code's test launcher fails on paths with spaces, and `node_modules` should not sync (07 DL-26). Node 22.18 or later works locally; CI uses Node 24.24.0.
+
+```bash
+npm ci                        # exact pins from the committed lockfile
+npm run build                 # dist/extension.js, dist/cli.js, media/ask.js, dist/web-tree-sitter.wasm
+node test/fixtures/build.mts  # deterministic fixture repositories in .fixtures/
+npm run lint && npm run typecheck
+npm run test:unit             # Vitest: repository rules, fixture HEADs, Node-side spikes
+npm run test:ext              # downloads VS Code 1.151.1 once, then the smoke test and the spikes in the extension host
+node dist/cli.js spike        # the three W0 spikes from the CLI bundle
+npm run package               # production build, then cha-0.0.1.vsix (15 files; allowlist in package.json "files")
+```
+
+Press **F5** to open the Extension Development Host on `.fixtures/history`: the CHA icon shows the Ask, Knowledge Risk and Open Questions placeholders, and the five `CHA:` commands are stubs.
+
+## Quickstart (planned: works from M1 to M3)
+
+The CLI indexes and retrieves from M1 and gives verified answers, `risk`, `eval` and `purge` from M2; the extension arrives at M3. The target is a first PetClinic answer in at most 5 steps after installing the VSIX (NFR-09, proposed). Prerequisites: 07 section 11.0.
+
+```bash
+git clone -c core.autocrlf=false <this-repo-url> cha && cd cha
+npm ci                                    # exact pins from the committed lockfile
+npm run build                             # dist/extension.js, dist/cli.js, media/ask.js
+# Development: press F5 in VS Code to open the Extension Development Host, then open and trust a folder.
+# Or package and install the extension:
+npx @vscode/vsce package                  # produces cha-<version>.vsix
+code --install-extension cha-<version>.vsix
+```
+
+**In VS Code (planned, M3):** (1) clone [Spring PetClinic](https://github.com/spring-projects/spring-petclinic), open it and trust the folder (CHA is disabled in Restricted Mode); (2) **CHA: Set Gemini API Key**, stored only in SecretStorage; (3) **CHA: Index Repository**, declare `public` and accept the one-time data-egress notice; (4) ask in the **Ask** view and click a citation.
+
+**Headless CLI for evaluation (planned, M1–M2).** `cha` means `node dist/cli.js`. It reads configuration from environment variables (04 section 5.3). Set `GEMINI_API_KEY` and `CHA_SALT` in the shell session only, never in a file; `cha index` refuses to run without `CHA_SALT` (SEC-13).
+
+```bash
+node dist/cli.js index --repo <petclinic-clone> --sha <full-40-char-sha> --visibility public --db pc.sqlite
+node dist/cli.js ask --db pc.sqlite --retrieve-only "<where-is question>"     # drop --retrieve-only from M2
+node dist/cli.js eval --db pc.sqlite --questions eval/questions/dev_v1.jsonl
+```
+
+Other commands (04 section 5.3): `risk`, `purge --yes`, and `pack` and `recheck` (M4). CI replays cassettes (`CHA_LLM_MODE=replay`), so it needs no key. Development: `npm run lint`, `npm run typecheck`, `npm run test:ext`, and `npm run test:unit` (Vitest).
+
+## Tech stack
+
+Pins as read on 22 December 2026 and used in 04 section 8.7. They are re-verified at W0 (TQ-15), frozen at M0, and change only through a reviewed PR.
+
+| Component | Pin | Source |
+|---|---|---|
+| VS Code target | `engines.vscode` `^1.150.0`; 1.151 is the current stable release (December 2026) | [VS Code Updates](https://code.visualstudio.com/updates) |
+| Extension host Node | 24.22.3 in VS Code 1.151.1 (Electron 43.8.13) | [cgmanifest.json @1.151.1](https://github.com/microsoft/vscode/blob/1.151.1/cgmanifest.json) |
+| CLI and CI Node | 24 LTS (recommended); floors 22.18 (secretlint) and 22.13 (`node:sqlite` unflagged) | [secretlint README](https://github.com/secretlint/secretlint); [Node.js v24 sqlite docs](https://nodejs.org/docs/latest-v24.x/api/sqlite.html) |
+| Storage | `node:sqlite`, built in, no native module. FTS5 observed inside VS Code 1.151.1's extension host (Node 24.22.3, SQLite 3.54.1; W0 spike 1, 07 DL-23) | [Node.js v24 sqlite docs](https://nodejs.org/docs/latest-v24.x/api/sqlite.html); [sqlite.gyp](https://raw.githubusercontent.com/nodejs/node/main/deps/sqlite/sqlite.gyp) |
+| `@types/vscode` | 1.150.0 | [npm @types/vscode](https://www.npmjs.com/package/@types/vscode) |
+| `typescript` / `typescript-eslint` / `eslint` | `6.0.3` (exact) / 8.77.0 / 10.17.0. typescript-eslint 8.77.0 accepts TypeScript below 6.1.0, while npm's latest TypeScript is 7.1.2 | [npm typescript](https://registry.npmjs.org/typescript); [npm @typescript-eslint/parser](https://registry.npmjs.org/@typescript-eslint/parser/latest); [npm eslint](https://registry.npmjs.org/eslint) |
+| `esbuild` / `@vscode/vsce` | 0.28.2 / 4.1.1 | [npm esbuild](https://www.npmjs.com/package/esbuild); [npm @vscode/vsce](https://www.npmjs.com/package/@vscode/vsce) |
+| `@vscode/test-cli` / `@vscode/test-electron` | 0.0.16 (runs Mocha) / 2.5.2, decided at W0 (TQ-15): the newest 2.x needs only Node 16 or later, while 4.0.0 needs Node 24.5 or later on the machine that launches tests; VS Code 1.151.1's own `package.json` uses `^2.4.0` | [npm @vscode/test-cli](https://registry.npmjs.org/@vscode/test-cli); [npm @vscode/test-electron](https://registry.npmjs.org/@vscode/test-electron); [package.json @1.151.1](https://github.com/microsoft/vscode/blob/1.151.1/package.json) |
+| `vitest`, `@vitest/coverage-v8` | 5.1.2 | [npm vitest](https://registry.npmjs.org/vitest); [npm @vitest/coverage-v8](https://registry.npmjs.org/@vitest/coverage-v8) |
+| `web-tree-sitter` and grammars | 0.27.3; vendored tree-sitter-java 0.23.5 and tree-sitter-python 0.25.0, which loaded with ABI 14 and 15 in a local test. Not `tree-sitter-wasms`, whose files failed to load in 0.27.3 (same local test) | [npm web-tree-sitter](https://registry.npmjs.org/web-tree-sitter/latest); [tree-sitter-java](https://registry.npmjs.org/tree-sitter-java/latest); [tree-sitter-python](https://registry.npmjs.org/tree-sitter-python/latest); [tree-sitter-wasms](https://registry.npmjs.org/tree-sitter-wasms/latest) |
+| `@google/genai` (only in `llm.ts`) | 3.12.0 (Node 22 or later). `ai.models.generateContent` with `responseJsonSchema`; `embedContent` at 768 dimensions (proposed); key sent in the `x-goog-api-key` header (tarball inspection) | [npm @google/genai](https://registry.npmjs.org/@google/genai); [node.d.ts](https://unpkg.com/@google/genai@3.12.0/dist/node/node.d.ts); [index.mjs](https://unpkg.com/@google/genai@3.12.0/dist/node/index.mjs) |
+| Model IDs | Settings only (`cha.generationModel`, `cha.embeddingModel`); candidates `gemini-3.8-flash` and `gemini-embedding-2`, re-checked at W0 (TQ-09) | [AI Studio models](https://aistudio.google.com/docs/models) (snippet, via WebFetch summary) |
+| secretlint | `@secretlint/core` 15.1.0. Since secretlint 14 the recommended preset is built into core (`presetRecommend` from `@secretlint/core/builtin`), so the separate `@secretlint/secretlint-rule-preset-recommend` package is not used; npm marks it deprecated (W0 spike 3) | [npm secretlint](https://registry.npmjs.org/secretlint/latest) |
+| Ollama; Ajv; git | Ollama through plain `fetch` in `llm.ts`, no npm client (ADR-020; designed but not built at baseline since v2.2, built only if CHA-55 is pulled back). Ajv pinned at W0 (not in the notes). The system git CLI | — |
+
+Deliberately not used: the Chat Participant API, which the VS Code docs mark as deprecated ([Chat Participant API guide](https://code.visualstudio.com/api/extension-guides/ai/chat)); `vscode.lm` in the core; sql.js (no FTS5 in its default build, local test); better-sqlite3, sqlite-vec and LanceDB, because native modules need platform-specific VSIX packages ([Publishing Extensions](https://code.visualstudio.com/api/working-with-extensions/publishing-extension)); isomorphic-git and the VS Code Git API as the data source; MSW and Polly.js; telemetry packages; an ORM, an agent framework and a vector database (04 section 8.7, ADR-012 to ADR-020).
+
+**Known ceilings.** CHA is a single-user local tool that opens no listening port (SEC-08). The validator proves that a cited quote exists in the cited lines, not that it supports the claim. Brute-force vectors are supported up to about 50,000 chunks at 768 dimensions (proposed, NFR-18); one benchmark on one laptop measured about 150 MiB and about 0.1 s per query (local test, indicative only). Synchronous SQLite and WASM parsing share the extension-host thread, so indexing yields between batches (ADR-022). VS Code for the Web is unsupported, and remote hosts and macOS are not verified. See 04 section 11 for the rest, each with an upgrade path.
+
+## Results
+
+None yet. At M5 this section will summarise `eval/report.md`: every 05 target marked Met, Missed or Not run, with n, and every requirement cut by 07's ladder listed as a stated miss. Any failure is stated in the first line (05 section 9.3). The tested ceilings are recorded here too: indexing time (NFR-02) and the vector benchmark (NFR-18, CHA-87).
+
+## AI assistance
+
+- The planning documents in `docs/` (v1.0 to v2.2) and this README were drafted with an AI assistant (Claude Code), including AI-run research and review passes. The student must read and correct them before relying on them, and record that review here.
+- External claims link to their sources, with evidence labels. Re-verify every figure and version before quoting it.
+- During implementation, each PR and commit records an `AI-assisted:` line saying what was drafted and how it was checked (07 sections 11.3, 11.4 and 11.7). This section will list the tools used.
+- AI tools are never used to invent data, interview content or results; to grade peer-study answers; or to process interview notes or non-public code.
+- The university's academic-integrity rules, and any rules from the faculty guide, take precedence.
+
+## Licence
+
+**MIT** (`LICENSE`), set as a placeholder when the Week 0 scaffold was created; switch to Apache-2.0 before the first public push if preferred. The licence covers CHA's own code only; the vendored grammars keep their MIT licences (`grammars/`). Indexed repositories keep their own licences (see 05 section 2.6). Check the licence of any example code before copying it, and record the source in a comment (07 section 11.1).

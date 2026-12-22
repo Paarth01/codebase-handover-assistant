@@ -1,0 +1,71 @@
+# CI (06 section 5.1; 04 section 8.9). Never references a secret, so it passes on forks (FR-35).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+
+  typecheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+
+  unit:
+    needs: [lint, typecheck]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+      - run: npm ci
+      # Builds the fixtures (global setup), then repository rules, fixture HEAD constants and the Node-side spikes.
+      - run: npm run test:unit
+
+  extension:
+    needs: unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+      - run: npm ci
+      - run: npm run build -- --production
+      - name: W0 spikes from the CLI bundle (TC-137 to TC-139)
+        run: node dist/cli.js spike
+      - name: Cache the pinned VS Code download
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .vscode-test/vscode-*
+          key: vscode-1.151.1-${{ runner.os }} # bump with the version in .vscode-test.mjs
+      # The steps of pretest:ext without its dev build, so the tests run against the production bundle.
+      - run: npx tsc -p . --outDir out
+      - run: node test/fixtures/build.mts
+      - run: xvfb-run -a npx vscode-test
