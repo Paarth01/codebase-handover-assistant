@@ -1,4 +1,8 @@
+// Gate, secret redaction and untrusted-content wrapping (04 section 3.9; SEC-01, SEC-03, SEC-04, SEC-16).
+// Every text bound for a model passes outbound() first: it is the single choke point.
+import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
+import { ChaError } from './config';
 
 export interface SecretHit {
   ruleId: string;
@@ -7,8 +11,11 @@ export interface SecretHit {
 
 /**
  * Runs secretlint's recommended preset over one text (04 section 3.9.2). The engine loads lazily on first
- * use (NFR-16). Callers must never log the matched text, only rule IDs and counts.
+ * use (NFR-16). Callers must never log the matched text, only rule IDs and counts; `maskSecrets` keeps
+ * secretlint's own messages free of it as well.
  * Since secretlint 14 the preset is built into @secretlint/core (W0 spike 3 finding), so no preset package.
+ * The preset's filter-comments rule is disabled: with it, a `secretlint-disable` comment written by a
+ * repository author would switch redaction off for that text (W1 local check).
  */
 export async function scanSecrets(content: string, filePath: string): Promise<SecretHit[]> {
   const [{ lintSource }, { presetRecommend }] = await Promise.all([
@@ -18,7 +25,110 @@ export async function scanSecrets(content: string, filePath: string): Promise<Se
   const result = await lintSource({
     // secretlint does not derive `ext` from filePath, and some rules key on it (GCP key files need '.json').
     source: { content, filePath, ext: extname(filePath), contentType: 'text' },
-    options: { config: { rules: [{ id: '@secretlint/secretlint-rule-preset-recommend', rule: presetRecommend }] } },
+    options: {
+      maskSecrets: true,
+      config: {
+        rules: [{
+          id: '@secretlint/secretlint-rule-preset-recommend',
+          rule: presetRecommend,
+          rules: [{ id: '@secretlint/secretlint-rule-filter-comments', disabled: true }],
+        }],
+      },
+    },
   });
   return result.messages.map((m) => ({ ruleId: m.ruleId, range: m.range }));
+}
+
+// 03 SEC-03's e-mail pattern, `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`, anchored at the '@' with the
+// local part read by a lookbehind. Written plainly it restarts at every character of a long run without an
+// '@' and is quadratic (local check: 42 s on a 200,000-character line); this form is linear and finds the
+// same addresses, sometimes with a wider range that the merge below absorbs.
+const EMAIL = /(?=@)(?<=([A-Za-z0-9._%+-]+))@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+
+/**
+ * 04 section 3.9.2. Replaces every secretlint finding and e-mail address with `[REDACTED:<ruleId>]` plus the
+ * newlines the range held, so line numbers never shift. Overlapping ranges merge into one placeholder named
+ * after the range that starts first. `path` is the repository path (it selects path-specific rules) or null
+ * for prompts. Counts are per placeholder and rule; the matched text is never returned or logged.
+ */
+export async function redact(text: string, path: string | null): Promise<{ text: string; counts: Record<string, number> }> {
+  const emails: SecretHit[] = [...text.matchAll(EMAIL)].map((m) => ({ ruleId: 'email', range: [m.index - m[1]!.length, m.index + m[0].length] }));
+  const hits = [...await scanSecrets(text, path ?? 'prompt.txt'), ...emails]
+    .filter((h) => h.range[1] > h.range[0])
+    .sort((a, b) => a.range[0] - b.range[0] || b.range[1] - a.range[1]);
+  const counts: Record<string, number> = {};
+  let out = '';
+  let pos = 0;
+  for (let i = 0; i < hits.length;) {
+    const { ruleId, range: [start] } = hits[i]!;
+    let end = hits[i]!.range[1];
+    while (++i < hits.length && hits[i]!.range[0] < end) end = Math.max(end, hits[i]!.range[1]);
+    out += `${text.slice(pos, start)}[REDACTED:${ruleId}]${'\n'.repeat(text.slice(start, end).split('\n').length - 1)}`;
+    pos = end;
+    counts[ruleId] = (counts[ruleId] ?? 0) + 1;
+  }
+  return { text: out + text.slice(pos), counts };
+}
+
+export interface Policy {
+  provider: 'gemini' | 'ollama';
+  tier: 'unpaid' | 'paid';
+  visibility: 'public' | 'private';
+  cloudBlocked: boolean;
+  noticeAccepted: boolean;
+}
+
+/** 04 section 3.9.1: runs before any snapshot row exists and again before every model call. */
+export function gate(p: Policy): void {
+  if (p.provider !== 'gemini') return; // Ollama: loopback enforced in config.ts
+  // Ends "Use Ollama." instead only once CHA-55 is built.
+  if (p.cloudBlocked) throw new ChaError('policy', 'cloud_blocked', 'Cloud providers are blocked for this workspace. No local provider is available in this build (SEC-02 not built).');
+  if (!p.noticeAccepted) throw new ChaError('policy', 'notice_not_accepted', 'Data-egress notice not accepted.');
+  if (p.visibility === 'private' && p.tier === 'unpaid') {
+    throw new ChaError('policy', 'private_unpaid', 'Private repository: the unpaid Gemini tier is not allowed (SEC-01).');
+  }
+}
+
+/** The choke point (04 section 3.9.1): the gate, then a second redaction pass with no path over each text. */
+export async function outbound(texts: string[], p: Policy): Promise<{ texts: string[]; counts: Record<string, number> }> {
+  gate(p);
+  const counts: Record<string, number> = {};
+  const out: string[] = [];
+  for (const t of texts) {
+    const r = await redact(t, null);
+    out.push(r.text);
+    for (const [rule, n] of Object.entries(r.counts)) counts[rule] = (counts[rule] ?? 0) + n;
+  }
+  return { texts: out, counts };
+}
+
+/** One retrieved excerpt: the chunk's path, 1-based inclusive lines and redacted text. No database ID (SEC-04). */
+export interface Excerpt {
+  path: string;
+  start_line: number;
+  end_line: number;
+  text: string;
+}
+
+/** DD-14: the first 16 hex digits of SHA-256 over the SHA, the question and the sorted `path:start-end` list. */
+export function promptNonce(sha: string, question: string, excerpts: Excerpt[]): string {
+  const ranges = excerpts.map((e) => `${e.path}:${e.start_line}-${e.end_line}`).sort();
+  return createHash('sha256').update(`${sha}\n${question}\n${ranges.join(',')}`).digest('hex').slice(0, 16);
+}
+
+// 04 section 3.9.3 scrub. Every delimiter contains the nonce, so removing the nonce itself neutralises any
+// forged delimiter; general characters such as Java's `>>>` stay intact, so verbatim quotes still match.
+const scrub = (s: string, nonce: string) => s.replaceAll(nonce, '[nonce removed]');
+
+/** 04 sections 3.9.3 and 3.10.3: each excerpt between nonce-bearing delimiters, every line prefixed `n| `. */
+export function wrap(excerpts: Excerpt[], nonce: string): string {
+  return excerpts.map((e) => {
+    const lines = scrub(e.text, nonce).split('\n').map((line, i) => `${e.start_line + i}| ${line}`);
+    return `<<<CHA-${nonce} path="${scrub(e.path, nonce)}" lines=${e.start_line}-${e.end_line}>>>\n${lines.join('\n')}\n<<<END CHA-${nonce}>>>`;
+  }).join('\n\n');
+}
+
+/** The question gets its own delimiters (04 section 3.9.3). */
+export function wrapQuestion(question: string, nonce: string): string {
+  return `<<<QUESTION-${nonce}>>>\n${scrub(question, nonce)}\n<<<END QUESTION-${nonce}>>>`;
 }
