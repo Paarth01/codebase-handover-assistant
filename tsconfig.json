@@ -11,6 +11,7 @@
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,
     "isolatedModules": true,
+    "rewriteRelativeImportExtensions": true,
     "skipLibCheck": true
   },
   "include": ["src", "test", "eval"]

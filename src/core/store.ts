@@ -1,6 +1,8 @@
 import * as sqlite from 'node:sqlite';
-import { mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { setImmediate as yieldToLoop } from 'node:timers/promises';
+import { ChaError } from './config';
 
 // Node 26 renamed DatabaseSync to Database (DEP0210); Node 22-24 export only DatabaseSync (04 section 4.5).
 export const Db = (sqlite as { Database?: typeof sqlite.DatabaseSync }).Database ?? sqlite.DatabaseSync;
@@ -8,7 +10,7 @@ export type Database = InstanceType<typeof Db>;
 
 export const SCHEMA_VERSION = 1;
 
-// 04 section 4.2, verbatim. store.open() (W1) reads PRAGMA user_version first: 0 = new file, 1 = this schema.
+// 04 section 4.2, verbatim. open() reads PRAGMA user_version first: 0 = new file, 1 = this schema.
 export const SCHEMA = `
 PRAGMA user_version = ${SCHEMA_VERSION};
 
@@ -196,9 +198,306 @@ CREATE TABLE IF NOT EXISTS open_questions (
 );
 `;
 
-/** Runs at every store.open() from W1: fails fast if this SQLite build lacks FTS5 (04 section 4.5). */
+/** Runs at every open(): fails fast if this SQLite build lacks FTS5 (04 section 4.5). */
 export function probeFts5(db: Database): void {
   db.exec('CREATE VIRTUAL TABLE temp.cha_probe USING fts5(x); DROP TABLE temp.cha_probe;');
+}
+
+/**
+ * Opens one database file (04 section 4.5). Only indexing passes `create: true`; every other path refuses a
+ * missing file. A file this code cannot use is closed again before the error leaves, so no handle leaks.
+ */
+export function open(file: string, { create }: { create: boolean }): Database {
+  if (!create && !existsSync(file)) throw new ChaError('not_found', 'not_indexed', 'Repository not indexed');
+  const db = new Db(file, { timeout: 5_000 }); // busy timeout (proposed); allowExtension stays false
+  try {
+    db.exec('PRAGMA foreign_keys = ON');
+    probeFts5(db);
+    const { user_version: v } = db.prepare('PRAGMA user_version').get() as { user_version: number };
+    if (v !== 0 && v !== SCHEMA_VERSION) throw new ChaError('conflict', 'schema_mismatch', 'Purge and re-index');
+    // Only indexing may write the schema: a read path never adds CHA's tables to some other SQLite file.
+    if (v === 0 && !create) throw new ChaError('not_found', 'not_indexed', 'Repository not indexed');
+    db.exec(SCHEMA); // idempotent (IF NOT EXISTS)
+    return db;
+  } catch (e) {
+    db.close();
+    throw e;
+  }
+}
+
+/** Runs fn inside one transaction. fn must be synchronous: never await inside. Nested calls join the outer one. */
+export function tx<T>(db: Database, fn: () => T): T {
+  if (db.isTransaction) return fn();
+  db.exec('BEGIN');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (e) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+// Row shapes mirror the DDL (snake_case), so values bind and read without a mapping layer.
+
+export type Visibility = 'public' | 'private';
+export type SnapshotStatus = 'indexing' | 'ready' | 'failed';
+export type SkipReason = 'binary' | 'too_large' | 'vendored' | 'not_regular' | 'unsafe_path' | 'long_lines' | 'secret_path';
+export interface EmbeddingKey { model: string; dim: number; prefixVersion: string }
+
+export interface RepoRow {
+  id: number; repo_root: string; sha: string; commit_time_ms: number; visibility: Visibility;
+  cloud_notice_at: number | null; embed_model: string; embed_dim: number; embed_prefix_version: string;
+  grammar_versions: string; module_root: string; index_prefix: string; status: SnapshotStatus;
+  error: string | null; stats: string; warnings: string; created_at: number; updated_at: number;
+}
+export type NewSnapshot = Pick<RepoRow, 'repo_root' | 'sha' | 'commit_time_ms' | 'visibility' | 'embed_model' | 'embed_dim'
+  | 'embed_prefix_version' | 'grammar_versions' | 'module_root' | 'index_prefix'>;
+
+export function getSnapshot(db: Database, id: number): RepoRow {
+  const row = db.prepare('SELECT * FROM repos WHERE id = ?').get(id) as RepoRow | undefined;
+  if (!row) throw new ChaError('not_found', 'unknown_snapshot', `No snapshot with ID ${id}.`);
+  return row;
+}
+
+/**
+ * Creates or reuses the snapshot row on its unique key (04 section 3.4.1 step 3, FR-08). A `ready` row is
+ * returned unchanged; any other row goes back to `indexing` with its error cleared, so a re-run resumes.
+ * The first snapshot binds the file to its repository (one file per repository, 04 section 4; repo_root is what
+ * 3.13.1's repoKey hashes) and its visibility binds every later one (DD-17). module_root is not in the key, but
+ * files.module was derived from it, so a re-run with another module root is refused rather than silently ignored.
+ */
+export function upsertSnapshot(db: Database, s: NewSnapshot, now = Date.now()): RepoRow {
+  return tx(db, () => {
+    const first = db.prepare('SELECT repo_root, visibility FROM repos ORDER BY id LIMIT 1').get() as
+      Pick<RepoRow, 'repo_root' | 'visibility'> | undefined;
+    if (first && first.repo_root !== s.repo_root) {
+      throw new ChaError('invalid', 'repo_mismatch',
+        `This database file belongs to the repository at ${first.repo_root}: index ${s.repo_root} into another --db file.`);
+    }
+    if (first && first.visibility !== s.visibility) {
+      throw new ChaError('invalid', 'visibility_mismatch',
+        `This repository was first indexed as ${first.visibility}; purge it to change the visibility (DD-17).`);
+    }
+    db.prepare(`INSERT INTO repos (repo_root, sha, commit_time_ms, visibility, embed_model, embed_dim, embed_prefix_version,
+                                   grammar_versions, module_root, index_prefix, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (sha, embed_model, embed_dim, embed_prefix_version, index_prefix) DO NOTHING`)
+      .run(s.repo_root, s.sha, s.commit_time_ms, s.visibility, s.embed_model, s.embed_dim, s.embed_prefix_version,
+        s.grammar_versions, s.module_root, s.index_prefix, now, now);
+    const row = db.prepare(`SELECT * FROM repos WHERE sha = ? AND embed_model = ? AND embed_dim = ?
+                            AND embed_prefix_version = ? AND index_prefix = ?`)
+      .get(s.sha, s.embed_model, s.embed_dim, s.embed_prefix_version, s.index_prefix) as unknown as RepoRow;
+    if (row.module_root !== s.module_root) {
+      throw new ChaError('conflict', 'module_root_mismatch', `Snapshot ${row.id} was indexed with module root "${row.module_root}": `
+        + 'index again with that module root, or into another database file.');
+    }
+    if (row.status === 'ready') return row;
+    db.prepare("UPDATE repos SET status = 'indexing', error = NULL, commit_time_ms = ?, grammar_versions = ?, updated_at = ? WHERE id = ?")
+      .run(s.commit_time_ms, s.grammar_versions, now, row.id);
+    return getSnapshot(db, row.id);
+  });
+}
+
+/** Status transition; `failed` needs an error code such as `cancelled` (a CHECK enforces it). */
+export function setStatus(db: Database, id: number, status: SnapshotStatus, error: string | null = null, now = Date.now()): void {
+  db.prepare('UPDATE repos SET status = ?, error = ?, updated_at = ? WHERE id = ?').run(status, error, now, id);
+}
+
+/** Per-stage durations and counts (04 section 3.4.1 step 4) and confidence warnings, stored as JSON. */
+export function setStats(db: Database, id: number, stats: object, warnings: object[], now = Date.now()): void {
+  db.prepare('UPDATE repos SET stats = ?, warnings = ?, updated_at = ? WHERE id = ?')
+    .run(JSON.stringify(stats), JSON.stringify(warnings), now, id);
+}
+
+/** Every snapshot in the file, newest first. */
+export function listSnapshots(db: Database): RepoRow[] {
+  return db.prepare('SELECT * FROM repos ORDER BY id DESC').all() as unknown as RepoRow[];
+}
+
+/** DD-15: the newest `ready` snapshot whose embedding settings match the configuration. */
+export function latestReadySnapshot(db: Database, e: EmbeddingKey): RepoRow | undefined {
+  return db.prepare(`SELECT * FROM repos WHERE status = 'ready' AND embed_model = ? AND embed_dim = ? AND embed_prefix_version = ?
+                     ORDER BY id DESC LIMIT 1`).get(e.model, e.dim, e.prefixVersion) as RepoRow | undefined;
+}
+
+export interface FileRow {
+  path: string; module: string; language: string | null; size_bytes: number; line_count: number | null;
+  skip_reason: SkipReason | null; in_index_prefix: 0 | 1;
+}
+
+/**
+ * Inserts the snapshot's files, idempotently on (repo_id, path), in one transaction; returns path -> file ID
+ * for the given rows. Callers batch at most 500 rows per call (04 section 3.4.7).
+ * `ON CONFLICT ... DO NOTHING` rather than 04's `INSERT OR IGNORE`: OR IGNORE also skips rows that break a
+ * CHECK, silently losing them (local test); this form ignores only the duplicate.
+ */
+export function insertFiles(db: Database, snapshotId: number, rows: FileRow[]): Map<string, number> {
+  const insert = db.prepare(`INSERT INTO files (repo_id, path, module, language, size_bytes, line_count, skip_reason, in_index_prefix)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (repo_id, path) DO NOTHING`);
+  const select = db.prepare('SELECT id FROM files WHERE repo_id = ? AND path = ?');
+  return tx(db, () => new Map(rows.map((r) => {
+    insert.run(snapshotId, r.path, r.module, r.language, r.size_bytes, r.line_count, r.skip_reason, r.in_index_prefix);
+    return [r.path, (select.get(snapshotId, r.path) as { id: number }).id];
+  })));
+}
+
+/** Paths of the snapshot's files without a skip reason: the files git mining covers (FR-02), inside the index prefix or not. */
+export function keptPaths(db: Database, snapshotId: number): string[] {
+  return (db.prepare('SELECT path FROM files WHERE repo_id = ? AND skip_reason IS NULL').all(snapshotId) as { path: string }[]).map((r) => r.path);
+}
+
+/** `tokens` is the identifier sub-token column of chunks_fts (04 section 3.4.4); it is not stored in `chunks`. */
+export interface ChunkRow {
+  file_id: number; path: string; kind: 'symbol' | 'window'; symbol: string | null; language: string | null;
+  start_line: number; end_line: number; text: string; redactions: number; tokens: string;
+}
+
+/**
+ * 04 section 4.3: in one transaction, insert each chunk idempotently on its natural key and write its FTS
+ * row only when the insert changed a row, with rowid = chunks.id. Returns the number of new chunks.
+ */
+export function insertChunks(db: Database, snapshotId: number, rows: ChunkRow[]): number {
+  const insert = db.prepare(`INSERT INTO chunks (repo_id, file_id, path, kind, symbol, language, start_line, end_line, text, redactions)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             ON CONFLICT (repo_id, path, kind, start_line, end_line) DO NOTHING`);
+  const fts = db.prepare('INSERT INTO chunks_fts (rowid, text, tokens) VALUES (?, ?, ?)');
+  return tx(db, () => {
+    let inserted = 0;
+    for (const r of rows) {
+      const { changes, lastInsertRowid } = insert.run(snapshotId, r.file_id, r.path, r.kind, r.symbol, r.language,
+        r.start_line, r.end_line, r.text, r.redactions);
+      if (Number(changes) === 1) {
+        fts.run(lastInsertRowid, r.text, r.tokens);
+        inserted++;
+      }
+    }
+    return inserted;
+  });
+}
+
+/** 04 section 4.3 rule 4: run at the end of the chunk stage; a mismatch fails the index run. */
+export function assertFtsInSync(db: Database, snapshotId: number): void {
+  const { chunks, fts } = db.prepare(`SELECT (SELECT count(*) FROM chunks WHERE repo_id = ?) AS chunks,
+      (SELECT count(*) FROM chunks_fts f JOIN chunks c ON c.id = f.rowid WHERE c.repo_id = ?) AS fts`)
+    .get(snapshotId, snapshotId) as { chunks: number; fts: number };
+  if (chunks !== fts) throw new Error(`chunks_fts out of sync for snapshot ${snapshotId}: ${chunks} chunks, ${fts} FTS rows`);
+}
+
+/**
+ * 04 section 3.7 step 1. `match` must already be the sanitised OR query of 3.4.4 (only quoted [a-z0-9] tokens);
+ * it is bound as a parameter. `pathPrefix` restricts to one module without LIKE escaping. Lower bm25 is better.
+ */
+export function ftsSearch(db: Database, snapshotId: number, match: string, limit = 20, pathPrefix = ''): number[] {
+  return (db.prepare(`SELECT c.id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
+                      WHERE chunks_fts MATCH ? AND c.repo_id = ? AND substr(c.path, 1, length(?)) = ?
+                      ORDER BY bm25(chunks_fts), c.path, c.start_line LIMIT ?`)
+    .all(match, snapshotId, pathPrefix, pathPrefix, limit) as { id: number }[]).map((r) => r.id);
+}
+
+export interface StoredChunk {
+  id: number; file_id: number; path: string; kind: 'symbol' | 'window'; symbol: string | null; language: string | null;
+  start_line: number; end_line: number; text: string; redactions: number;
+}
+
+/** Chunks by ID, ordered by their natural key (never by row ID, NFR-04). */
+export function getChunks(db: Database, ids: number[]): StoredChunk[] {
+  return db.prepare(`SELECT id, file_id, path, kind, symbol, language, start_line, end_line, text, redactions FROM chunks
+                     WHERE id IN (SELECT value FROM json_each(?)) ORDER BY path, start_line, end_line, kind`)
+    .all(JSON.stringify(ids)) as unknown as StoredChunk[];
+}
+
+/** The next chunks still lacking a vector, in a fixed order, for one embedding batch (04 section 3.4.5). */
+export function pendingChunks(db: Database, snapshotId: number, limit: number): Pick<StoredChunk, 'id' | 'path' | 'symbol' | 'text'>[] {
+  return db.prepare(`SELECT id, path, symbol, text FROM chunks WHERE repo_id = ? AND embedding IS NULL
+                     ORDER BY path, start_line, end_line, kind LIMIT ?`)
+    .all(snapshotId, limit) as unknown as Pick<StoredChunk, 'id' | 'path' | 'symbol' | 'text'>[];
+}
+
+/**
+ * 04 section 4.4: stores one batch of (already L2-normalised) vectors as Float32 BLOBs in one transaction,
+ * with the snapshot's own model, dimension and prefix version, so a vector can never carry other metadata.
+ */
+export function setEmbeddings(db: Database, snapshot: RepoRow, rows: { id: number; vector: Float32Array }[], now = Date.now()): void {
+  const update = db.prepare(`UPDATE chunks SET embedding = ?, embed_model = ?, embed_dim = ?, embed_prefix_version = ?, embedded_at = ?
+                             WHERE id = ? AND repo_id = ? AND embedding IS NULL`);
+  tx(db, () => {
+    for (const { id, vector } of rows) {
+      if (vector.length !== snapshot.embed_dim) throw new Error(`Vector for chunk ${id} has ${vector.length} values, expected ${snapshot.embed_dim}`);
+      const { changes } = update.run(vector, snapshot.embed_model, snapshot.embed_dim, snapshot.embed_prefix_version, now, id, snapshot.id);
+      if (Number(changes) !== 1) throw new Error(`Chunk ${id} is not a pending chunk of snapshot ${snapshot.id}`);
+    }
+  });
+}
+
+/** The snapshot's chunks that hold a vector (NFR-10 counts, NFR-18 ceiling). */
+export function embeddedCount(db: Database, snapshotId: number): number {
+  return (db.prepare('SELECT count(embedding) AS n FROM chunks WHERE repo_id = ?').get(snapshotId) as { n: number }).n;
+}
+
+/**
+ * 04 sections 3.7 and 4.4: the snapshot's vectors as one contiguous row-major matrix plus chunk IDs, in the
+ * fixed order path, start_line, end_line, kind. Reads pages of 5,000 rows and yields between them (NFR-17).
+ * Fails with reindex_needed if any embedded chunk of the snapshot has other embedding settings (FR-07).
+ */
+export async function loadVectors(db: Database, snapshotId: number, e: EmbeddingKey): Promise<{ ids: Int32Array; matrix: Float32Array }> {
+  const { embedded, matching } = db.prepare(`SELECT count(embedding) AS embedded,
+      count(CASE WHEN embed_model = ? AND embed_dim = ? AND embed_prefix_version = ? THEN 1 END) AS matching
+      FROM chunks WHERE repo_id = ?`).get(e.model, e.dim, e.prefixVersion, snapshotId) as { embedded: number; matching: number };
+  if (embedded !== matching) {
+    throw new ChaError('conflict', 'reindex_needed', 'The embedding model, dimension or prefix version changed: re-index this repository.');
+  }
+  const page = db.prepare(`SELECT id, embedding FROM chunks
+                           WHERE repo_id = ? AND embed_model = ? AND embed_dim = ? AND embed_prefix_version = ?
+                           ORDER BY path, start_line, end_line, kind LIMIT ? OFFSET ?`);
+  const ids = new Int32Array(matching);
+  const matrix = new Float32Array(matching * e.dim);
+  const PAGE = 5_000;
+  for (let offset = 0; offset < matching; offset += PAGE) {
+    const rows = page.all(snapshotId, e.model, e.dim, e.prefixVersion, PAGE, offset) as { id: number; embedding: Uint8Array }[];
+    rows.forEach((r, i) => {
+      ids[offset + i] = r.id;
+      matrix.set(new Float32Array(r.embedding.slice().buffer), (offset + i) * e.dim); // copy: no alignment assumption
+    });
+    await yieldToLoop();
+  }
+  return { ids, matrix };
+}
+
+export interface AuthorRow { display_name: string; email_hash: string; is_bot: 0 | 1; first_commit_at: number; last_commit_at: number }
+/** One author's history on one file at the SHA, keyed by path and e-mail hash (FR-10). */
+export interface AuthorshipRow {
+  path: string; email_hash: string; created_file: 0 | 1; changes: number; others_changes: number;
+  lines_added: number; lines_deleted: number; last_change_at: number;
+}
+
+/**
+ * Git mining output is derived data: deleted and rewritten for the snapshot in one transaction (04 section
+ * 3.4.6). Pass authors in history order, oldest first, so lower author IDs mean "first seen" (3.6.2). Each
+ * authorship row must name a `files` path and an author in `authors`. `files.revisions` becomes the file's
+ * non-bot commits: each commit has one author, so that is the sum of non-bot authors' changes.
+ */
+export function replaceAuthorship(db: Database, snapshotId: number, authors: AuthorRow[], rows: AuthorshipRow[]): void {
+  tx(db, () => {
+    db.prepare('DELETE FROM file_authorship WHERE repo_id = ?').run(snapshotId);
+    db.prepare('DELETE FROM authors WHERE repo_id = ?').run(snapshotId);
+    const author = db.prepare(`INSERT INTO authors (repo_id, display_name, email_hash, is_bot, first_commit_at, last_commit_at)
+                               VALUES (?, ?, ?, ?, ?, ?)`);
+    for (const a of authors) author.run(snapshotId, a.display_name, a.email_hash, a.is_bot, a.first_commit_at, a.last_commit_at);
+    const share = db.prepare(`INSERT INTO file_authorship (repo_id, file_id, author_id, created_file, changes, others_changes,
+                                                           lines_added, lines_deleted, last_change_at)
+                              SELECT f.repo_id, f.id, a.id, ?, ?, ?, ?, ?, ? FROM files f JOIN authors a ON a.repo_id = f.repo_id
+                              WHERE f.repo_id = ? AND f.path = ? AND a.email_hash = ?`);
+    for (const r of rows) {
+      const { changes } = share.run(r.created_file, r.changes, r.others_changes, r.lines_added, r.lines_deleted, r.last_change_at,
+        snapshotId, r.path, r.email_hash);
+      if (Number(changes) !== 1) throw new Error(`Authorship row for ${r.path} names an unknown file or author`);
+    }
+    db.prepare(`UPDATE files SET revisions = (SELECT coalesce(sum(fa.changes), 0) FROM file_authorship fa
+                  JOIN authors a ON a.id = fa.author_id WHERE fa.file_id = files.id AND a.is_bot = 0)
+                WHERE repo_id = ?`).run(snapshotId);
+  });
 }
 
 /**

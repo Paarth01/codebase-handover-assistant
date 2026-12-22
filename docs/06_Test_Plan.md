@@ -329,7 +329,7 @@ The planted values follow each rule's documented format. Whether a rule also che
 
 | TC | Req | v2 | Description | Input | Expected result | Level | Auto |
 |---|---|---|---|---|---|---|---|
-| TC-16 | FR-10 | changed | Rename followed | `history` fixture | The git spy shows `git log --use-mailmap --no-merges --find-renames --numstat -z` with `%aN` and `%aE` in the format; F1 authorship includes commits 3 and 4 (before the rename); Avery FA = 1, DL = 4 | I | Y |
+| TC-16 | FR-10 | changed | Rename followed | `history` fixture | The git spy shows `git log --use-mailmap --diff-merges=first-parent --find-renames --numstat -z` (merges listed but never counted; 04 Week 1 notes) with `%aN` and `%aE` in the format; F1 authorship includes commits 3 and 4 (before the rename); Avery FA = 1, DL = 4 | I | Y |
 | TC-17 | FR-10 | = | `.mailmap` merge | `history` fixture | `A. Lane` and `Avery Lane` form one `authors` row; F4 Avery DL = 3, DOA 4.6605 | I | Y |
 | TC-18 | FR-11 | = | Bot excluded | Commit 9 by `dependabot[bot]` | Bot listed under excluded identities; contributes to no DOA; F5 has no author | U | Y |
 | TC-19 | FR-12 | = | DOA against the hand calculation | Authorship rows for F1–F6 | Every DOA within 0.0005 of the table in 3.2; author sets equal exactly | U | Y |

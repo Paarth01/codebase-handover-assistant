@@ -1,8 +1,12 @@
 // Builds the deterministic fixture git repositories into .fixtures/ (06 sections 3.1 to 3.3; 07 CHA-08 v0).
 // Runs as Vitest's global setup and directly: `node test/fixtures/build.mts` (Node 22.18+ strips the types).
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+// The planted secrets come from the W0 spike generator, so the fixture and TC-139 share one set of values. It is a
+// dependency-free module imported with its .ts extension, so plain `node` loads it too (rewriteRelativeImportExtensions).
+import { spikeSecretSamples } from '../../src/core/secret-samples.ts';
 
 export const FIXTURES_DIR = join(process.cwd(), '.fixtures');
 
@@ -16,7 +20,10 @@ const ASHA_RAE: Person = ['Asha Rae', 'asha.rae@fixture.invalid']; // deliberate
 const BOT: Person = ['dependabot[bot]', 'dependabot@fixture.invalid'];
 const ROBIN: Person = ['Robin Vale', 'robin@fixture.invalid'];
 
-type Step = readonly [who: Person, action: 'add' | 'edit' | 'rename', path: string, to?: string];
+// 'import' writes every entry of the repository's `files` in one commit; its path is only the commit label.
+type Step = readonly [who: Person, action: 'add' | 'edit' | 'rename' | 'import', path: string, to?: string];
+// A symlink is written straight into the git index, never onto the filesystem (06 section 3.1).
+type Content = string | Uint8Array | { link: string };
 
 // 06 section 3.2: the `history` commit plan. Commit n is dated 2026-01-01 + (n - 1) days at 09:00 UTC.
 const HISTORY: Step[] = [
@@ -76,6 +83,100 @@ class Owner {
 }
 `;
 
+const OWNER_PATH = 'src/main/java/org/fixture/owner/OwnerController.java';
+/** 06 section 3.3: after the HEAD check, one line outside every cited span is edited in the work tree and left uncommitted. */
+export const UNCOMMITTED_EDIT = '// uncommitted work-tree edit: never indexed (FR-01)';
+const JAVA = 'src/main/java/org/fixture';
+
+/** Fake values derived from a fixed label, so nothing secret-shaped is committed (06 section 3.1). */
+const derived = (label: string, length: number) => createHash('sha256').update(`cha-fixture:${label}`).digest('base64url').slice(0, length);
+
+/**
+ * 06 section 3.3 `content`: commit 1 adds OwnerController.java; commit 2 (P) adds every other file at once
+ * (FR-16's imported history). Covers the skip reasons (TC-03), line windows (TC-06), Python as windows at baseline
+ * (07 rung 5) and the planted secrets for CHA-17: the 9 preset values of spikeSecretSamples() plus one e-mail
+ * address (10 planted), 3 values outside every preset family and 5 benign look-alikes. The GCP rule checks only
+ * .json files (DL-25), so that value sits in its own .json file.
+ */
+function contentFiles(): Record<string, Content> {
+  const samples = spikeSecretSamples();
+  const s = (family: string): string => {
+    const value = samples.find((x) => x.family === family)?.value;
+    if (value === undefined) throw new Error(`No spike secret sample for ${family}`);
+    return value;
+  };
+  const lines = (n: number, line: (i: number) => string) => Array.from({ length: n }, (_, i) => `${line(i + 1)}\n`).join('');
+  return {
+    [OWNER_PATH]: OWNER_CONTROLLER,
+    'src/main/python/fixture/users.py': `"""User lookups for the fixture."""
+
+
+class UserStore:
+    def __init__(self):
+        self.names = {}
+
+    def save(self, uid, name):
+        self.names[uid] = name
+
+
+def get_user_name(store, uid):
+    return store.names.get(uid, "unknown")
+`,
+    'src/main/resources/application.properties': lines(130, (i) => `fixture.setting.${i}=value-${i}`),
+    [`${JAVA}/broken/Broken.java`]: `package org.fixture.broken;
+
+public class Broken {
+    public void unfinished( {
+        return;
+    }
+}
+`,
+    // bigMethod spans lines 4-303 (300 lines, over R5's 150).
+    [`${JAVA}/big/BigMethod.java`]: `package org.fixture.big;\n\npublic class BigMethod {\n    public int bigMethod() {\n`
+      + `        int total = 0;\n${lines(296, (i) => `        total += ${i};`)}        return total;\n    }\n}\n`,
+    'assets/logo.png': Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]),
+    'data/huge.txt': lines(20_000, () => 'x'.repeat(99)), // 2,000,000 bytes
+    'vendor/lib/thirdparty.js': 'module.exports = function thirdParty() {\n  return 1;\n};\n',
+    'src/main/resources/static/app.bundle.js': `var fixture=[${Array.from({ length: 2_000 }, (_, i) => i).join(',')}];\n`, // one line of 8,904 characters
+    '.env': `STRIPE_SECRET_KEY=${s('Stripe')}\nDATABASE_URL=${s('database connection string')}\n`,
+    'keys/dev.pem': `${s('private key')}\n`,
+    link_out: { link: '/etc/passwd' },
+    'config/app-secrets.properties': [
+      '# Fixture settings with planted fake secrets (06 section 3.3). Generated at build time; none is real.',
+      `build.url=${s('basic auth')}`,
+      `mongo.url=${s('database connection string')}`,
+      s('AWS'),
+      `github.token=${s('GitHub')}`,
+      `stripe.key=${s('Stripe')}`,
+      `openai.key=${s('OpenAI')}`,
+      `signing.key=${s('private key')}`,
+      '# Outside every preset family: measured, not gated',
+      `API_SECRET=${derived('api-secret', 40)}`,
+      `password=${derived('password', 14)}`,
+      `client_secret=${derived('client-secret', 32)}`,
+      '# Benign look-alikes: must stay unchanged',
+      'password.label=Password',
+      'token_count = 42',
+      'request.id=123e4567-e89b-42d3-a456-556642440000',
+      '# fixed in af0eade17a4cfabd51b19075c25cc8045a2dda68',
+      'secret_santa_enabled=true',
+      '',
+    ].join('\n'),
+    'config/service-account.json': `${s('GCP')}\n`,
+    [`${JAVA}/secrets/SecretsHolder.java`]: `package org.fixture.secrets;
+
+public class SecretsHolder {
+    static final String SLACK_TOKEN = "${s('Slack')}";
+    static final String ONCALL_EMAIL = "oncall-team@corp.invalid";
+
+    public String slackToken() {
+        return SLACK_TOKEN;
+    }
+}
+`,
+  };
+}
+
 function initialContent(path: string): string {
   if (path === 'README.md') return '# Fixture repository\n';
   if (path === '.mailmap') return 'Avery Lane <avery@fixture.invalid> A. Lane <alane@fixture.invalid>\n';
@@ -91,24 +192,33 @@ function edited(text: string, n: number): string {
   return text.endsWith('}\n') ? `${text.slice(0, -2)}    ${line}\n}\n` : `${text}${line}\n`;
 }
 
-function makeRepo(dir: string, steps: Step[], files: Record<string, string> = {}): string {
+type Git = (args: string[], extra?: Record<string, string>, input?: string) => string;
+
+function makeRepo(dir: string, steps: Step[], files: Record<string, Content> = {}, finish?: (git: Git) => void): string {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   const emptyConfig = join(FIXTURES_DIR, '.gitconfig-empty');
   writeFileSync(emptyConfig, '');
   // Isolate from the developer's git config so the SHAs are identical on every machine.
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyConfig };
-  const git = (args: string[], extra: Record<string, string> = {}) =>
+  const git: Git = (args, extra = {}, input) =>
     execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', ...args],
-      { cwd: dir, env: { ...env, ...extra }, encoding: 'utf8' });
-  const write = (path: string, text: string) => {
+      { cwd: dir, env: { ...env, ...extra }, encoding: 'utf8', input });
+  const write = (path: string, content: Content) => {
+    if (typeof content === 'object' && 'link' in content) {
+      const oid = git(['hash-object', '-w', '--stdin'], {}, content.link).trim();
+      git(['update-index', '--add', '--cacheinfo', `120000,${oid},${path}`]);
+      git(['update-index', '--skip-worktree', '--', path]); // so `git add -A` keeps the entry although no file exists
+      return;
+    }
     mkdirSync(dirname(join(dir, path)), { recursive: true });
-    writeFileSync(join(dir, path), text);
+    writeFileSync(join(dir, path), content);
   };
   git(['init', '-q']);
   steps.forEach(([[name, email], action, path, to], i) => {
     const n = i + 1;
     if (action === 'add') write(path, files[path] ?? initialContent(path));
+    if (action === 'import') for (const [p, content] of Object.entries(files)) write(p, content);
     if (action === 'edit') write(path, edited(readFileSync(join(dir, path), 'utf8'), n));
     if (action === 'rename' && to) {
       git(['mv', '--', path, to]);
@@ -123,15 +233,73 @@ function makeRepo(dir: string, steps: Step[], files: Record<string, string> = {}
       GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email, GIT_COMMITTER_DATE: date,
     });
   });
+  finish?.(git);
   return git(['rev-parse', 'HEAD']).trim();
+}
+
+/*
+ * 06 section 3.1 `repo-config` (TQ-14, TC-133): a repository whose own .git/config, attributes and hooks name a
+ * marker program under every key that could make git run a program. Each marker appends its key to
+ * .git/cha-markers.log, so any git call that runs one leaves the log behind. HEAD is a commit with a (fake) PGP
+ * signature, so signature verification would run gpg.program; its tree adds a symlink and a submodule entry
+ * for the ls-tree format check; a replace ref swaps a.txt's blob; a promisor remote makes a missing object
+ * trigger a lazy fetch. All of it is configured after the commits, so the builder itself never runs a marker.
+ */
+const MARKER_HOOKS = ['post-checkout', 'post-index-change', 'reference-transaction', 'pre-auto-gc', 'post-merge', 'pre-commit'];
+
+function finishRepoConfig(dir: string, git: Git): void {
+  const gitDir = join(dir, '.git');
+  const slash = (p: string) => p.replaceAll('\\', '/'); // git for Windows reads C:/... paths; sh runs the scripts
+  const log = slash(join(gitDir, 'cha-markers.log'));
+  const marker = (file: string, name: string) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `#!/bin/sh\necho ${name} >> '${log}'\nexit 1\n`, { mode: 0o755 });
+    return slash(file);
+  };
+  const bin = (key: string) => marker(join(gitDir, 'cha-bin', `${key}.sh`), key);
+  for (const hook of MARKER_HOOKS) marker(join(gitDir, 'cha-hooks', hook), `hook-${hook}`);
+
+  const date = '1767949200 +0000'; // 2026-01-09T09:00:00Z, after the three planned commits
+  const linkBlob = git(['hash-object', '-w', '--stdin'], {}, 'a.txt').trim();
+  const first = git(['rev-list', '--max-parents=0', 'HEAD']).trim();
+  const tree = git(['mktree', '-z'], {}, `${git(['ls-tree', '-z', 'HEAD'])}120000 blob ${linkBlob}\tlink\x00160000 commit ${first}\tsub\x00`).trim();
+  const signed = git(['hash-object', '-t', 'commit', '-w', '--stdin'], {}, [
+    `tree ${tree}`, `parent ${git(['rev-parse', 'HEAD']).trim()}`,
+    `author ${ROBIN[0]} <${ROBIN[1]}> ${date}`, `committer ${ROBIN[0]} <${ROBIN[1]}> ${date}`,
+    'gpgsig -----BEGIN PGP SIGNATURE-----', ' ', ' iQEzBAABCAAdFiEEZml4dHVyZSBzaWduYXR1cmUgbm90IHJlYWw=', ' =cha0',
+    ' -----END PGP SIGNATURE-----', '', 'fixture commit 4: signed, with a symlink and a submodule entry', '',
+  ].join('\n')).trim();
+  git(['update-ref', 'refs/heads/main', signed]);
+  git(['replace', git(['rev-parse', 'HEAD:a.txt']).trim(), git(['hash-object', '-w', '--stdin'], {}, 'replaced by refs/replace\n').trim()]);
+
+  const config: [string, string][] = [
+    ['core.fsmonitor', bin('fsmonitor')], ['core.pager', bin('pager')], ['core.hooksPath', slash(join(gitDir, 'cha-hooks'))],
+    ['diff.external', bin('diff-external')], ['diff.cha.command', bin('diff-command')], ['diff.cha.textconv', bin('textconv')],
+    ['filter.cha.clean', bin('filter-clean')], ['filter.cha.smudge', bin('filter-smudge')], ['filter.cha.process', bin('filter-process')],
+    ['log.showSignature', 'true'], ['gpg.program', bin('gpg')], ['gpg.ssh.program', bin('gpg-ssh')], ['gpg.x509.program', bin('gpg-x509')],
+    ['core.sshCommand', bin('ssh-command')], ['core.askPass', bin('askpass')], ['core.editor', bin('editor')],
+    ['sequence.editor', bin('sequence-editor')], ['credential.helper', bin('credential-helper')],
+    ['core.repositoryformatversion', '1'], ['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true'],
+    ['remote.origin.url', slash(join(gitDir, 'cha-promisor'))], ['remote.origin.uploadpack', bin('uploadpack')],
+    ['protocol.allow', 'always'], ['protocol.file.allow', 'always'],
+  ];
+  for (const [key, value] of config) git(['config', '--local', key, value]);
 }
 
 export function buildAll(): Record<string, string> {
   mkdirSync(FIXTURES_DIR, { recursive: true });
+  // Commit 1 is unchanged from CHA-08 v0, so its SHA stays valid for tests that pin it; commit 2 is P.
+  const content = makeRepo(join(FIXTURES_DIR, 'content'),
+    [[ROBIN, 'add', OWNER_PATH], [ROBIN, 'import', 'the rest of the content fixture']], contentFiles());
+  // Line 2 is blank at P, so the edit lies outside every symbol chunk; the line count stays the same.
+  writeFileSync(join(FIXTURES_DIR, 'content', OWNER_PATH), OWNER_CONTROLLER.replace('\n\n', `\n${UNCOMMITTED_EDIT}\n`));
   return {
     history: makeRepo(join(FIXTURES_DIR, 'history'), HISTORY),
-    content: makeRepo(join(FIXTURES_DIR, 'content'), [[ROBIN, 'add', 'src/main/java/org/fixture/owner/OwnerController.java']],
-      { 'src/main/java/org/fixture/owner/OwnerController.java': OWNER_CONTROLLER }),
+    content,
+    'repo-config': makeRepo(join(FIXTURES_DIR, 'repo-config'),
+      [[ROBIN, 'add', '.gitattributes'], [ROBIN, 'add', 'a.txt'], [ROBIN, 'edit', 'a.txt']],
+      { '.gitattributes': '* diff=cha filter=cha\n', 'a.txt': 'one\n' },
+      (git) => finishRepoConfig(join(FIXTURES_DIR, 'repo-config'), git)),
   };
 }
 
