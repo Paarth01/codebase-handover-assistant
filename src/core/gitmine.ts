@@ -10,11 +10,20 @@ import { keptPaths, replaceAuthorship, type AuthorRow, type AuthorshipRow, type 
 // (which re-encodes names), so the user's git configuration cannot change the result (checked on git 2.43, W1).
 // --raw adds each file's status, which tells a new file (A) from an edit; numstat alone cannot. %P and --date-order
 // (no parent listed after its child, even with clock skew) let the lineage follow each commit's own ancestry.
-const LOG = ['log', '--use-mailmap', '--no-merges', '--find-renames', '--raw', '--numstat', '-z', '--reverse', '--date-order',
-  '--root', '--encoding=UTF-8', '--format=%x1e%H%x00%P%x00%at%x00%aN%x00%aE'];
+// Merges are listed, unlike FR-10's --no-merges, but never count as anyone's change: --diff-merges=first-parent gives
+// each merge one diff, against its first parent, so the walk can pass through it. --no-abbrev gives full blob ids,
+// which tell whether a merge kept another parent's version of a file.
+// ponytail: git diffs every merge, with rename detection; 600 back-merges that each carry a 1000-file inexact rename
+// took 37 s of git time (W1 probe; NFR-02 allows 30 min). Read merges in a second log with --no-renames if that matters.
+const LOG = ['log', '--use-mailmap', '--diff-merges=first-parent', '--find-renames', '--raw', '--no-abbrev', '--numstat', '-z',
+  '--reverse', '--date-order', '--root', '--encoding=UTF-8', '--format=%x1e%H%x00%P%x00%at%x00%aN%x00%aE'];
 
 interface Change { path: string; from: string | undefined; added: number; deleted: number }
-interface Commit { sha: string; parent: string | undefined; timeMs: number; name: string; email: string; changes: Change[]; created: Set<string> }
+/** A commit and its diff against its first parent; status and blob are each changed path's --raw status and new blob id. */
+interface Commit {
+  sha: string; parents: string[]; timeMs: number; name: string; email: string;
+  changes: Change[]; status: Map<string, string>; blob: Map<string, string>;
+}
 
 const truncated = () => new Error('git log output ended inside a record');
 
@@ -38,8 +47,8 @@ async function* fields(chunks: AsyncIterable<Buffer>): AsyncGenerator<string> {
  * "\x1e<sha>\0<parent shas>\0<at>\0<aN>\0<aE>\0", then, if files changed, "\n", per file the --raw record
  * ":<mode> <mode> <oid> <oid> <status>\0<path>\0" (status R<score> has "<old path>\0<new path>\0"), and then per file
  * "<added>\t<deleted>\t<path>\0", or "<added>\t<deleted>\t\0<old path>\0<new path>\0" for a rename. Binary files show "-" for both counts.
- * An empty commit is its header alone. Header values and rename paths are taken by position, so no name or
- * path can break the parse. Errors never quote a field: an e-mail must not reach a log (SEC-13).
+ * An empty commit, or a merge with its first parent's tree, is its header alone. Header values and rename paths are
+ * taken by position, so no name or path can break the parse. Errors never quote a field: an e-mail must not reach a log (SEC-13).
  */
 async function* commits(chunks: AsyncIterable<Buffer>): AsyncGenerator<Commit> {
   const it = fields(chunks);
@@ -53,18 +62,19 @@ async function* commits(chunks: AsyncIterable<Buffer>): AsyncGenerator<Commit> {
     if (field.startsWith('\x1e')) {
       if (commit) yield commit;
       const sha = field.slice(1);
-      const parents = (await next()).split(' ').filter(Boolean); // a root commit has none; --no-merges leaves at most one
+      const parents = (await next()).split(' ').filter(Boolean); // a root commit has none
       const at = await next();
       if (!isFullSha(sha) || !parents.every(isFullSha) || !/^\d+$/.test(at)) throw new Error('Unexpected git log header');
-      commit = { sha, parent: parents[0], timeMs: Number(at) * 1000, name: await next(), email: await next(), changes: [], created: new Set() };
+      commit = { sha, parents, timeMs: Number(at) * 1000, name: await next(), email: await next(), changes: [], status: new Map(), blob: new Map() };
       continue;
     }
-    const raw = /^\n?:\d+ \d+ [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/.exec(field);
+    const raw = /^\n?:\d+ \d+ [0-9a-f]+ ([0-9a-f]+) ([A-Z])\d*$/.exec(field);
     if (raw) {
       if (!commit) throw new Error('Unexpected git log record');
-      const path = await next();
-      if (raw[1] === 'A') commit.created.add(path);
-      else if (raw[1] === 'R' || raw[1] === 'C') await next(); // the numstat record carries the rename
+      let path = await next();
+      if (raw[2] === 'R' || raw[2] === 'C') path = await next(); // the numstat record carries the old path
+      commit.status.set(path, raw[2]!);
+      commit.blob.set(path, raw[1]!);
       continue;
     }
     const m = /^\n?(\d+|-)\t(\d+|-)\t(.*)$/s.exec(field);
@@ -92,46 +102,119 @@ export interface History { commits: number; authors: AuthorRow[]; rows: Authorsh
  * keyed by the salt (SEC-13); the raw address is never kept. FA is the author of the commit in which a
  * lineage first appears; DL their commits to it; AC the other non-bot authors' commits (FR-11). Bot rows are
  * kept, so they can be listed as excluded identities.
- * A change counts for the lineage its path had in the commit's own parent, found on the first-parent chain, so an
- * edit from a branch that forked before a rename counts for the renamed file even when the log lists a re-created
- * old path first; a new file (status A) starts its own lineage. The rows are the paths as the log leaves them.
- * ponytail: the --raw status is read only for A, so a path deleted and later re-added continues its old lineage
- * (and its creator). End the lineage on status D if that matters. The walk stops at a merge (--no-merges leaves
- * its parents out) and then takes the path's state in log order; list merges with --diff-merges=first-parent if that matters.
+ * A change counts for the lineage its path had in the commit's own parent, found by walking first parents, so an
+ * edit from a branch that forked before a rename counts for the renamed file whatever order the log lists them in; a
+ * new file (status A) starts its own lineage, and a commit is one change to a lineage however many of its paths it
+ * touches. A merge is no one's change. Each path its first-parent diff changed takes the lineage of another parent whose
+ * version (blob) it kept; else the first parent's (for a rename, the old path's); else, for a path the first parent
+ * lacked, another parent's; else that of a same-named file with that blob in another parent (a move the merge made, as
+ * git's directory-rename detection and subtree imports do). The rows are the paths as they stand at the snapshot SHA.
+ * ponytail: a delete (D) does not end a lineage, so a path deleted and later re-added continues its old lineage (and
+ * its creator); record D as null if that matters. Every change is recorded, so memory grows with the history's file
+ * changes; that keeps each walk down to the path's previous change on its chain.
  */
 export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botPatterns: string[], signal?: AbortSignal): Promise<History> {
   if (salt === '') throw new ChaError('invalid', 'bad_setting', 'The author-hash salt is empty; author e-mails are never hashed without a key (SEC-13).');
   const authors = new Map<string, AuthorRow>();
-  const lineage = new Map<string, Lineage>(); // path -> its history in log order; a rename moves the entry
   const position = new Map<string, number>(); // sha -> its place in the log
-  const firstParent: (number | undefined)[] = []; // place -> its parent's place, when the log listed the parent
-  // path -> the commits that changed its lineage (null: renamed away). Changes that keep it are marked only once the
-  // path has had two states, so a path that only ever had one needs no walk.
-  const marks = new Map<string, { first: number; last: Lineage | null; mixed: boolean; at: Map<number, Lineage | null> }>();
-  const mark = (path: string, i: number, l: Lineage | null) => {
-    const m = marks.get(path);
-    if (!m) marks.set(path, { first: i, last: l, mixed: false, at: new Map([[i, l]]) });
-    else if (m.mixed || m.last !== l) {
-      m.mixed = true;
-      m.last = l;
-      m.at.set(i, l);
+  const firstParent: (number | undefined)[] = []; // place -> its first parent's place
+  // path -> every commit that changed it, with the lineage it then had (null: renamed away) and its blob. While they all
+  // name one lineage that is the answer; once they differ, a walk down first parents finds the commit's own.
+  type Entry = [Lineage | null, string | undefined];
+  const paths = new Map<string, { first: number; latest: number; last: Lineage | null; mixed: boolean; at: Map<number, Entry> }>();
+  const withBlob = new Map<string, Set<string>>(); // blob id -> every path that has had it
+  const present = (blob: string | undefined): blob is string => blob !== undefined && !/^0+$/.test(blob); // not deleted
+  const record = (path: string, i: number, l: Lineage | null, blob: string | undefined) => {
+    const p = paths.get(path);
+    if (!p) paths.set(path, { first: i, latest: i, last: l, mixed: false, at: new Map([[i, [l, blob]]]) });
+    else {
+      p.mixed ||= p.last !== l;
+      p.latest = i;
+      p.last = l;
+      p.at.set(i, [l, blob]);
     }
+    if (present(blob)) withBlob.set(blob, (withBlob.get(blob) ?? new Set()).add(path));
   };
-  /** The path's lineage in the parent of commit i: the nearest mark on its first-parent chain (places only decrease). */
-  const inParent = (path: string, i: number): Lineage | undefined => {
-    const m = marks.get(path);
-    if (!m?.mixed) return m?.last ?? undefined;
-    for (let p = firstParent[i]; p !== undefined && p >= m.first; p = firstParent[p]) {
-      if (m.at.has(p)) return m.at.get(p) ?? undefined;
+  /** The path's record at the commit in `place`: the nearest one on its first-parent chain (places only decrease). */
+  const find = (path: string, place: number | undefined): Entry | undefined => {
+    const p = paths.get(path);
+    for (let q = place; p && q !== undefined && q >= p.first; q = firstParent[q]) {
+      const e = p.at.get(q);
+      if (e) return e;
+    }
+    return undefined;
+  };
+  /** The path's lineage at the commit in `place`, for a path that exists there. */
+  const at = (path: string, place: number | undefined): Lineage | undefined => {
+    const p = paths.get(path);
+    return (p?.mixed ? find(path, place)?.[0] : p?.last) ?? undefined;
+  };
+  /** The path's lineage and blob at the commit in `place`, if the path exists there. */
+  const live = (path: string, place: number | undefined): [Lineage, string] | undefined => {
+    const [l, blob] = find(path, place) ?? [];
+    return l && present(blob) ? [l, blob] : undefined;
+  };
+  /**
+   * For a path no parent had, a move the merge made (git's directory-rename detection keeps the file name): the lineage
+   * of a file with that name and blob in another parent, not one the merge still has (`taken`, which the pick joins).
+   * Candidates sharing a longer path tail come first, then the most recently changed, and only they are walked.
+   */
+  const movedFrom = (path: string, blob: string | undefined, parents: (number | undefined)[], taken: Set<string>): Lineage | undefined => {
+    if (!present(blob)) return undefined;
+    const segments = path.split('/').reverse();
+    const tail = (q: string) => {
+      const other = q.split('/').reverse();
+      let n = 0;
+      while (n < segments.length && segments[n] === other[n]) n++;
+      return n; // 0 for another file name
+    };
+    const ranked = [...(withBlob.get(blob) ?? [])].filter((q) => !taken.has(q)).map((q) => [q, tail(q), paths.get(q)!.latest] as const)
+      .filter(([, n]) => n > 0).sort((x, y) => y[1] - x[1] || y[2] - x[2]);
+    for (const [q] of ranked) {
+      const e = parents.slice(1).map((p) => live(q, p)).find((e) => e?.[1] === blob);
+      if (e) {
+        taken.add(q);
+        return e[0];
+      }
     }
     return undefined;
   };
   let count = 0;
   for await (const c of commits(log)) {
     if (signal?.aborted) throw new ChaError('cancelled', 'cancelled', 'Indexing was cancelled.');
-    const i = count++;
-    firstParent.push(c.parent === undefined ? undefined : position.get(c.parent));
+    const i = firstParent.length;
+    const parents = c.parents.map((p) => position.get(p));
+    firstParent.push(parents[0]);
     position.set(c.sha, i);
+
+    if (parents.length > 1) {
+      const gone: string[] = [];
+      const set: [string, Lineage | null, string | undefined][] = [];
+      const moves: [string, string | undefined][] = [];
+      for (const f of c.changes) {
+        const [status, blob] = [c.status.get(f.path), c.blob.get(f.path)];
+        if (f.from !== undefined) gone.push(f.from);
+        if (status === 'D') {
+          set.push([f.path, at(f.path, parents[0]) ?? null, blob]); // a delete keeps the lineage (see the ponytail note)
+          continue;
+        }
+        const mine = f.from !== undefined ? at(f.from, parents[0]) : status === 'A' ? undefined : at(f.path, parents[0]);
+        const others = parents.slice(1).map((q) => live(f.path, q)).filter((e): e is [Lineage, string] => e !== undefined && e[0] !== mine);
+        // Another parent's version kept byte for byte wins; with nothing from the first parent, any other parent's.
+        const kept = others.find(([, b]) => b === blob) ?? (mine ? undefined : others[0]);
+        const l = kept?.[0] ?? mine;
+        if (l) set.push([f.path, l, blob]);
+        else moves.push([f.path, blob]);
+      }
+      // Deepest first, so nested files of a moved directory each take their own source.
+      const taken = new Set(c.changes.filter((f) => c.status.get(f.path) !== 'D').map((f) => f.path));
+      moves.sort(([a], [b]) => b.split('/').length - a.split('/').length);
+      for (const [path, blob] of moves) set.push([path, movedFrom(path, blob, parents, taken) ?? new Map<string, Share>(), blob]);
+      for (const path of gone) record(path, i, null, undefined);
+      for (const [path, l, blob] of set) record(path, i, l, blob);
+      continue;
+    }
+    count++;
     const hash = createHmac('sha256', salt).update(c.email.toLowerCase()).digest('hex');
     const name = c.name.includes('@') || c.name.trim() === '' ? `author-${hash.slice(0, 8)}` : c.name;
     const bot = botPatterns.some((p) => wildcardMatch(p, c.name) || wildcardMatch(p, c.email));
@@ -151,27 +234,28 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
       born.add(l);
       return l;
     };
-    // A commit's renames move together, so a swap (a -> b, b -> a) keeps each file's own history. The old path's
-    // log-order entry goes only if it is the lineage that moved (not a file re-created there on another branch).
+    // A commit's renames move together, so a swap (a -> b, b -> a) keeps each file's own history.
     const renames = c.changes.filter((f) => f.from !== undefined);
-    const moved = renames.map((f) => inParent(f.from!, i) ?? lineage.get(f.from!));
-    renames.forEach((f, k) => {
-      if (lineage.get(f.from!) === moved[k]) lineage.delete(f.from!);
-      mark(f.from!, i, null);
-    });
+    const moved = renames.map((f) => at(f.from!, parents[0]));
+    for (const f of renames) record(f.from!, i, null, undefined);
     const here = new Map<string, Lineage>();
     renames.forEach((f, k) => {
       const l = moved[k] ?? start();
-      lineage.set(f.path, l);
+      record(f.path, i, l, c.blob.get(f.path));
       here.set(f.path, l);
     });
+    const counted = new Set<Lineage>(); // a commit is one change to a lineage, however many of its paths it touches
     for (const f of c.changes) {
-      let l = here.get(f.path) ?? (c.created.has(f.path) ? lineage.get(f.path) : inParent(f.path, i) ?? lineage.get(f.path));
-      if (!l) lineage.set(f.path, (l = start()));
-      mark(f.path, i, l);
+      let l = here.get(f.path);
+      if (!l) {
+        // A new file continues a lineage only where this commit's own ancestry deleted the path (see the ponytail note).
+        l = (c.status.get(f.path) === 'A' ? find(f.path, parents[0])?.[0] : at(f.path, parents[0])) ?? start();
+        record(f.path, i, l, c.blob.get(f.path));
+      }
       const s = l.get(hash) ?? { created_file: 0, changes: 0, lines_added: 0, lines_deleted: 0, last_change_at: c.timeMs };
       if (born.has(l)) s.created_file = 1;
-      s.changes++;
+      if (!counted.has(l)) s.changes++;
+      counted.add(l);
       s.lines_added += f.added;
       s.lines_deleted += f.deleted;
       s.last_change_at = Math.max(s.last_change_at, c.timeMs);
@@ -180,7 +264,10 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
   }
   const isBot = (h: string) => authors.get(h)?.is_bot === 1;
   const rows: AuthorshipRow[] = [];
-  for (const [path, l] of lineage) {
+  const head = firstParent.length - 1;
+  for (const path of paths.keys()) {
+    const l = at(path, head);
+    if (!l) continue;
     let human = 0;
     for (const [h, s] of l) if (!isBot(h)) human += s.changes;
     for (const [h, s] of l) rows.push({ path, email_hash: h, ...s, others_changes: human - (isBot(h) ? 0 : s.changes) });

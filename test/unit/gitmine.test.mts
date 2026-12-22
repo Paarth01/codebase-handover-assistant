@@ -110,8 +110,8 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     const calls = vi.mocked(cp.spawn).mock.calls as unknown as [string, string[], { cwd: string }][];
     expect(calls.map(([, argv]) => argv.slice(4))).toEqual([[
       '--work-tree=.', '-c', `mailmap.blob=${HEAD}:.mailmap`, '-c', 'mailmap.file=',
-      'log', '--no-ext-diff', '--no-textconv', '--use-mailmap', '--no-merges', '--find-renames', '--raw', '--numstat', '-z', '--reverse',
-      '--date-order', '--root', '--encoding=UTF-8', '--format=%x1e%H%x00%P%x00%at%x00%aN%x00%aE', HEAD, '--',
+      'log', '--no-ext-diff', '--no-textconv', '--use-mailmap', '--diff-merges=first-parent', '--find-renames', '--raw', '--no-abbrev',
+      '--numstat', '-z', '--reverse', '--date-order', '--root', '--encoding=UTF-8', '--format=%x1e%H%x00%P%x00%at%x00%aN%x00%aE', HEAD, '--',
     ]]);
     expect(resolve(calls[0]![2].cwd)).toBe(join(HISTORY, '.git'));
   });
@@ -148,11 +148,8 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     expect({ shares: shares(), authors: authors() }).toEqual(expected);
   });
 
-  // Carol renames a.txt to b.txt on main; Bob edits a.txt on a branch that forked before; Dana re-creates a.txt on main.
-  it.each([
-    ['the merge comes before the re-creation', false],
-    ['the re-creation comes before the branch edit, so the log lists it first', true],
-  ])('keeps a parallel branch\'s edit to a renamed file with the file it became, and a re-created old path apart (%s)', async (_, early) => {
+  /** A scratch repository at dir/merge; g(n, who, ...args) runs git as `who` on 2026-01-0n with no user or system config. */
+  function scratch() {
     const repo = join(dir, 'merge');
     mkdirSync(repo);
     writeFileSync(join(dir, 'empty.gitconfig'), '');
@@ -163,48 +160,246 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
         GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: date, GIT_COMMITTER_NAME: who, GIT_COMMITTER_EMAIL: email, GIT_COMMITTER_DATE: date,
       } });
     };
+    const put = (path: string, text: string) => writeFileSync(join(repo, path), text);
     g(1, 'Alice', 'init', '-q', '-b', 'main');
-    writeFileSync(join(repo, 'a.txt'), 'one\ntwo\nthree\n');
+    put('a.txt', 'one\ntwo\nthree\n');
     g(1, 'Alice', 'add', 'a.txt');
     g(1, 'Alice', 'commit', '-qm', 'create a.txt');
-    g(1, 'Alice', 'branch', 'side');
-    g(2, 'Carol', 'mv', 'a.txt', 'b.txt');
-    g(2, 'Carol', 'commit', '-qm', 'rename a.txt to b.txt');
-    const recreate = (n: number) => {
-      writeFileSync(join(repo, 'a.txt'), 'new\n');
-      g(n, 'Dana', 'add', 'a.txt');
-      g(n, 'Dana', 'commit', '-qm', 'a new a.txt');
+    return {
+      g, put,
+      rename: (n: number) => { g(n, 'Carol', 'mv', 'a.txt', 'b.txt'); g(n, 'Carol', 'commit', '-qm', 'rename a.txt to b.txt'); },
+      recreate: (n: number) => { put('a.txt', 'new\n'); g(n, 'Dana', 'add', 'a.txt'); g(n, 'Dana', 'commit', '-qm', 'a new a.txt'); },
+      edit: (n: number) => { put('a.txt', 'one\ntwo\nTHREE\n'); g(n, 'Bob', 'commit', '-qam', 'edit the original a.txt'); },
+      /** Merges `branch` as Mel; a.txt conflicts, as git sees no rename while both sides have an a.txt. The result keeps
+       * Dana's a.txt and puts Bob's edit in b.txt. */
+      conflicted: (n: number, branch: string) => {
+        expect(() => g(n, 'Mel', 'merge', '-q', '--no-ff', '--no-edit', branch)).toThrow();
+        put('a.txt', 'new\n');
+        put('b.txt', 'one\ntwo\nTHREE\n');
+        g(n, 'Mel', 'add', 'a.txt', 'b.txt');
+        g(n, 'Mel', 'commit', '-q', '--no-edit');
+      },
+      /** Mines HEAD into a database file of its own (one per repository): [path, author, FA, DL, AC, added, deleted]. */
+      mined: async () => {
+        db.close();
+        db = open(join(dir, 'merge.sqlite'), { create: true });
+        const snapshot = upsertSnapshot(db, { ...SNAPSHOT, repo_root: repo, sha: g(1, 'Alice', 'rev-parse', 'HEAD').trim() });
+        await inventory({ db, snapshot, root: repo, config: CONFIG, stats: {} });
+        const stats = {};
+        await mine({ ...ctx, db, snapshot, root: repo, stats });
+        return { rows: shares(snapshot.id).map((r) => [r.path, r.name, r.fa, r.dl, r.ac, r.added, r.deleted]), stats };
+      },
     };
-    if (early) recreate(3);
-    const n = early ? 4 : 3;
-    g(n, 'Bob', 'checkout', '-q', 'side');
-    writeFileSync(join(repo, 'a.txt'), 'one\ntwo\nTHREE\n');
-    g(n, 'Bob', 'commit', '-qam', 'edit a.txt'); // later than the rename, so the log lists it after
-    g(n + 1, 'Carol', 'checkout', '-q', 'main');
-    if (early) {
-      // main still has an a.txt, so git sees no rename and a.txt conflicts; the merge keeps Dana's file and puts Bob's edit in b.txt.
-      expect(() => g(5, 'Carol', 'merge', '-q', '--no-ff', '--no-edit', 'side')).toThrow();
-      writeFileSync(join(repo, 'a.txt'), 'new\n');
-      writeFileSync(join(repo, 'b.txt'), 'one\ntwo\nTHREE\n');
-      g(5, 'Carol', 'add', 'a.txt', 'b.txt');
-      g(5, 'Carol', 'commit', '-q', '--no-edit');
-      expect(g(5, 'Carol', 'log', '--no-merges', '--reverse', '--date-order', '--format=%an')).toBe('Alice\nCarol\nDana\nBob\n');
-    } else {
-      g(4, 'Carol', 'merge', '-q', '--no-ff', '--no-edit', 'side');
-      expect(readFileSync(join(repo, 'b.txt'), 'utf8')).toBe('one\ntwo\nTHREE\n'); // the clean merge carried Bob's edit
-      recreate(5); // linear history: a new file at the old path
-    }
-    db.close();
-    db = open(join(dir, 'merge.sqlite'), { create: true }); // one database file per repository
-    const snapshot = upsertSnapshot(db, { ...SNAPSHOT, repo_root: repo, sha: g(5, 'Dana', 'rev-parse', 'HEAD').trim() });
-    await inventory({ db, snapshot, root: repo, config: CONFIG, stats: {} });
-    await mine({ ...ctx, db, snapshot, root: repo });
-    expect(shares(snapshot.id).map((r) => [r.path, r.name, r.fa, r.dl, r.ac, r.added, r.deleted])).toEqual([
-      ['a.txt', 'Dana', 1, 1, 0, 1, 0],
-      ['b.txt', 'Alice', 1, 1, 2, 3, 0],
-      ['b.txt', 'Carol', 0, 1, 2, 0, 0],
-      ['b.txt', 'Bob', 0, 1, 2, 1, 1],
-    ]);
+  }
+  // Alice creates a.txt; Carol renames it to b.txt; Dana creates a new a.txt; Bob edits the original a.txt on a
+  // parallel branch. Bob's edit belongs to b.txt, the re-created a.txt is Dana's alone, and a merge is no one's change.
+  const RENAMED = [
+    ['b.txt', 'Alice', 1, 1, 2, 3, 0],
+    ['b.txt', 'Carol', 0, 1, 2, 0, 0],
+    ['b.txt', 'Bob', 0, 1, 2, 1, 1],
+  ];
+
+  it('keeps a parallel branch\'s edit to a renamed file with the file it became, merged before the re-creation', async () => {
+    const s = scratch();
+    s.g(1, 'Alice', 'branch', 'side');
+    s.rename(2);
+    s.g(3, 'Bob', 'checkout', '-q', 'side');
+    s.edit(3); // later than the rename, so the log lists it after
+    s.g(4, 'Mel', 'checkout', '-q', 'main');
+    s.g(4, 'Mel', 'merge', '-q', '--no-ff', '--no-edit', 'side');
+    expect(readFileSync(join(dir, 'merge', 'b.txt'), 'utf8')).toBe('one\ntwo\nTHREE\n'); // the clean merge carried Bob's edit
+    s.recreate(5);
+    expect(await s.mined()).toEqual({ rows: [['a.txt', 'Dana', 1, 1, 0, 1, 0], ...RENAMED], stats: { commits: 4, authors: 4 } });
+  });
+
+  it('keeps the branch edit with the renamed file when the log lists the re-creation first', async () => {
+    const s = scratch();
+    s.g(1, 'Alice', 'branch', 'side');
+    s.rename(2);
+    s.recreate(3);
+    s.g(4, 'Bob', 'checkout', '-q', 'side');
+    s.edit(4);
+    s.g(5, 'Mel', 'checkout', '-q', 'main');
+    s.conflicted(5, 'side');
+    expect(s.g(5, 'Mel', 'log', '--no-merges', '--reverse', '--date-order', '--format=%an')).toBe('Alice\nCarol\nDana\nBob\n');
+    expect(await s.mined()).toEqual({ rows: [['a.txt', 'Dana', 1, 1, 0, 1, 0], ...RENAMED], stats: { commits: 4, authors: 4 } });
+  });
+
+  it('follows the branch edit\'s ancestry through the merge it forked from', async () => {
+    const s = scratch();
+    s.g(1, 'Alice', 'checkout', '-q', '-b', 'unrelated');
+    s.put('other.txt', 'other\n');
+    s.g(2, 'Eve', 'add', 'other.txt');
+    s.g(2, 'Eve', 'commit', '-qm', 'an unrelated file');
+    s.g(3, 'Mel', 'checkout', '-q', 'main');
+    s.g(3, 'Mel', 'merge', '-q', '--no-ff', '--no-edit', 'unrelated');
+    s.g(3, 'Mel', 'branch', 'side'); // forks from the merge
+    s.rename(4);
+    s.recreate(5);
+    s.g(6, 'Bob', 'checkout', '-q', 'side');
+    s.edit(6);
+    expect(s.g(6, 'Bob', 'rev-parse', '--verify', '-q', 'HEAD~1^2')).toMatch(/^[0-9a-f]{40}\n$/); // Bob's parent is a merge
+    s.g(7, 'Mel', 'checkout', '-q', 'main');
+    s.conflicted(7, 'side');
+    expect(await s.mined()).toEqual({
+      rows: [['a.txt', 'Dana', 1, 1, 0, 1, 0], ...RENAMED, ['other.txt', 'Eve', 1, 1, 0, 1, 0]],
+      stats: { commits: 5, authors: 5 },
+    });
+  });
+
+  it('gives a path the lineage of the merge parent whose version it kept', async () => {
+    // The mirror case: the rename and the re-creation are on the branch, Bob's edit on main. The merge keeps the
+    // branch's a.txt, so Erin's later edit on main belongs to Dana's file, not to the one main had before the merge.
+    const s = scratch();
+    s.g(1, 'Alice', 'checkout', '-q', '-b', 'side');
+    s.rename(2);
+    s.recreate(3);
+    s.g(4, 'Bob', 'checkout', '-q', 'main');
+    s.edit(4);
+    s.conflicted(5, 'side');
+    s.put('a.txt', 'newer\n');
+    s.g(6, 'Erin', 'commit', '-qam', 'edit the new a.txt');
+    expect(await s.mined()).toEqual({
+      rows: [['a.txt', 'Dana', 1, 1, 1, 1, 0], ['a.txt', 'Erin', 0, 1, 1, 1, 1], ...RENAMED],
+      stats: { commits: 5, authors: 5 },
+    });
+  });
+
+  it('follows a file that a merge brought from its second parent through a later rename', async () => {
+    // Bob's p.txt reaches main in a pull-request merge; Carol renames it; Hal edits p.txt on a branch cut at that merge.
+    const s = scratch();
+    s.g(1, 'Alice', 'checkout', '-q', '-b', 'feature');
+    s.put('p.txt', 'alpha one\nalpha two\nalpha three\nalpha four\nalpha five\n');
+    s.g(2, 'Bob', 'add', 'p.txt');
+    s.g(2, 'Bob', 'commit', '-qm', 'create p.txt');
+    s.g(3, 'Mel', 'checkout', '-q', 'main');
+    s.g(3, 'Mel', 'merge', '-q', '--no-ff', '--no-edit', 'feature');
+    s.g(3, 'Mel', 'branch', 'stale');
+    s.g(4, 'Carol', 'mv', 'p.txt', 'q.txt');
+    s.g(4, 'Carol', 'commit', '-qm', 'rename p.txt to q.txt');
+    s.g(5, 'Hal', 'checkout', '-q', 'stale');
+    s.put('p.txt', 'alpha one\nalpha two\nalpha three\nalpha four\nalpha five\nalpha six\n');
+    s.g(5, 'Hal', 'commit', '-qam', 'edit p.txt');
+    s.g(6, 'Mel', 'checkout', '-q', 'main');
+    s.g(6, 'Mel', 'merge', '-q', '--no-ff', '--no-edit', 'stale'); // git carries Hal's edit into q.txt
+    expect(await s.mined()).toEqual({
+      rows: [
+        ['a.txt', 'Alice', 1, 1, 0, 3, 0],
+        ['q.txt', 'Bob', 1, 1, 2, 5, 0], ['q.txt', 'Carol', 0, 1, 2, 0, 0], ['q.txt', 'Hal', 0, 1, 2, 1, 0],
+      ],
+      stats: { commits: 4, authors: 4 },
+    });
+  });
+
+  it('starts a new lineage for a new file at a path that only another branch had renamed a file onto', async () => {
+    // Carol renames a.txt to b.txt on a branch and Dana renames it back; meanwhile Bob creates an unrelated b.txt on main.
+    const s = scratch();
+    s.g(1, 'Alice', 'branch', 'side');
+    s.g(2, 'Carol', 'checkout', '-q', 'side');
+    s.rename(2);
+    s.g(3, 'Bob', 'checkout', '-q', 'main');
+    s.put('b.txt', 'bob one\nbob two\n');
+    s.g(3, 'Bob', 'add', 'b.txt');
+    s.g(3, 'Bob', 'commit', '-qm', 'a new b.txt');
+    s.g(4, 'Dana', 'checkout', '-q', 'side');
+    s.g(4, 'Dana', 'mv', 'b.txt', 'a.txt');
+    s.g(4, 'Dana', 'commit', '-qm', 'rename b.txt back to a.txt');
+    s.g(5, 'Mel', 'checkout', '-q', 'main');
+    s.g(5, 'Mel', 'merge', '-q', '--no-ff', '--no-edit', 'side'); // the branch's net change is nothing
+    expect(await s.mined()).toEqual({
+      rows: [
+        ['a.txt', 'Alice', 1, 1, 2, 3, 0], ['a.txt', 'Carol', 0, 1, 2, 0, 0], ['a.txt', 'Dana', 0, 1, 2, 0, 0],
+        ['b.txt', 'Bob', 1, 1, 0, 2, 0],
+      ],
+      stats: { commits: 4, authors: 4 },
+    });
+  });
+
+  it('counts a commit once for a lineage whose file the merge kept under two names', async () => {
+    // Carol renames a.txt to b.txt and Bob to c.txt; the merge keeps both, and Dan edits both in one commit.
+    const s = scratch();
+    s.g(1, 'Alice', 'branch', 'side');
+    s.rename(2);
+    s.g(3, 'Bob', 'checkout', '-q', 'side');
+    s.g(3, 'Bob', 'mv', 'a.txt', 'c.txt');
+    s.g(3, 'Bob', 'commit', '-qm', 'rename a.txt to c.txt');
+    s.g(4, 'Mel', 'checkout', '-q', 'main');
+    expect(() => s.g(4, 'Mel', 'merge', '-q', '--no-ff', '--no-edit', 'side')).toThrow(); // rename/rename conflict
+    s.put('b.txt', 'one\ntwo\nthree\n');
+    s.put('c.txt', 'one\ntwo\nthree\n');
+    s.g(4, 'Mel', 'add', '-A');
+    s.g(4, 'Mel', 'commit', '-q', '--no-edit');
+    s.put('b.txt', 'one\ntwo\nthree\nfour\n');
+    s.put('c.txt', 'one\ntwo\nthree\nfour\n');
+    s.g(5, 'Dan', 'commit', '-qam', 'edit both copies');
+    const shared = (path: string) => [
+      [path, 'Alice', 1, 1, 3, 3, 0], [path, 'Carol', 0, 1, 3, 0, 0], [path, 'Bob', 0, 1, 3, 0, 0], [path, 'Dan', 0, 1, 3, 2, 0],
+    ];
+    expect(await s.mined()).toEqual({ rows: [...shared('b.txt'), ...shared('c.txt')], stats: { commits: 4, authors: 4 } });
+  });
+
+  it('gives files of a subtree import the lineage they had in the imported history, even when the app has the same bytes', async () => {
+    // Bob's library is an unrelated history whose LICENSE matches Alice's byte for byte; Mel imports it under libs/core/.
+    const s = scratch();
+    const license = 'Permission is granted\nto use this\n';
+    s.put('LICENSE', license);
+    s.g(1, 'Alice', 'add', 'LICENSE');
+    s.g(1, 'Alice', 'commit', '-qm', 'add LICENSE');
+    s.g(2, 'Bob', 'checkout', '-q', '--orphan', 'lib');
+    s.g(2, 'Bob', 'rm', '-rqf', '.');
+    s.put('LICENSE', license);
+    s.put('lib.py', 'def lib():\n    return 1\n');
+    s.g(2, 'Bob', 'add', 'LICENSE', 'lib.py');
+    s.g(2, 'Bob', 'commit', '-qm', 'the library');
+    s.g(3, 'Mel', 'checkout', '-q', 'main');
+    s.g(3, 'Mel', 'merge', '-q', '-s', 'ours', '--no-commit', '--allow-unrelated-histories', 'lib');
+    s.g(3, 'Mel', 'read-tree', '--prefix=libs/core/', '-u', 'lib');
+    s.g(3, 'Mel', 'commit', '-qm', 'import the library under libs/core');
+    s.put('libs/core/LICENSE', `${license}and to share it\n`);
+    s.g(4, 'Dan', 'commit', '-qam', 'edit the imported LICENSE');
+    expect(await s.mined()).toEqual({
+      rows: [
+        ['LICENSE', 'Alice', 1, 1, 0, 2, 0],
+        ['a.txt', 'Alice', 1, 1, 0, 3, 0],
+        ['libs/core/LICENSE', 'Bob', 1, 1, 1, 2, 0], ['libs/core/LICENSE', 'Dan', 0, 1, 1, 1, 0],
+        ['libs/core/lib.py', 'Bob', 1, 1, 0, 2, 0],
+      ],
+      stats: { commits: 4, authors: 3 },
+    });
+  });
+
+  it('keeps the lineage of a file a merge moved by directory-rename detection', async () => {
+    // Carol renames lib/ to src/ on main while Nia adds lib/new.txt on a branch; the merge puts it at src/new.txt. Cat's
+    // copy with the same bytes, on a branch merged later, is listed before that merge but is not one of its parents' files.
+    const s = scratch();
+    s.g(1, 'Alice', 'mv', 'a.txt', 'x.txt');
+    mkdirSync(join(dir, 'merge', 'lib'));
+    s.g(1, 'Alice', 'mv', 'x.txt', 'lib/x.txt');
+    s.g(1, 'Alice', 'commit', '-qm', 'move a.txt to lib/x.txt');
+    s.g(1, 'Alice', 'branch', 'side');
+    s.g(2, 'Carol', 'mv', 'lib', 'src');
+    s.g(2, 'Carol', 'commit', '-qm', 'rename lib to src');
+    s.g(3, 'Nia', 'checkout', '-q', 'side');
+    s.put('lib/new.txt', 'nia one\nnia two\nnia three\n');
+    s.g(3, 'Nia', 'add', 'lib/new.txt');
+    s.g(3, 'Nia', 'commit', '-qm', 'add lib/new.txt');
+    s.g(4, 'Cat', 'checkout', '-q', '-b', 'copy', 'side~1');
+    mkdirSync(join(dir, 'merge', 'tools'));
+    s.put('tools/new.txt', 'nia one\nnia two\nnia three\n');
+    s.g(4, 'Cat', 'add', 'tools/new.txt');
+    s.g(4, 'Cat', 'commit', '-qm', 'a copy of the same text');
+    s.g(5, 'Mel', 'checkout', '-q', 'main');
+    s.g(5, 'Mel', '-c', 'merge.directoryRenames=true', 'merge', '-q', '--no-ff', '--no-edit', 'side');
+    expect(readFileSync(join(dir, 'merge', 'src', 'new.txt'), 'utf8')).toBe('nia one\nnia two\nnia three\n');
+    s.g(6, 'Mel', 'merge', '-q', '--no-ff', '--no-edit', 'copy');
+    expect(await s.mined()).toEqual({
+      rows: [
+        ['src/new.txt', 'Nia', 1, 1, 0, 3, 0],
+        ['src/x.txt', 'Alice', 1, 2, 1, 3, 0], ['src/x.txt', 'Carol', 0, 1, 2, 0, 0],
+        ['tools/new.txt', 'Cat', 1, 1, 0, 3, 0],
+      ],
+      stats: { commits: 5, authors: 4 },
+    });
   });
 
   it('mines files outside the index prefix too, with the rows of a run without one (FR-02, TC-106)', async () => {
