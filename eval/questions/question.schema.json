@@ -1,0 +1,82 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "One line of eval/questions/<set>_v<N>.jsonl (05 section 3.5; Week 2 D22). test/unit/questions.test.mts adds the rules a schema cannot state: file name and set prefix, unique ids and question texts, key_facts indexes, span order and the 40-line limit, one repository and SHA per file, the fixture HEAD and the dev_v1 type mix.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "set", "repo_url", "sha", "type", "question", "answerable", "answer_path", "gold_answer", "source", "author", "verified_by", "verification"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,100}$" },
+    "set": { "enum": ["fixture", "dev", "eval", "peer_a", "peer_b", "peer_c", "control", "sweqa", "dcb", "carddemo"] },
+    "repo_url": { "type": "string", "pattern": "^(https://[^\\s]+|fixture:content)$" },
+    "sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "module": { "type": "string", "minLength": 1 },
+    "type": { "enum": ["locate", "trace", "explain", "impact", "ownership", "unanswerable"] },
+    "question": { "type": "string", "minLength": 1, "maxLength": 2000, "pattern": "\\S" },
+    "answerable": { "type": "boolean" },
+    "answer_path": { "enum": ["ask", "risk"] },
+    "gold_answer": { "type": "string", "minLength": 1 },
+    "gold_facts": { "type": "array", "minItems": 1, "maxItems": 5, "items": { "type": "string", "minLength": 1 } },
+    "key_facts": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "integer", "minimum": 0 } },
+    "evidence": { "$ref": "#/definitions/spans" },
+    "alt_evidence": { "$ref": "#/definitions/spans" },
+    "search_terms": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "difficulty": { "type": "integer", "minimum": 1, "maximum": 3 },
+    "source": { "enum": ["hand", "recent_commit", "swe_qa", "deepcodebench"] },
+    "from_commit": { "type": ["string", "null"] },
+    "author": { "type": "string", "pattern": "^[A-Z][0-9]+$" },
+    "verified_by": { "type": "string", "pattern": "^[A-Z][0-9]+$" },
+    "verification": { "enum": ["agreed", "revised", "self_checked"] },
+    "notes": { "type": "string" }
+  },
+  "definitions": {
+    "spans": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "start_line", "end_line"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "start_line": { "type": "integer", "minimum": 1 },
+          "end_line": { "type": "integer", "minimum": 1 }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "set": { "enum": ["eval", "peer_a", "peer_b", "peer_c", "control"] } } },
+      "then": { "required": ["module"] }
+    },
+    {
+      "if": { "properties": { "set": { "enum": ["eval", "peer_a", "peer_b", "peer_c"] } } },
+      "then": { "required": ["difficulty"] }
+    },
+    {
+      "if": { "properties": { "answerable": { "const": true }, "answer_path": { "const": "ask" } } },
+      "then": { "required": ["gold_facts", "key_facts", "evidence"], "properties": { "evidence": { "minItems": 1 } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "unanswerable" } } },
+      "then": {
+        "required": ["search_terms"],
+        "properties": { "answerable": { "const": false }, "search_terms": { "minItems": 5 }, "evidence": { "maxItems": 0 } }
+      },
+      "else": { "properties": { "answerable": { "const": true } } }
+    },
+    {
+      "if": { "properties": { "source": { "const": "recent_commit" } } },
+      "then": { "required": ["from_commit"], "properties": { "from_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" } } }
+    },
+    {
+      "if": { "properties": { "set": { "const": "fixture" } } },
+      "then": { "properties": { "repo_url": { "const": "fixture:content" } } },
+      "else": { "properties": { "repo_url": { "pattern": "^https://" } } }
+    },
+    {
+      "if": { "properties": { "verification": { "const": "self_checked" } } },
+      "then": { "properties": { "set": { "enum": ["dev", "fixture"] } } }
+    }
+  ]
+}

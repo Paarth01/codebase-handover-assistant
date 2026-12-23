@@ -23,7 +23,8 @@ Scope: public open-source Java (first) and Python repositories, one repository a
 
 ## Status
 
-- **Week 0 scaffold built (22 December 2026); features not started.** The manifest, build, lint, CI workflows, fixture builder v0, the three W0 spikes and the extension smoke test exist and pass locally: lint, typecheck, 7 unit tests and 5 extension tests in VS Code 1.151.1. All three spikes passed, two of them after small fixes (07 DL-23 to DL-26). Not done, because they are the student's: the interviews, the model checks with an API key (CHA-07), the PetClinic SHA and development questions (CHA-09), GitHub milestones and issues, and the first push. Everything from M1 onwards (indexing, Q&A, risk, packs) is still a plan.
+- **Weeks 1 and 2 built ahead of schedule (22–23 December 2026), CLI only.** Indexing, retrieval and git mining (07 DL-28, DL-29) and the M2 cut: `cha risk`, `cha ask` with verified citations and refusals, `cha eval`, `cha purge` and their security tests (07 DL-30, DL-31). They pass on the generated fixtures with no API key. Not done, because they need the student's key or PetClinic: real cassettes, the PetClinic SHA and the 30 development questions, the first live numbers and the M2 demo. Packs, recheck and the extension features are still a plan.
+- **Week 0 scaffold built (22 December 2026).** The manifest, build, lint, CI workflows, fixture builder v0, the three W0 spikes and the extension smoke test exist and pass locally: lint, typecheck, 7 unit tests and 5 extension tests in VS Code 1.151.1. All three spikes passed, two of them after small fixes (07 DL-23 to DL-26). Not done, because they are the student's: the interviews, the model checks with an API key (CHA-07), the PetClinic SHA and development questions (CHA-09), and GitHub milestones and issues.
 - **The pivot.** On 22 December 2026 the student chose an all-in-one TypeScript extension, plus a headless Node CLI over the same core, over the recommended thin client (a TypeScript extension over the v1 Python backend). The extension becomes the main interface after the M2 CLI cut (07 DL-13; 04 ADR-011). 07 section 4.2 estimates its cost at about 39 h of new extension and spike issues.
 - **Three W0 spikes gate M0** (03 TQ-11 to TQ-13): `node:sqlite` with FTS5 in the Extension Development Host; web-tree-sitter and both grammar `.wasm` files after bundling; secretlint in the CJS bundle. Documented fallbacks, not built upfront: MiniSearch, line windows only, and a regex set with a stated ceiling.
 - **Week 6 added (v2.1).** On 22 December 2026 the student added a sixth build week (07 DL-21, resolving DL-19): the plan runs W0–W6, and M5, still required, moves to the end of W6. 4.5 h days do not fit, so the plan stays at 5 h a day: 202.5 h of capacity, 196 h planned (165 h of Must and protected work, 14 h of G3/G4 features, 6 h of their metrics, 6.5 h of restored items, 4.5 h of the contamination-control set) and a 6.5 h buffer (all proposed; v2.2 figures, 8 h of buffer in v2.1). This fits only if actual hours stay within about 1.03 times the estimates; beyond that, 07 section 10's fire order cuts the restored items and the control set first. M3 still lands about Wed 3 Feb (07 section 4.2).
@@ -149,15 +150,62 @@ code --install-extension cha-<version>.vsix
 
 **In VS Code (planned, M3):** (1) clone [Spring PetClinic](https://github.com/spring-projects/spring-petclinic), open it and trust the folder (CHA is disabled in Restricted Mode); (2) **CHA: Set Gemini API Key**, stored only in SecretStorage; (3) **CHA: Index Repository**, declare `public` and accept the one-time data-egress notice; (4) ask in the **Ask** view and click a citation.
 
-**Headless CLI for evaluation (planned, M1–M2).** `cha` means `node dist/cli.js`. It reads configuration from environment variables (04 section 5.3). Set `GEMINI_API_KEY` and `CHA_SALT` in the shell session only, never in a file; `cha index` refuses to run without `CHA_SALT` (SEC-13).
+### CLI quickstart (DRAFT: M2, CLI only)
 
-```bash
-node dist/cli.js index --repo <petclinic-clone> --sha <full-40-char-sha> --visibility public --db pc.sqlite
-node dist/cli.js ask --db pc.sqlite --retrieve-only "<where-is question>"     # drop --retrieve-only from M2
-node dist/cli.js eval --db pc.sqlite --questions eval/questions/dev_v1.jsonl
-```
+> **Draft.** The commands and output shapes below match the Week 2 code and its tests on the generated fixtures. No real
+> output is shown yet: the PetClinic run (CHA-09 pins the SHA, CHA-32 records with the API key) has not happened, so the
+> SHA, counts, answers and numbers are placeholders. Replace each `<...>` with real output from that run before M2.
 
-Other commands (04 section 5.3): `risk`, `purge --yes`, and `pack` and `recheck` (M4). CI replays cassettes (`CHA_LLM_MODE=replay`), so it needs no key. Development: `npm run lint`, `npm run typecheck`, `npm run test:ext`, and `npm run test:unit` (Vitest).
+Run the CLI only on repositories you have decided to trust: it runs git over them, and on a cloud provider it sends
+redacted code excerpts to the model (04 section 3.14).
+
+1. **Prerequisites** (07 section 11.0): Node 24 (22.18 at least) and git; this repository cloned with
+   `git clone -c core.autocrlf=false` into a path with no spaces that is not cloud-synced; `npm ci`; `npm run build`.
+   `cha` below means `node dist/cli.js`. PetClinic: `git clone -c core.autocrlf=false https://github.com/spring-projects/spring-petclinic <pc>`,
+   pinned at `<full 40-character SHA, recorded here at CHA-09>`.
+2. **Environment** (04 section 5.3), set in the shell session only, never in a file:
+
+   ```bash
+   export CHA_SALT=<private value>              # required by cha index (author e-mail hashes, SEC-13)
+   export CHA_GENERATION_MODEL=<model id> CHA_EMBEDDING_MODEL=<model id> CHA_EMBEDDING_DIMENSION=768
+   export GEMINI_API_KEY=<key>                  # live and record modes only; replay needs no key
+   # CHA_LLM_MODE=live|record|replay (default live); CHA_CASSETTE_DIR (default eval/cassettes)
+   ```
+
+3. **Commands.** Exit codes for all of them: `0` success (a refusal is a success), `1` a provider, conflict (such as
+   `not_ready` or `reindex_needed`) or internal failure, and an incomplete or baseline-mismatched `eval` run, `2` invalid
+   input, not found or policy. `--json` prints one JSON line;
+   errors then come as `{"error":{"kind","code","message"}}` on stdout plus one line on stderr.
+
+   ```bash
+   cha index --repo <pc> --sha <sha> --visibility public --db pc.sqlite
+   #   snapshot 1 ready at <sha>, then its stats and warnings. Declaring the visibility is required; private needs the paid tier (SEC-01).
+   cha ask "<question>" --retrieve-only --db pc.sqlite
+   #   snapshot 1 at <sha>, then up to 8 ranked chunks: "1. <path>:<start>-<end> <symbol> (full-text rank n, vector rank m)"
+   cha ask "<question>" --db pc.sqlite
+   #   answer at commit <sha> (snapshot 1); each claim with "<path>:<start>-<end> verified at <short sha>" and the verified
+   #   lines; unsupported claims with their reason codes; then the notice "Citations are verified to exist at this commit,
+   #   not to support the claim." A refusal prints "Not found in the codebase at commit <sha>." and up to 5 unverified leads.
+   cha risk --db pc.sqlite [--module <name>] [--json]
+   #   "# Knowledge risk" in Markdown: truck factor status, warnings, then knowledge islands per module and per file.
+   cha eval --db pc.sqlite --questions eval/questions/dev_v1.jsonl --out eval/results/<name>.json
+   #   eval run <id>: <n> questions, then citation validity, correct and false refusal (counts next to rates), tokens,
+   #   latency p50/p95 and the results file. Add --baseline eval/baseline/dev_v1.json to compare the metrics.
+   cha eval --db pc.sqlite --questions eval/questions/dev_v1.jsonl --from-log <eval run id> --out <file.json>
+   #   rebuilds the same metrics from qa_log alone, with no model call (NFR-10)
+   cha purge --db pc.sqlite --yes
+   #   "removed <path>" for the database, its journal files and its packs folder; refuses without --yes
+   ```
+
+4. **Purge** deletes only local files. Copies of redacted excerpts and questions already sent to the Gemini API are
+   outside CHA's control, and `cha purge` says so every time (SEC-09).
+5. **Replay needs no key.** CI replays committed cassettes (`CHA_LLM_MODE=replay`). Writing the PetClinic development
+   set, recording it and refreshing the baseline are described in [eval/questions/README.md](eval/questions/README.md);
+   the baseline is the `metrics` object of a results file:
+   `node -e "process.stdout.write(JSON.stringify(require(require('path').resolve(process.argv[1])).metrics,null,2)+'\n')" eval/results/<run>.json > eval/baseline/dev_v1.json`.
+
+Still planned: `pack` and `recheck` (M4) and `index --mailmap`. Development: `npm run lint`, `npm run typecheck`,
+`npm run test:ext`, and `npm run test:unit` (Vitest).
 
 ## Tech stack
 
@@ -178,7 +226,7 @@ Pins as read on 22 December 2026 and used in 04 section 8.7. They are re-verifie
 | `@google/genai` (only in `llm.ts`) | 3.12.0 (Node 22 or later). `ai.models.generateContent` with `responseJsonSchema`; `embedContent` at 768 dimensions (proposed); key sent in the `x-goog-api-key` header (tarball inspection) | [npm @google/genai](https://registry.npmjs.org/@google/genai); [node.d.ts](https://unpkg.com/@google/genai@3.12.0/dist/node/node.d.ts); [index.mjs](https://unpkg.com/@google/genai@3.12.0/dist/node/index.mjs) |
 | Model IDs | Settings only (`cha.generationModel`, `cha.embeddingModel`); candidates `gemini-3.8-flash` and `gemini-embedding-2`, re-checked at W0 (TQ-09) | [AI Studio models](https://aistudio.google.com/docs/models) (snippet, via WebFetch summary) |
 | secretlint | `@secretlint/core` 15.1.0. Since secretlint 14 the recommended preset is built into core (`presetRecommend` from `@secretlint/core/builtin`), so the separate `@secretlint/secretlint-rule-preset-recommend` package is not used; npm marks it deprecated (W0 spike 3) | [npm secretlint](https://registry.npmjs.org/secretlint/latest) |
-| Ollama; Ajv; git | Ollama through plain `fetch` in `llm.ts`, no npm client (ADR-020; designed but not built at baseline since v2.2, built only if CHA-55 is pulled back). Ajv pinned at W0 (not in the notes). The system git CLI | — |
+| Ollama; Ajv; git | Ollama through plain `fetch` in `llm.ts`, no npm client (ADR-020; designed but not built at baseline since v2.2, built only if CHA-55 is pulled back). Ajv 8.20.0, exact (pinned in Week 2, 07 DL-30). The system git CLI | — |
 
 Deliberately not used: the Chat Participant API, which the VS Code docs mark as deprecated ([Chat Participant API guide](https://code.visualstudio.com/api/extension-guides/ai/chat)); `vscode.lm` in the core; sql.js (no FTS5 in its default build, local test); better-sqlite3, sqlite-vec and LanceDB, because native modules need platform-specific VSIX packages ([Publishing Extensions](https://code.visualstudio.com/api/working-with-extensions/publishing-extension)); isomorphic-git and the VS Code Git API as the data source; MSW and Polly.js; telemetry packages; an ORM, an agent framework and a vector database (04 section 8.7, ADR-012 to ADR-020).
 

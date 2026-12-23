@@ -1,9 +1,24 @@
-# Live evaluation (06 section 5.2; 04 section 8.9). Manual dispatch only: never on push or pull request.
-# Public question sets and repositories only; never records or commits cassettes.
+# Live evaluation (06 section 5.2; 04 section 8.9; spec-eval-ci 4.9). Manual dispatch only: never on push or pull request.
+# Public question sets and repositories only. CHA_LLM_MODE is live, never record, so it never records or commits cassettes.
 # The API key is given only to the steps that need it, never to npm ci or third-party actions.
 name: eval-live
 on:
   workflow_dispatch:
+    inputs:
+      questions:
+        description: Question set under eval/questions/ (its repository must be public on GitHub; never the control set)
+        required: true
+        default: eval/questions/dev_v1.jsonl
+      generation_model:
+        description: CHA_GENERATION_MODEL (the model ID confirmed in CHA-07)
+        required: true
+      embedding_model:
+        description: CHA_EMBEDDING_MODEL
+        required: true
+      embedding_dimension:
+        description: CHA_EMBEDDING_DIMENSION
+        required: true
+        default: '768'
 permissions:
   contents: read
 
@@ -11,8 +26,13 @@ jobs:
   eval-live:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # Inputs reach the shell only through environment variables, never as ${{ }} inside run: (script injection).
     env:
       CHA_LLM_MODE: live
+      Q: ${{ inputs.questions }}
+      CHA_GENERATION_MODEL: ${{ inputs.generation_model }}
+      CHA_EMBEDDING_MODEL: ${{ inputs.embedding_model }}
+      CHA_EMBEDDING_DIMENSION: ${{ inputs.embedding_dimension }}
     steps:
       - name: Require the API key secret
         env:
@@ -25,7 +45,42 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build -- --production
-      - name: Live evaluation (arrives at M2, CHA-33; fails with "not built yet" until then)
+      - name: Check the question file
+        run: |
+          case "$Q" in eval/questions/*.jsonl) ;; *) echo "::error::questions must name eval/questions/<set>_v<N>.jsonl"; exit 1;; esac
+          case "$Q" in *..*|*/control_*) echo "::error::no '..'; the control set never runs on a hosted runner (06 section 5.2)"; exit 1;; esac
+          [ -f "$Q" ] || { echo "::error::$Q does not exist on this branch"; exit 1; }
+      - name: Repository pin from the question set (public GitHub repositories only; C-15, SEC-01)
+        id: pin
+        run: |
+          node -e '
+            const fs = require("fs");
+            const row = JSON.parse(fs.readFileSync(process.argv[1], "utf8").split("\n").find((l) => l.trim()));
+            if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(row.repo_url)) throw new Error(`not a public GitHub repository URL: ${row.repo_url}`);
+            if (!/^[0-9a-f]{40}$/.test(row.sha)) throw new Error(`not a full commit SHA: ${row.sha}`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `url=${row.repo_url}\nsha=${row.sha}\n`);
+          ' "$Q"
+      # Full history: mining (FR-10) needs it.
+      - name: Clone the repository at the pinned commit
+        env:
+          URL: ${{ steps.pin.outputs.url }}
+          SHA: ${{ steps.pin.outputs.sha }}
+        run: git clone --quiet "$URL" "$RUNNER_TEMP/repo" && git -C "$RUNNER_TEMP/repo" cat-file -e "$SHA^{commit}"
+      - name: Index and evaluate (live)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: node dist/cli.js eval
+          SHA: ${{ steps.pin.outputs.sha }}
+        run: |
+          export CHA_SALT="$(openssl rand -hex 16)" # per run: no reusable salt is published with the artefact (author hashes)
+          node dist/cli.js index --repo "$RUNNER_TEMP/repo" --sha "$SHA" --visibility public --db "$RUNNER_TEMP/live.sqlite"
+          node dist/cli.js eval --db "$RUNNER_TEMP/live.sqlite" --questions "$Q" --out "$RUNNER_TEMP/live.json"
+      # The results file, and the database as the qa_log export (06 section 5.2).
+      - name: Upload the results file and the qa_log database
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-live
+          path: |
+            ${{ runner.temp }}/live.json
+            ${{ runner.temp }}/live.sqlite
+          if-no-files-found: ignore
