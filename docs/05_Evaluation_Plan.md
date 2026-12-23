@@ -273,7 +273,7 @@ flowchart LR
 
 ### 3.5 File format and schema
 
-**Files:** `eval/questions/<set>_v<N>.jsonl`, where `<set>` is the `set` value (so `dev_v1`, `eval_v1`, `peer_a_v1` and so on), with one UTF-8 JSON object per line. 06's fixture questions are not in this folder: they live at `test/fixtures/fixture_questions.jsonl`, a test asset owned by 06 that changes only with the fixture script and is outside this schema test. FR-34's required fields (`id`, `question`, `answerable`, `type`, plus optional reference paths, lines and facts) are a subset of this schema.
+**Files:** `eval/questions/<set>_v<N>.jsonl`, where `<set>` is the `set` value (so `dev_v1`, `eval_v1`, `peer_a_v1` and so on), with one UTF-8 JSON object per line. Since Week 2, 06's fixture questions are in this folder too, as `eval/questions/fixture_v1.jsonl` (set `fixture`, `repo_url` `fixture:content`, `sha` = the content fixture's HEAD), under this schema test; they still change only with the fixture script (06 section 3.3). FR-34's required fields (`id`, `question`, `answerable`, `type`, plus optional reference paths, lines and facts) are a subset of this schema.
 
 | Field | Type | Required | Rule |
 |---|---|---|---|
@@ -295,7 +295,7 @@ flowchart LR
 | `source` | enum | yes | `hand`, `recent_commit`, `swe_qa` or `deepcodebench` |
 | `from_commit` | string or null | if source is `recent_commit` | The commit the question was written from |
 | `author`, `verified_by` | string | yes | Role codes such as `Q1` and `V1`, never names |
-| `verification` | enum | yes | `agreed` or `revised` |
+| `verification` | enum | yes | `agreed` or `revised`; since Week 2 also `self_checked`, for the `dev` and `fixture` sets only, which have no booked verifier (07 DL-30, a default the student is to confirm) |
 | `notes` | string | no | Free text |
 
 Example line (placeholders, not a real question):
@@ -304,12 +304,13 @@ Example line (placeholders, not a real question):
 {"schema_version":1,"id":"eval-017","set":"eval","repo_url":"https://github.com/<owner>/<repo>","sha":"<40-hex>","module":"<module/path>","type":"trace","question":"What happens between <entry point> and <data write>?","answerable":true,"answer_path":"ask","gold_answer":"<1-4 sentences>","gold_facts":["<fact 1>","<fact 2>"],"key_facts":[0,1],"evidence":[{"path":"<path/To.java>","start_line":120,"end_line":148}],"alt_evidence":[],"search_terms":[],"difficulty":2,"source":"hand","from_commit":null,"author":"Q1","verified_by":"V1","verification":"agreed","notes":""}
 ```
 
-**Validation.** A Vitest test (`test/unit/questions.test.ts`, proposed) checks every question file against a JSON Schema with Ajv, which CHA already uses to re-validate model output (FR-20), so no new dependency is added. It covers required fields, unique IDs, enum values and SHA format; span validity is checked as in 3.3.
+**Validation.** A Vitest test (`test/unit/questions.test.mts`, built in Week 2) checks every question file against a JSON Schema with Ajv, which CHA already uses to re-validate model output (FR-20), so no new dependency is added. It covers required fields, unique IDs, enum values and SHA format; span validity is checked as in 3.3. As built, the schema is `eval/questions/question.schema.json`. The schema itself requires a question of type `unanswerable` to have `answerable` false, an empty `evidence` and at least 5 `search_terms`. The test adds the rules a schema cannot state: the file name and set prefix; ids unique across all files and question texts unique in a file; `key_facts` indexes; span order and the 40-line gold-span limit; one `repo_url` and SHA per file (except `sweqa` and `dcb`); the fixture SHA equal to the fixture HEAD; and the `dev_v1` mix (exactly 3.8's 8/6/7/4/0/5 at 30 lines, all on the `ask` path; a draft under 30 lines passes once it holds at least 3 unanswerable questions; more than 30 fail). `cha eval` checks each gold span against the indexed snapshot again before any model call.
 
 ### 3.6 Versioning
 
 - A question file is immutable once frozen. Any change creates a new version file and an entry in `eval/questions/CHANGELOG.md` saying what changed, why, and which results it invalidates.
 - Every results file records the SHA-256 of the question file used, the CHA commit, the Node version, the configured model IDs, the provider and the condition.
+- **Results file as built (Week 2, 04 Week 2 notes).** One JSON file, `{ run, metrics, timing, qa_ids, complete }`, written to `--out` or to `eval/results/<eval_run>.json` and never overwritten. `eval_run` is `<file stem>.<condition>.r<n>.<UTC yyyymmddThhmmssZ>`. `run` holds `eval_run`, `from_log`, `mode`, `questions_file` and `cassette_dir` (both relative to the working folder, so a committed file names no home folder), `cha_commit` (`GITHUB_SHA`, else the git HEAD of the checkout holding the CLI, else `unknown`), `node`, `started_at`, `finished_at` and `metrics_sha256`. `metrics.config` holds the set (the file stem), `questions_sha256`, condition, repetition, `snapshot_sha`, provider, both model IDs, `embedding_dimension` and `temperature` 0, all read from the logged rows and the snapshot, never from the current environment. `metrics_sha256` is the SHA-256 of the canonical JSON (keys sorted at every level) of `metrics` alone; a baseline file is that `metrics` object. `timing` (per-question `latency_ms` and p50/p95 per stage), `qa_ids` and `run` vary from run to run and are outside the hash.
 - Freezing means a git tag (e.g. `eval-v1-frozen`, proposed), created before the first run on that set. Peer sets are frozen with `study-protocol-frozen`, after the pilot (6.1). The tag names carry the question-set version, not this document's version.
 
 ### 3.7 Leakage control
@@ -392,6 +393,8 @@ Example line (placeholders, not a real question):
 | 15 | Cost per question | `c_q = in_tokens x price_in / 10^6 + out_tokens x price_out / 10^6`, from the dated price table `eval/prices.json` (04, DD-18) | Mean and p95 (NFR-03) |
 | 16 | Indexing time | Per-stage durations and file and chunk counts on the `repos` row | NFR-02, NFR-10 |
 | 17 | Vector-scan footprint | Memory held by the loaded `Float32Array` of the module's vectors, and p50/p95 time of one brute-force top-k query over it, measured headless over the evaluation questions on the development laptop | NFR-18. Reported without a target here; NFR-18's proposed limits apply to 06's 50,000-vector synthetic benchmark. The README states both figures |
+
+**As computed by `eval/run_eval.ts` at M2 (Week 2).** Each `ask`-path question is `answered`, `refused`, `error` or `missing`; `risk`-path questions are `not_scored` until RQ4's routing (07 CHA-35, CHA-43). Rates use the scored questions (answered or refused) only. Error and missing rows are counted, never dropped, but stay out of every rate's denominator; the run is then incomplete (`complete: false`) and `cha eval` exits 1 (6.6). Claims of a `model_not_found` refusal count in metric 1, because they are validated and logged. A `model_output_invalid` refusal adds no citation and is counted as `invalid_outputs`. A rate whose denominator is 0 is null. Per question, `citations.by_reason` lists only non-zero reasons; the aggregate lists all six. Token figures cover every row that reported tokens, errors included, and `calls` counts rows with `tokens_in`. Metric 2 is included at k = 8. Metric 15 (cost) is not computed at M2.
 
 ### 4.3 Faithfulness judge and its validation (FR-38)
 
@@ -553,7 +556,7 @@ Statuses follow 03 (definitions; FR-31) and 04 (ADR-010):
 ### 4.7 Reproducibility
 
 - Every reported number can be recomputed from `qa_log` (`cha eval --from-log`, NFR-10) and from the committed grade CSVs.
-- CI replays cassettes, and metrics-file hashes match across runs once timing fields are removed (NFR-05). npm dependencies are pinned exactly with a committed lockfile; the grammar `.wasm` files are vendored; extension tests pin the VS Code version (NFR-05).
+- CI replays cassettes, and metrics-file hashes match across runs once timing fields are removed (NFR-05). As built, the hash covers the results file's `metrics` object only, with timing and run details outside it (3.6). npm dependencies are pinned exactly with a committed lockfile; the grammar `.wasm` files are vendored; extension tests pin the VS Code version (NFR-05).
 - Bootstrap seeds are fixed and recorded.
 - Grading CSVs are committed only in anonymised form: no participant data beyond S-codes.
 - **Analysis code.** `eval/run_eval.ts` (automated metrics) and `eval/study_analysis.ts` (peer study, proposed) use no statistics or plotting dependency. The median, nearest-rank percentiles, the bootstrap, Cohen's kappa and a small seeded pseudo-random generator are a few lines of TypeScript each, with Vitest tests on hand-computed examples (06). Figures are replaced by tables (6.5, section 10). *Simplification:* no plots; upgrade path: generate SVG from the same tables if a reader needs them.
