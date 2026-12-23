@@ -419,6 +419,13 @@ export function purgePlan(dbFile: string): string[] {
   const st = stat(dbFile);
   if (!st) throw new ChaError('not_found', 'not_indexed', `No database file ${dbFile}; nothing was deleted.`);
   if (!st.isFile()) throw refuse('not a regular file');
+  // Checked before SQLite opens the file: a journal path that is not a regular file makes the open itself fail, with
+  // a platform-dependent code (SQLITE_CANTOPEN on Linux, a rollback error on Windows).
+  const journals = ['-journal', '-wal', '-shm'].map((suffix) => dbFile + suffix);
+  for (const p of journals) {
+    const js = stat(p);
+    if (js && !js.isFile()) throw refuse(`${p} is not a regular file`);
+  }
   const isCha = (readOnly: boolean) => {
     const db = new Db(dbFile, { readOnly, timeout: 5_000 });
     try {
@@ -438,7 +445,6 @@ export function purgePlan(dbFile: string): string[] {
     } else if (code === 776) {
       // SQLITE_READONLY_ROLLBACK: a hot journal, left by a killed index, that a read-only reader cannot roll back. A
       // read-write open rolls it back, as every other cha command does; no committed data is lost.
-      if (!stat(`${dbFile}-journal`)?.isFile()) throw refuse(`${dbFile}-journal is not a regular file`);
       cha = isCha(false);
     } else {
       throw e; // busy past the timeout, unreadable: no verdict on the file, so nothing is deleted
@@ -454,11 +460,7 @@ export function purgePlan(dbFile: string): string[] {
     if (odd) throw refuse(`${packs} holds ${odd.name}, which is not a CHA pack file`);
     plan.push(packs);
   }
-  for (const p of ['-journal', '-wal', '-shm'].map((suffix) => dbFile + suffix)) {
-    const js = stat(p);
-    if (js && !js.isFile()) throw refuse(`${p} is not a regular file`);
-    if (js) plan.push(p);
-  }
+  for (const p of journals) if (stat(p)) plan.push(p); // regular files, checked above; a rolled-back journal is gone
   return [...plan, dbFile];
 }
 
