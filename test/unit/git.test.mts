@@ -1,9 +1,10 @@
 import * as cp from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { blobReader, commitTimeMs, findGit, git, GitError, gitStream, lsTree, repoRoot, resolveCommit } from '../../src/core/git.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { blobReader, commitTimeMs, findGit, git, GitError, gitStream, lsTree, repoRoot, resolveCommit, showBlob } from '../../src/core/git.js';
+import { CONTENT_COMMIT_1, HEADS } from '../fixtures/heads.mjs';
 
 // Git spy: every process git.ts starts is recorded (06 section 2: "the git spy").
 vi.mock('node:child_process', async (importOriginal) => {
@@ -16,9 +17,9 @@ const spawned = () => [...vi.mocked(cp.execFile).mock.calls, ...vi.mocked(cp.spa
 const RC = resolve('.fixtures/repo-config');
 const HISTORY = resolve('.fixtures/history');
 const CONTENT = resolve('.fixtures/content');
-const RC_HEAD = 'bf4facd17912bdc4eaa0658408ba2464f60e4129';
-const HISTORY_HEAD = 'af0eade17a4cfabd51b19075c25cc8045a2dda68';
-const CONTENT_HEAD = 'ecde2e6300c21b50e94d7a102231870ae5c7a1bf';
+const RC_HEAD = HEADS['repo-config'];
+const HISTORY_HEAD = HEADS.history;
+const CONTENT_HEAD = CONTENT_COMMIT_1;
 const UNKNOWN = '0123456789abcdef0123456789abcdef01234567';
 const LOG = join(RC, '.git', 'cha-markers.log');
 const markers = () => (existsSync(LOG) ? readFileSync(LOG, 'utf8').split(/\r?\n/).filter(Boolean) : []);
@@ -29,6 +30,10 @@ beforeEach(() => {
   rmSync(LOG, { force: true });
   vi.mocked(cp.execFile).mockClear();
   vi.mocked(cp.spawn).mockClear();
+});
+// SEC-07, the runtime half of TC-72: no process git.ts starts in any test here is given a shell option.
+afterEach(() => {
+  for (const [, , options] of spawned()) expect(options ?? {}).not.toHaveProperty('shell');
 });
 
 describe('git hardened against repository-local configuration (TQ-14, TC-133, SEC-07)', () => {
@@ -169,6 +174,28 @@ describe('git queries for the snapshot and the inventory (CHA-12, CHA-13)', () =
     }
   });
 
+  it('showBlob reads one file at the SHA through the hardened wrapper, bytes unchanged (spec-validator 4.3)', async () => {
+    const path = 'src/main/java/org/fixture/text/Crlf.java';
+    const bytes = await showBlob(CONTENT, HEADS.content, path);
+    expect(bytes.toString('utf8')).toMatch(/^package org\.fixture\.text;\r\n\r\npublic class Crlf \{\r\n/); // CRLF kept (TC-40)
+    const reader = blobReader(CONTENT);
+    expect(bytes.equals(await reader.read(HEADS.content, path))).toBe(true);
+    reader.close();
+    const shows = spawned().filter(([, argv]) => argv.includes('show'));
+    expect(shows.map(([, argv]) => argv.slice(4))).toEqual([['show', '--no-ext-diff', '--no-textconv', `${HEADS.content}:${path}`]]);
+    expect((await showBlob(RC, RC_HEAD, 'a.txt')).toString()).toBe('one\n// change 3\n'); // not the refs/replace blob (FR-01)
+    expect(markers()).toEqual([]);
+  });
+
+  it('showBlob refuses a short SHA or an unsafe path before starting git, and a missing path is a GitError', async () => {
+    await expect(showBlob(CONTENT, 'HEAD', 'README.md')).rejects.toMatchObject({ code: 'bad_sha' });
+    for (const path of ['', '../README.md', './README.md', '/etc/passwd', 'a\\b', 'C:/x']) {
+      await expect(showBlob(CONTENT, HEADS.content, path), path).rejects.toThrow(/Unreadable object name/);
+    }
+    expect(spawned()).toEqual([]);
+    await expect(showBlob(CONTENT, HEADS.content, 'src/Missing.java')).rejects.toBeInstanceOf(GitError);
+  });
+
   it('blob reader rejects missing paths, trees and unsafe names, and stays in step', async () => {
     const reader = blobReader(HISTORY);
     await expect(reader.read(HISTORY_HEAD, 'no/such/file.java')).rejects.toBeInstanceOf(GitError);
@@ -217,14 +244,4 @@ describe('git queries for the snapshot and the inventory (CHA-12, CHA-13)', () =
     expect(exited()).toBe(true); // no orphaned git process
   });
 });
-
-describe('no shell and no execution of repository content (TC-72 source scan)', () => {
-  const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true })
-    .flatMap((d) => (d.isDirectory() ? files(join(dir, d.name)) : d.name.endsWith('.ts') ? [join(dir, d.name)] : []));
-  it.each(files('src').concat(existsSync('eval') ? files('eval') : []))('%s', (file) => {
-    const src = readFileSync(file, 'utf8');
-    // child_process exec/execSync (not RegExp.prototype.exec or db.exec), eval, new Function, shell: true
-    expect(src).not.toMatch(/shell\s*:\s*true|\bexecSync\b|(?<![.\w])exec\s*\(|(?<![.\w])eval\s*\(|\bnew Function\b/);
-    expect(src).not.toMatch(/\b(import|require)\(\s*[^'"\s)]/); // only literal module names
-  });
-});
+// The TC-72 source scan (SEC-07) lives with the other source scans in repo-rules.test.mts.

@@ -1,42 +1,39 @@
-// End to end through the CLI in-process (06 level C): cha index runs inventory, chunk, mine and embed on the content
-// fixture, and cha ask --retrieve-only ranks chunks (FR-07, FR-08, FR-18, NFR-10, SEC-01, SEC-03).
+// End to end through the CLI in-process (06 level C): cha index runs inventory, chunk, mine, analysis and embed on the content
+// fixture, cha ask --retrieve-only ranks chunks, and cha ask answers or refuses (FR-07, FR-08, FR-18, FR-24 to FR-26,
+// NFR-10, SEC-01, SEC-03, SEC-05, SEC-10).
 // The cassettes are recorded inside this file against a stubbed fetch whose vectors are SYNTHETIC (feature hashing of
-// words), never real Gemini output; they live in a temporary folder and are replayed with no key and no network.
+// words) and whose generated answers are SCRIPTED, never real Gemini output; they live in a temporary folder and are
+// replayed with no key and no network.
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { Ajv } from 'ajv';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { main } from '../../src/cli/cha.js';
+import { NOTICE, type AskResult } from '../../src/core/answer.js';
 import { parseConfig } from '../../src/core/config.js';
 import { embedChunks, embedLimits } from '../../src/core/embed.js';
-import { splitIdentifiers, splitLines } from '../../src/core/ingest.js';
+import { splitLines } from '../../src/core/ingest.js';
 import * as llm from '../../src/core/llm.js';
 import { search } from '../../src/core/retrieval.js';
-import { spikeSecretSamples } from '../../src/core/spikes.js';
-import { Db, getSnapshot, insertChunks, insertFiles, open, pendingChunks, upsertSnapshot } from '../../src/core/store.js';
+import { getSnapshot, insertChunks, insertFiles, open, pendingChunks, upsertSnapshot } from '../../src/core/store.js';
 import { UNCOMMITTED_EDIT } from '../fixtures/build.mjs';
+import { HEADS } from '../fixtures/heads.mjs';
+import { cha, claimOn, CONTENT, determinismTables, fakeKey, fileText, leakedRuns, noNetwork, planted, query, quotable, stubGemini, type GeminiCall } from './harness.mjs';
 
 vi.mock('../../src/core/llm.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../src/core/llm.js')>();
   return { ...real, generateJson: vi.fn(real.generateJson) };
 });
 
-const CONTENT = resolve('.fixtures/content');
-const P = 'd2fface777a18aa4776d41fb090d10659db9b269'; // content HEAD (test/unit/fixtures.test.mts)
+const P = HEADS.content;
 const OWNER = 'src/main/java/org/fixture/owner/OwnerController.java';
-const WASM = { runtimeWasm: resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), grammarDir: resolve('grammars') };
-const KEY = `cha-test-key-${randomUUID()}`; // fake, with a random suffix (06 section 3.4)
+const KEY = fakeKey();
 const DIM = 64;
 const QUESTION = 'Where is an owner found by id?';
 const HISTORY = resolve('.fixtures/history');
-const HISTORY_HEAD = 'af0eade17a4cfabd51b19075c25cc8045a2dda68';
-// Runs of 16+ key-like characters (as in redact.test), so multi-line planted values are checked too. AWS access key
-// IDs and GCP private_key_id are identifiers the preset keeps (W1 measurement).
-const leakedRuns = (value: string, text: string) => (value.match(/[A-Za-z0-9+/]{16,}/g) ?? [])
-  .filter((run) => text.includes(run) && !/^(AKIA[A-Z2-7]{16}|[0-9a-f]{40})$/.test(run));
+const HISTORY_HEAD = HEADS.history;
 const porcelain = () => execFileSync('git', ['--no-optional-locks', '-C', CONTENT, 'status', '--porcelain'], { encoding: 'utf8' });
 
 let dir: string;
@@ -48,47 +45,19 @@ const ENV = () => ({
 const REPLAY = () => ({ ...ENV(), CHA_LLM_MODE: 'replay' });
 const LIVE = () => ({ ...ENV(), CHA_LLM_MODE: 'live', GEMINI_API_KEY: KEY });
 
-/** SYNTHETIC vectors: words and identifier parts hashed into `dim` buckets, unnormalised, never zero. */
-function syntheticVector(text: string, dim: number): number[] {
-  const v: number[] = Array.from({ length: dim }, (_, i) => (i === 0 ? 0.01 : 0));
-  for (const w of `${splitIdentifiers(text)} ${text.toLowerCase()}`.split(/[^a-z0-9]+/).filter(Boolean)) {
-    const i = createHash('sha256').update(w).digest().readUInt32BE(0) % dim;
-    v[i] = v[i]! + 1;
-  }
-  return v;
-}
+let calls: GeminiCall[];
+const isGenerate = (c: GeminiCall) => c.url.includes(':generateContent');
+const NOT_FOUND = { not_found: true, claims: [], unanswered_aspects: ['all of it'] };
+/** The SCRIPTED model: the JSON answer for a prompt, or a Response to send as it is (an HTTP error). */
+let generate: (prompt: string) => unknown = () => NOT_FOUND;
 
-interface Call { url: string; key: string | null; body: string; texts: string[]; dims: number[] }
-let calls: Call[];
-/** The fetch stub of 06 section 3.5: records each request; `fail(n)` makes the n-th call (1-based) an HTTP 400. */
-function stubEmbedder(fail: (n: number) => boolean = () => false) {
-  vi.stubGlobal('fetch', (url: string | URL, init: RequestInit = {}) => {
-    const body = typeof init.body === 'string' ? init.body : '';
-    const requests = (JSON.parse(body) as { requests: { content: { parts: { text: string }[] }; outputDimensionality: number }[] }).requests;
-    calls.push({
-      url: String(url), key: new Headers(init.headers).get('x-goog-api-key'), body,
-      texts: requests.map((r) => r.content.parts.map((p) => p.text).join('')), dims: requests.map((r) => r.outputDimensionality),
-    });
-    const ok = !fail(calls.length);
-    const json = ok ? { embeddings: requests.map((r) => ({ values: syntheticVector(r.content.parts[0]!.text, r.outputDimensionality) })) }
-      : { error: { code: 400, message: 'scripted failure', status: 'INVALID_ARGUMENT' } };
-    return Promise.resolve(new Response(JSON.stringify(json), { status: ok ? 200 : 400, headers: { 'content-type': 'application/json' } }));
-  });
-}
-
-/** Runs the CLI in-process with stdout and stderr captured. */
-async function cha(argv: string[], env: Record<string, string>) {
-  let out = '';
-  let err = '';
-  const o = vi.spyOn(process.stdout, 'write').mockImplementation((s) => { out += String(s); return true; });
-  const e = vi.spyOn(process.stderr, 'write').mockImplementation((s) => { err += String(s); return true; });
-  try {
-    return { code: await main(argv, env, WASM), out, err };
-  } finally {
-    o.mockRestore();
-    e.mockRestore();
-  }
-}
+/** The harness fetch stub recording into `calls`; `fail(n)` makes the n-th call (1-based) an HTTP 400 if it is an embedding. */
+const stubEmbedder = (fail: (n: number) => boolean = () => false) => stubGemini({
+  onCall: (c) => calls.push(c),
+  generate: (prompt) => { const out = generate(prompt); return out instanceof Response ? out : JSON.stringify(out); },
+  fail: (c) => (c.op === 'embed' && fail(calls.length)
+    ? Response.json({ error: { code: 400, message: 'scripted failure', status: 'INVALID_ARGUMENT' } }, { status: 400 }) : undefined),
+});
 const index = (db: string, env: Record<string, string>, extra: string[] = []) =>
   cha(['index', '--repo', CONTENT, '--sha', P, '--visibility', 'public', '--db', db, '--json', ...extra], env);
 const ask = (db: string, env: Record<string, string>, question = QUESTION, extra: string[] = []) =>
@@ -96,15 +65,19 @@ const ask = (db: string, env: Record<string, string>, question = QUESTION, extra
 
 interface Hit { rank: number; path: string; start_line: number; end_line: number; symbol: string | null; fts_rank: number | null; vector_rank: number | null }
 const hits = (out: string) => (JSON.parse(out) as { results: Hit[] }).results;
-function query<T>(db: string, sql: string, ...params: (string | number)[]): T[] {
-  const d = new Db(db, { readOnly: true });
-  try { return d.prepare(sql).all(...params) as T[]; } finally { d.close(); }
-}
 const snapshotRow = (db: string) => query<{ status: string; error: string | null; stats: string }>(db, 'SELECT * FROM repos ORDER BY id DESC LIMIT 1')[0]!;
+/** A qa_log row as stored: JSON columns are text. */
+interface QaRow {
+  id: number; repo_id: number; mode: string; question: string; retrieved: string; sent_chunk_ids: string; prompt: string | null;
+  redactions: string; raw_responses: string; validation: string; output: string | null; refused: number; refusal_reason: string | null;
+  error: string | null; provider: string; gen_model: string | null; embed_model: string; tokens_in: number | null; latency_ms: string;
+}
+const lastQa = (db: string) => query<QaRow>(db, 'SELECT * FROM qa_log ORDER BY id DESC LIMIT 1')[0]!;
+const qaCount = (db: string) => query<{ n: number }>(db, 'SELECT count(*) AS n FROM qa_log')[0]!.n;
 
 let recordDb: string;
 let replayDb: string;
-let recorded: { index: Awaited<ReturnType<typeof cha>>; ask: Awaited<ReturnType<typeof cha>>; calls: Call[] };
+let recorded: { index: Awaited<ReturnType<typeof cha>>; ask: Awaited<ReturnType<typeof cha>>; calls: GeminiCall[] };
 let replayed: { index: Awaited<ReturnType<typeof cha>>; ask: Awaited<ReturnType<typeof cha>>; calls: number };
 let statusBefore: string;
 
@@ -122,7 +95,7 @@ beforeAll(async () => {
   vi.unstubAllGlobals();
   // Replay: no key, on a fresh database; any fetch is counted (and would fail).
   calls = [];
-  vi.stubGlobal('fetch', () => { calls.push({} as Call); return Promise.reject(new Error('network')); });
+  noNetwork(() => calls.push({} as GeminiCall));
   replayed = { index: await index(replayDb, REPLAY()), ask: await ask(replayDb, REPLAY()), calls: 0 };
   replayed.calls = calls.length;
   vi.unstubAllGlobals();
@@ -131,6 +104,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.mocked(llm.generateJson).mockClear();
   embedLimits.batch = 50;
+  generate = () => NOT_FOUND;
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -153,6 +127,17 @@ describe('cha index then cha ask --retrieve-only, recorded and replayed (M1 exit
     expect(r.out).toContain(`1. ${OWNER}:4-6 findOwnerById (full-text rank 1, vector rank 1)`);
     expect(r.out).toContain(P);
     expect(vi.mocked(llm.generateJson)).not.toHaveBeenCalled();
+  });
+
+  it('D16 (M2 acceptance step 4): each retrieve-only ask wrote one retrieve_only row with no generation fields', () => {
+    for (const db of [recordDb, replayDb]) {
+      const rows = query<QaRow>(db, 'SELECT * FROM qa_log ORDER BY id LIMIT 1');
+      expect(rows[0]).toMatchObject({ mode: 'retrieve_only', question: QUESTION, gen_model: null, output: null, prompt: null,
+        refused: 0, error: null, provider: 'gemini', embed_model: 'gemini-embedding-2', raw_responses: '[]' });
+      expect((JSON.parse(rows[0]!.retrieved) as object[])[0]).toEqual({ chunkId: expect.any(Number) as unknown, path: OWNER, start: 4, end: 6,
+        ftsRank: 1, vecRank: 1, score: 1 / 61 + 1 / 61 });
+      expect(Object.keys(JSON.parse(rows[0]!.latency_ms) as object)).toEqual(['retrieve', 'total']);
+    }
   });
 
   it('TC-01 (FR-01): chunks hold the content committed at P, not the uncommitted edit, and the work tree is untouched', () => {
@@ -212,7 +197,7 @@ describe('embedding stage (CHA-19; TC-09, TC-15, SEC-03, SEC-10)', () => {
 
   it('security: SEC-03: no planted secret and no .env or .pem content leaves the machine; cassettes hold no key', () => {
     const sent = recorded.calls.map((c) => c.body).join('\n');
-    for (const value of [...spikeSecretSamples().map((s) => s.value), 'oncall-team@corp.invalid']) {
+    for (const value of planted()) {
       expect(sent).not.toContain(JSON.stringify(value).slice(1, -1));
       expect(leakedRuns(value, sent)).toEqual([]);
     }
@@ -230,7 +215,7 @@ describe('embedding stage (CHA-19; TC-09, TC-15, SEC-03, SEC-10)', () => {
   it('TC-15 / NFR-10: the repos row holds per-stage durations, file, chunk and embedding-call counts', () => {
     const stats = JSON.parse(snapshotRow(recordDb).stats) as Record<string, unknown>;
     const n = chunkCount(recordDb);
-    expect(Object.keys(stats.stage_ms as object)).toEqual(['inventory', 'chunk', 'mine', 'embed']);
+    expect(Object.keys(stats.stage_ms as object)).toEqual(['inventory', 'chunk', 'mine', 'analysis', 'embed']);
     expect(stats).toMatchObject({
       files: expect.any(Number) as unknown, files_skipped: expect.objectContaining({ secret_path: 2 }) as unknown,
       files_chunked: expect.any(Number) as unknown, chunks: expect.any(Object) as unknown, commits: 2, authors: 1,
@@ -249,7 +234,7 @@ describe('embedding stage (CHA-19; TC-09, TC-15, SEC-03, SEC-10)', () => {
 describe('index status and resume (FR-08, TC-12) and model changes (FR-07, TC-11)', () => {
   it('a provider failure after the first batch leaves the snapshot failed; ask says not ready with 0 calls; a re-run completes it', async () => {
     const db = join(dir, 'resume.sqlite');
-    embedLimits.batch = 10; // the fixture's chunks then need 3 batches
+    embedLimits.batch = 10; // the fixture's chunks then need more than 2 batches
     calls = [];
     stubEmbedder((n) => n === 2);
     const failed = await index(db, LIVE());
@@ -323,19 +308,45 @@ describe('index status and resume (FR-08, TC-12) and model changes (FR-07, TC-11
     expect((await ask(db, paid)).code).toBe(0); // TC-74(d): the declared paid tier is allowed
   });
 
-  it('security: TC-89 (SEC-13): cha index on the history fixture prints no e-mail address, as JSON or as text', async () => {
+  it('security: TC-89 (SEC-13): cha index and cha risk on the history fixture print no e-mail address, as JSON or as text', async () => {
     const db = join(dir, 'history.sqlite');
     const argv = ['index', '--repo', HISTORY, '--sha', HISTORY_HEAD, '--visibility', 'public', '--db', db];
     stubEmbedder();
     const json = await cha([...argv, '--json'], LIVE());
     expect(json.code, json.err).toBe(0);
-    expect(JSON.parse(json.out)).toMatchObject({ snapshot: { status: 'ready', stats: { commits: 30, authors: 6 } } });
+    expect(JSON.parse(json.out)).toMatchObject({ snapshot: { status: 'ready', stats: { commits: 30, authors: 6 },
+      warnings: [{ code: 'thin_history' }, { code: 'possible_alias', names: ['Asha Rao', 'Asha Rae'] }] } });
     const text = await cha(argv, LIVE()); // ready: printed as text, unchanged
     expect(text.out).toContain('ready');
-    for (const output of [json.out, json.err, text.out, text.err]) {
+    const riskJson = await cha(['risk', '--db', db, '--json'], REPLAY());
+    const riskText = await cha(['risk', '--db', db], REPLAY());
+    expect([riskJson.code, riskText.code]).toEqual([0, 0]);
+    expect(riskText.out).toContain('Avery Lane'); // positive control: names do appear, in contact fields
+    for (const output of [json.out, json.err, text.out, text.err, riskJson.out, riskJson.err, riskText.out, riskText.err]) {
       expect(output).not.toContain('@');
       expect(output).not.toContain('fixture.invalid');
     }
+  });
+
+  it.each([
+    ['history', HISTORY, HISTORY_HEAD, ['--module-root', 'src'], [{ module: 'owner', islands_pct: 75 }, { module: 'vet', islands_pct: 50 }, { module: '(root)' }]],
+    ['content', CONTENT, P, [], [{ module: 'src' }, { module: '(root)' }, { module: 'config' }]],
+  ])('TC-27 (NFR-04): the %s fixture indexed into two new files gives the same chunks, DOA rows and risk report', async (name, repo, sha, extra, modules) => {
+    const dbs = [join(dir, `${name}-a.sqlite`), join(dir, `${name}-b.sqlite`)];
+    const reports: string[] = [];
+    for (const db of dbs) {
+      stubEmbedder();
+      const indexed = await cha(['index', '--repo', repo, '--sha', sha, '--visibility', 'public', '--db', db, ...extra], LIVE());
+      expect(indexed.code, indexed.err).toBe(0);
+      const r = await cha(['risk', '--db', db, '--json'], REPLAY());
+      expect(r.code, r.err).toBe(0);
+      reports.push(r.out);
+    }
+    expect(reports[1]).toBe(reports[0]);
+    expect(JSON.parse(reports[0]!)).toMatchObject({ modules });
+    const [a, b] = dbs.map(determinismTables);
+    expect(b).toEqual(a);
+    expect([a!.chunks.length, a!.authorship.length]).not.toContain(0); // the diff compares real rows
   });
 
   it('a ready snapshot is returned unchanged by a re-run, with no model call', async () => {
@@ -412,6 +423,8 @@ describe('security: the query side passes the choke point (04 section 3.9.1, SEC
     expect(calls).toHaveLength(1);
     expect(calls[0]!.texts).toEqual(['task: code retrieval | query: Who reads [REDACTED:email] mail?']);
     expect(calls[0]!.body).not.toContain('ops-lead');
+    // D19 (SEC-10): search() returns the query's counts and the row records them; the question is stored as typed (D5).
+    expect(lastQa(replayDb)).toMatchObject({ mode: 'retrieve_only', question: 'Who reads ops-lead@corp.invalid mail?', redactions: '{"email":1}' });
   });
 
   it('search() itself refuses a private snapshot on the unpaid tier before any request', async () => {
@@ -423,7 +436,7 @@ describe('security: the query side passes the choke point (04 section 3.9.1, SEC
       const policy = { provider: 'gemini', tier: 'unpaid', visibility: 'private', cloudBlocked: false, noticeAccepted: true } as const;
       await expect(search(db, getSnapshot(db, 1), QUESTION, policy)).rejects.toMatchObject({ kind: 'policy', code: 'private_unpaid' });
       expect(calls).toHaveLength(0);
-      expect(await search(db, getSnapshot(db, 1), QUESTION, { ...policy, visibility: 'public' })).not.toEqual([]); // positive control
+      expect((await search(db, getSnapshot(db, 1), QUESTION, { ...policy, visibility: 'public' })).hits).not.toEqual([]); // positive control
       expect(calls).toHaveLength(1);
     } finally {
       db.close();
@@ -433,7 +446,10 @@ describe('security: the query side passes the choke point (04 section 3.9.1, SEC
 
 describe('cha ask input checks (FR-32, SEC-06)', () => {
   it.each([
-    ['no --retrieve-only (M2)', ['ask', QUESTION, '--db', 'x.sqlite'], 'not_built'],
+    ['TC-107(a): --condition fts_only (only cha eval takes it)', ['ask', QUESTION, '--db', 'x.sqlite', '--condition', 'fts_only'], 'bad_argument'],
+    ['TC-107(a): --condition validator_off', ['ask', QUESTION, '--db', 'x.sqlite', '--condition', 'validator_off'], 'bad_argument'],
+    ['a --repo that is not a directory (D18)', ['ask', QUESTION, '--db', 'x.sqlite', '--repo', 'x.sqlite'], 'bad_argument'],
+    ['an empty question without --retrieve-only', ['ask', ' ', '--db', 'x.sqlite'], 'bad_argument'],
     ['no question', ['ask', '--retrieve-only', '--db', 'x.sqlite'], 'bad_argument'],
     ['two questions', ['ask', 'a', 'b', '--retrieve-only', '--db', 'x.sqlite'], 'bad_argument'],
     ['an empty question', ['ask', '  ', '--retrieve-only', '--db', 'x.sqlite'], 'bad_argument'],
@@ -470,5 +486,240 @@ describe('cha ask input checks (FR-32, SEC-06)', () => {
     expect(r.code).toBe(2);
     expect(JSON.parse(r.out)).toMatchObject({ error: { kind: 'policy', code: 'no_api_key' } });
     expect(calls).toHaveLength(0);
+  });
+});
+
+/** TC-68 (ask): the documented shape of `cha ask --json` (AskResult, answer.ts), kept here for Ajv (spec-answer G2). */
+const ASK_OUTPUT_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['qa_id', 'snapshot', 'refused', 'claims', 'unsupported', 'refusal', 'notice'],
+  properties: {
+    qa_id: { type: 'integer', minimum: 1 },
+    snapshot: { type: 'object', additionalProperties: false, required: ['id', 'sha'], properties: { id: { type: 'integer' }, sha: { type: 'string', pattern: '^[0-9a-f]{40}$' } } },
+    refused: { type: 'boolean' },
+    claims: {
+      type: 'array', maxItems: 8,
+      items: {
+        type: 'object', additionalProperties: false, required: ['text', 'citations'],
+        properties: {
+          text: { type: 'string', minLength: 1, maxLength: 500 },
+          citations: {
+            type: 'array', minItems: 1, maxItems: 3,
+            items: {
+              type: 'object', additionalProperties: false, required: ['path', 'start_line', 'end_line', 'verdict', 'excerpt'],
+              properties: {
+                path: { type: 'string' }, start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 },
+                verdict: { type: 'string', const: 'ok' }, excerpt: { type: 'array', minItems: 1, maxItems: 60, items: { type: 'string' } },
+              },
+            },
+          },
+        },
+      },
+    },
+    unsupported: {
+      type: 'array', maxItems: 8,
+      items: { type: 'object', additionalProperties: false, required: ['text', 'reasons'], properties: { text: { type: 'string', maxLength: 500 }, reasons: { type: 'array', minItems: 1, items: { type: 'string' } } } },
+    },
+    refusal: {
+      anyOf: [{ type: 'null' }, {
+        type: 'object', additionalProperties: false, required: ['reason', 'message', 'leads'],
+        properties: {
+          reason: { type: 'string', enum: ['no_context', 'model_output_invalid', 'model_not_found', 'no_valid_claims'] },
+          message: { type: 'string' }, leads: { type: 'array', maxItems: 5, items: { type: 'string' } },
+        },
+      }],
+    },
+    notice: { type: 'string', const: NOTICE },
+  },
+};
+
+describe('cha ask: verified answers, refusals and the qa_log row (CHA-26/27; FR-24 to FR-26, SEC-05, SEC-10, NFR-10)', () => {
+  const askOutput = new Ajv().compile(ASK_OUTPUT_SCHEMA);
+  const BILLING = 'How is the monthly billing invoice charged?'; // unanswerable: no fixture file is about billing
+  const TABS = 'src/main/java/org/fixture/text/Tabs.java';
+
+  it('TC-47: --json gives 2 verified claims with the redacted lines at P, 1 unsupported claim, the SHA and the notice; replay is identical', async () => {
+    const answers = join(dir, 'answer-cassettes'); // its own folder: the SEC-03 test above counts the index cassettes
+    generate = (prompt) => {
+      const [a, b] = quotable(prompt);
+      return { not_found: false, unanswered_aspects: [], claims: [claimOn(a!, 'First.'), claimOn(b!, 'Second.'), claimOn(a!, 'Third.', 'a quote that is not in the file')] };
+    };
+    stubEmbedder();
+    calls = [];
+    const rec = await cha(['ask', QUESTION, '--db', recordDb, '--json'], { ...ENV(), CHA_LLM_MODE: 'record', GEMINI_API_KEY: KEY, CHA_CASSETTE_DIR: answers });
+    const sent = calls;
+    vi.unstubAllGlobals();
+    calls = [];
+    noNetwork(() => calls.push({} as GeminiCall));
+    const rep = await cha(['ask', QUESTION, '--db', replayDb, '--json'], { ...REPLAY(), CHA_CASSETTE_DIR: answers });
+    expect([rec.code, rep.code], rec.err + rep.err).toEqual([0, 0]);
+    expect(calls).toHaveLength(0);
+
+    const r = JSON.parse(rep.out) as AskResult;
+    expect(askOutput(r), JSON.stringify(askOutput.errors)).toBe(true);
+    expect(rep.out.split('\n')).toEqual([expect.stringMatching(/^\{.*\}$/), '']); // one JSON line
+    expect(r).toMatchObject({ snapshot: { id: 1, sha: P }, refused: false, refusal: null, notice: NOTICE });
+    expect(r.claims.map((c) => c.text)).toEqual(['First.', 'Second.']);
+    expect(r.unsupported).toEqual([{ text: 'Third.', reasons: ['quote_not_in_span'] }]);
+    // Each excerpt is the cited line as read at P (the redacted file line the model was shown), not the model's trimmed quote.
+    const shown = quotable(sent.find(isGenerate)!.texts[0]!);
+    expect(r.claims.map((c) => c.citations)).toEqual(shown.slice(0, 2).map((l) => [{ path: l.path, start_line: l.n, end_line: l.n, verdict: 'ok', excerpt: [l.text] }]));
+    const committed = splitLines(execFileSync('git', ['-C', CONTENT, 'show', `${P}:${OWNER}`], { encoding: 'utf8' }));
+    expect(r.claims[0]!.citations[0]).toMatchObject({ path: OWNER, start_line: 4, excerpt: [committed[3]] }); // findOwnerById ranks first
+    const { qa_id: recordedId, ...recorded } = JSON.parse(rec.out) as AskResult;
+    const { qa_id: replayedId, ...replayed } = r;
+    expect(replayed).toEqual(recorded);
+    expect([recordedId, replayedId]).toEqual([lastQa(recordDb).id, lastQa(replayDb).id]);
+
+    // SEC-10 (TC-86, ask part): every request matches the qa_log row; the fake key is only ever in the request header.
+    const row = lastQa(recordDb);
+    expect(sent.filter(isGenerate).map((c) => c.texts[0])).toEqual([row.prompt]);
+    expect(sent.filter((c) => !isGenerate(c)).flatMap((c) => c.texts)).toEqual([`task: code retrieval | query: ${QUESTION}`]);
+    expect(sent.filter(isGenerate).map((c) => c.url)).toEqual(['https://generativelanguage.googleapis.com/v1/models/fixture-gen-model:generateContent']);
+    expect(row).toMatchObject({ provider: 'gemini', gen_model: 'fixture-gen-model', redactions: '{}', tokens_in: 11 });
+    for (const c of sent) {
+      expect(c.key).toBe(KEY);
+      expect(c.url + c.body).not.toContain(KEY);
+      expect(c.body).not.toMatch(/"tools"|functionDeclarations/); // TC-81: no tools
+    }
+    const stored = readdirSync(dir).filter((f) => f.startsWith('record.sqlite')).map((f) => readFileSync(join(dir, f)).toString('latin1'));
+    const cassetteText = readdirSync(answers).map((f) => fileText(join(answers, f), 'utf8'));
+    expect(cassetteText).toHaveLength(2); // the query embedding and the generation
+    for (const text of [...stored, ...cassetteText]) {
+      expect(text).not.toContain(KEY);
+      expect(text).not.toMatch(/x-goog-api-key/i);
+    }
+  });
+
+  it('TC-48: an unanswerable question is refused naming the SHA, with at most 5 unverified leads and no path:line', async () => {
+    stubEmbedder();
+    const before = qaCount(replayDb);
+    const r = await cha(['ask', BILLING, '--db', replayDb], LIVE());
+    expect(r.code, r.err).toBe(0);
+    expect(r.out.startsWith(`Not found in the codebase at commit ${P}.\n\nunverified leads (retrieved files, not checked):\n`)).toBe(true);
+    expect(r.out).not.toMatch(/[\w./-]+:\d+/);
+    const leads = r.out.split('\n').filter((l) => l.startsWith('- '));
+    expect(leads.length).toBeGreaterThan(0);
+    expect(leads.length).toBeLessThanOrEqual(5);
+    expect(r.out).not.toContain('all of it'); // unanswered_aspects are logged, not shown (D15)
+    expect(qaCount(replayDb)).toBe(before + 1);
+    expect(lastQa(replayDb)).toMatchObject({ question: BILLING, refused: 1, refusal_reason: 'model_not_found', error: null });
+
+    const json = await cha(['ask', BILLING, '--db', replayDb, '--json'], LIVE());
+    const parsed = JSON.parse(json.out) as AskResult;
+    expect(askOutput(parsed), JSON.stringify(askOutput.errors)).toBe(true);
+    expect(parsed).toMatchObject({ refused: true, claims: [], unsupported: [], refusal: { reason: 'model_not_found', message: `Not found in the codebase at commit ${P}.` } });
+  });
+
+  it('TC-50: a snapshot whose files are all skipped (0 chunks) is refused no_context with 0 requests and no leads', async () => {
+    const db = join(dir, 'assets-only.sqlite');
+    stubEmbedder();
+    calls = [];
+    const indexed = await index(db, LIVE(), ['--index-prefix', 'assets']); // only logo.png: binary
+    expect(indexed.code, indexed.err).toBe(0);
+    expect(query(db, 'SELECT count(*) AS n FROM chunks')).toEqual([{ n: 0 }]);
+    const r = await cha(['ask', QUESTION, '--db', db], LIVE());
+    expect(r.code, r.err).toBe(0);
+    expect(r.out).toBe(`Not found in the codebase at commit ${P}.\n`);
+    expect(vi.mocked(llm.generateJson)).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+    expect(lastQa(db)).toMatchObject({ refused: 1, refusal_reason: 'no_context', prompt: null, retrieved: '[]' });
+  });
+
+  it('TC-51: 3 asks (2 answers, 1 refusal) write 3 rows with every field filled where it applies', async () => {
+    const db = join(dir, 'three-asks.sqlite');
+    stubEmbedder();
+    expect((await index(db, LIVE())).code).toBe(0);
+    generate = (prompt) => (prompt.includes('billing') ? NOT_FOUND : { not_found: false, unanswered_aspects: [], claims: [claimOn(quotable(prompt)[0]!, 'An answer.')] });
+    const questions = [QUESTION, 'How are owners counted?', BILLING];
+    for (const q of questions) expect((await cha(['ask', q, '--db', db], LIVE())).code).toBe(0);
+    const rows = query<QaRow>(db, 'SELECT * FROM qa_log ORDER BY id');
+    expect(rows.map((r) => [r.question, r.refused, r.refusal_reason])).toEqual([[QUESTION, 0, null], [questions[1], 0, null], [BILLING, 1, 'model_not_found']]);
+    for (const r of rows) {
+      expect(r).toMatchObject({ repo_id: 1, mode: 'cha', provider: 'gemini', gen_model: 'fixture-gen-model', embed_model: 'gemini-embedding-2', error: null, tokens_in: 11 });
+      expect(Object.keys((JSON.parse(r.retrieved) as object[])[0]!)).toEqual(['chunkId', 'path', 'start', 'end', 'ftsRank', 'vecRank', 'score']);
+      expect((JSON.parse(r.sent_chunk_ids) as number[]).length).toBeGreaterThan(0);
+      expect(r.prompt).toContain(`<<<QUESTION-`);
+      expect(JSON.parse(r.raw_responses)).toEqual([expect.objectContaining({ tokensIn: 11, tokensOut: 5, attempts: 1 })]);
+      expect(JSON.parse(r.validation)).toHaveLength(r.refused ? 0 : 1);
+      expect(JSON.parse(r.output!)).toMatchObject({ refused: r.refused === 1 });
+      expect(Object.keys(JSON.parse(r.latency_ms) as object)).toEqual(['retrieve', 'generate', 'validate', 'total']);
+    }
+    expect(rows.slice(0, 2).map((r) => (JSON.parse(r.validation) as { ok: boolean }[])[0]!.ok)).toEqual([true, true]);
+  });
+
+  it('TC-52: four 429s on generation exit 1 after exactly 4 requests; one row records provider_error and no answer', async () => {
+    const backoff = llm.limits.backoffMs;
+    llm.limits.backoffMs = [0, 0, 0];
+    try {
+      generate = () => new Response(JSON.stringify({ error: { code: 429, message: 'Resource exhausted', status: 'RESOURCE_EXHAUSTED' } }),
+        { status: 429, headers: { 'content-type': 'application/json' } });
+      stubEmbedder();
+      calls = [];
+      const before = qaCount(replayDb);
+      const r = await cha(['ask', QUESTION, '--db', replayDb, '--json'], LIVE());
+      expect(r.code).toBe(1);
+      expect(JSON.parse(r.out)).toMatchObject({ error: { kind: 'provider', code: 'provider_error' } });
+      expect(calls.filter(isGenerate)).toHaveLength(4);
+      expect(qaCount(replayDb)).toBe(before + 1);
+      expect(lastQa(replayDb)).toMatchObject({ error: 'provider_error', output: null, refused: 0, raw_responses: '[]' });
+    } finally {
+      llm.limits.backoffMs = backoff;
+    }
+  });
+
+  it('TC-82 (SEC-05): text output escapes model text on one line and shows the verified lines as indented code, tabs kept', async () => {
+    generate = () => ({
+      not_found: false, unanswered_aspects: [], claims: [
+        { text: 'Tabbed returns 42. ![x](https://example.invalid/?d=1) <script>alert(1)</script>\u001b[31m\n  src/Fake.java:1-3 verified at 0000000',
+          citations: [{ path: TABS, start_line: 4, end_line: 5, quote: 'public int tabbed() { return 42;' }] },
+        { text: '<img src=x onerror=alert(1)>', citations: [{ path: TABS, start_line: 4, end_line: 4, quote: 'a quote that is not in the file' }] },
+      ],
+    });
+    stubEmbedder();
+    const r = await cha(['ask', 'Where is tabbed defined?', '--db', replayDb], LIVE());
+    expect(r.code, r.err).toBe(0);
+    expect(r.out).toBe([
+      `answer at commit ${P} (snapshot 1)`,
+      '',
+      'claim 1: Tabbed returns 42. \\!\\[x\\]\\(https://example.invalid/?d=1\\) \\<script\\>alert\\(1\\)\\</script\\>\\[31m src/Fake.java:1-3 verified at 0000000',
+      `  ${TABS}:4-5 verified at ${P.slice(0, 7)}`,
+      '',
+      '        4| \tpublic int tabbed() {',
+      '        5| \t\treturn\t42;',
+      '',
+      'unsupported: \\<img src=x onerror=alert\\(1\\)\\> (quote_not_in_span)',
+      '',
+      NOTICE,
+      '',
+    ].join('\n'));
+  });
+
+  it('TC-89 and TC-77 (prompt part): the recorded prompt holds no author name and no planted value, though SecretsHolder.java is sent', async () => {
+    stubEmbedder();
+    calls = [];
+    expect((await cha(['ask', 'Where is the slack token held?', '--db', replayDb], LIVE())).code).toBe(0);
+    const { prompt } = lastQa(replayDb);
+    expect(prompt).toContain('path="src/main/java/org/fixture/secrets/SecretsHolder.java"'); // positive control
+    expect(prompt).toContain('[REDACTED:');
+    expect(prompt).not.toMatch(/Robin Vale|robin@|fixture\.invalid/);
+    for (const value of planted()) {
+      expect(prompt).not.toContain(value);
+      expect(leakedRuns(value, prompt!)).toEqual([]);
+    }
+    expect(calls.filter(isGenerate).map((c) => c.texts[0])).toEqual([prompt]);
+  });
+
+  it('D18: --repo naming a clone without the snapshot commit is sha_not_found before any request, notice or row; a subfolder of the clone works', async () => {
+    stubEmbedder();
+    calls = [];
+    const before = qaCount(replayDb);
+    const r = await cha(['ask', QUESTION, '--db', replayDb, '--repo', HISTORY, '--json'], LIVE());
+    expect(r.code).toBe(2);
+    expect(JSON.parse(r.out)).toMatchObject({ error: { kind: 'invalid', code: 'sha_not_found' } });
+    expect(r.err).not.toContain('notice:');
+    expect(calls).toHaveLength(0);
+    expect(qaCount(replayDb)).toBe(before);
+    const ok = await cha(['ask', QUESTION, '--db', replayDb, '--repo', join(CONTENT, 'src')], LIVE());
+    expect(ok.code, ok.err).toBe(0);
   });
 });

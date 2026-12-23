@@ -1,5 +1,5 @@
 import * as sqlite from 'node:sqlite';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { ChaError } from './config';
@@ -343,9 +343,137 @@ export function insertFiles(db: Database, snapshotId: number, rows: FileRow[]): 
   })));
 }
 
-/** Paths of the snapshot's files without a skip reason: the files git mining covers (FR-02), inside the index prefix or not. */
-export function keptPaths(db: Database, snapshotId: number): string[] {
-  return (db.prepare('SELECT path FROM files WHERE repo_id = ? AND skip_reason IS NULL').all(snapshotId) as { path: string }[]).map((r) => r.path);
+export interface KeptFile { id: number; path: string; module: string; language: string | null; revisions: number }
+/**
+ * The snapshot's files without a skip reason, by path (NFR-04): the files git mining covers (FR-02) and the risk report
+ * lists (FR-17), inside the index prefix or not.
+ */
+export function keptFiles(db: Database, snapshotId: number): KeptFile[] {
+  return db.prepare('SELECT id, path, module, language, revisions FROM files WHERE repo_id = ? AND skip_reason IS NULL ORDER BY path')
+    .all(snapshotId) as unknown as KeptFile[];
+}
+
+/**
+ * Line count of one indexed file (non-skipped, inside the index prefix: 04 section 3.11.2), by exact, case-sensitive
+ * path; undefined for any other path. The validator's path and range checks, with no git call (FR-21, TC-45).
+ */
+export function indexedLineCount(db: Database, snapshotId: number, path: string): number | undefined {
+  return (db.prepare('SELECT line_count FROM files WHERE repo_id = ? AND path = ? AND skip_reason IS NULL AND in_index_prefix = 1')
+    .get(snapshotId, path) as { line_count: number } | undefined)?.line_count;
+}
+
+/**
+ * One qa_log row (04 section 4.2; FR-26). JSON columns are values here and JSON text in the table. `condition`,
+ * `freshness` and `stale` keep their DDL defaults until FR-36 (M3) and FR-31 (M4). `question` is stored as typed
+ * (local data, SEC-08, D5); every outbound copy of it is redacted.
+ */
+export interface QaLogRow {
+  repo_id: number; created_at: number; mode: 'cha' | 'retrieve_only'; eval_run: string | null; repetition: number;
+  question: string; retrieved: object[]; sent_chunk_ids: number[]; dropped_chunk_ids: number[]; prompt: string | null;
+  redactions: Record<string, number>; raw_responses: object[]; validation: object[]; output: object | null;
+  refused: 0 | 1; refusal_reason: string | null; error: string | null; provider: string; gen_model: string | null;
+  embed_model: string; tokens_in: number | null; tokens_out: number | null; latency_ms: Record<string, number>;
+}
+
+/** FR-26: inserts one row and returns its ID (the qa_id). The table's CHECKs reject an inconsistent row. */
+export function insertQaLog(db: Database, r: QaLogRow): number {
+  const { lastInsertRowid } = db.prepare(`INSERT INTO qa_log (repo_id, created_at, mode, eval_run, repetition, question, retrieved,
+      sent_chunk_ids, dropped_chunk_ids, prompt, redactions, raw_responses, validation, output, refused, refusal_reason, error,
+      provider, gen_model, embed_model, tokens_in, tokens_out, latency_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(r.repo_id, r.created_at, r.mode, r.eval_run, r.repetition, r.question, JSON.stringify(r.retrieved),
+      JSON.stringify(r.sent_chunk_ids), JSON.stringify(r.dropped_chunk_ids), r.prompt, JSON.stringify(r.redactions),
+      JSON.stringify(r.raw_responses), JSON.stringify(r.validation), r.output === null ? null : JSON.stringify(r.output),
+      r.refused, r.refusal_reason, r.error, r.provider, r.gen_model, r.embed_model, r.tokens_in, r.tokens_out,
+      JSON.stringify(r.latency_ms));
+  return Number(lastInsertRowid);
+}
+
+/** One qa_log row of an evaluation run as the runner reads it (CHA-28); JSON columns stay text. */
+export interface EvalRow {
+  id: number; repo_id: number; question: string; refused: 0 | 1; refusal_reason: string | null; error: string | null;
+  validation: string; retrieved: string; tokens_in: number | null; tokens_out: number | null; latency_ms: string;
+  provider: string | null; gen_model: string | null; embed_model: string | null; condition: string; repetition: number;
+}
+
+/** NFR-10: every row of one eval run, oldest first. The runner computes every metric from these alone. */
+export function evalRunRows(db: Database, evalRun: string): EvalRow[] {
+  return db.prepare(`SELECT id, repo_id, question, refused, refusal_reason, error, validation, retrieved, tokens_in, tokens_out,
+                            latency_ms, provider, gen_model, embed_model, condition, repetition
+                     FROM qa_log WHERE eval_run = ? ORDER BY id`).all(evalRun) as unknown as EvalRow[];
+}
+
+const PACK_FILE = /^[A-Za-z0-9._-]+-v[0-9]+\.md$/;
+
+/**
+ * SEC-09 (04 section 4.5): the existing paths a purge deletes, in deletion order: the pack folder first and the database
+ * file last, so a failure part-way leaves the file and a second purge can check it again and finish (TC-85). Sibling
+ * paths come from the database path, never from input. Refuses not_cha_database, deleting nothing, unless the file is a
+ * regular file that opens read-only with user_version 1 and a repos table, the pack folder (if any) is a real folder (not
+ * a link) holding only regular files named <name>-v<n>.md, and each journal path is a regular file. A hot journal is
+ * rolled back first; any other SQLite error (a writer holding the file past the busy timeout) is rethrown as it is.
+ */
+export function purgePlan(dbFile: string): string[] {
+  const stat = (p: string) => lstatSync(p, { throwIfNoEntry: false });
+  const refuse = (why: string) => new ChaError('invalid', 'not_cha_database', `${dbFile}: ${why}; nothing was deleted.`);
+  const st = stat(dbFile);
+  if (!st) throw new ChaError('not_found', 'not_indexed', `No database file ${dbFile}; nothing was deleted.`);
+  if (!st.isFile()) throw refuse('not a regular file');
+  const isCha = (readOnly: boolean) => {
+    const db = new Db(dbFile, { readOnly, timeout: 5_000 });
+    try {
+      return (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version === SCHEMA_VERSION
+        && db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repos'").get() !== undefined;
+    } finally {
+      db.close();
+    }
+  };
+  let cha: boolean;
+  try {
+    cha = isCha(true);
+  } catch (e) {
+    const code = (e as { errcode?: number }).errcode;
+    if (code === 26) { // SQLITE_NOTADB: not an SQLite file
+      cha = false;
+    } else if (code === 776) {
+      // SQLITE_READONLY_ROLLBACK: a hot journal, left by a killed index, that a read-only reader cannot roll back. A
+      // read-write open rolls it back, as every other cha command does; no committed data is lost.
+      if (!stat(`${dbFile}-journal`)?.isFile()) throw refuse(`${dbFile}-journal is not a regular file`);
+      cha = isCha(false);
+    } else {
+      throw e; // busy past the timeout, unreadable: no verdict on the file, so nothing is deleted
+    }
+  }
+  if (!cha) throw refuse('not a CHA database (SQLite with user_version 1 and a repos table)');
+  const plan: string[] = [];
+  const packs = dbFile.replace(/\.sqlite$/, '.packs');
+  const ps = stat(packs);
+  if (ps) {
+    if (!ps.isDirectory()) throw refuse(`${packs} is not a folder`);
+    const odd = readdirSync(packs, { withFileTypes: true }).find((e) => !e.isFile() || !PACK_FILE.test(e.name));
+    if (odd) throw refuse(`${packs} holds ${odd.name}, which is not a CHA pack file`);
+    plan.push(packs);
+  }
+  for (const p of ['-journal', '-wal', '-shm'].map((suffix) => dbFile + suffix)) {
+    const js = stat(p);
+    if (js && !js.isFile()) throw refuse(`${p} is not a regular file`);
+    if (js) plan.push(p);
+  }
+  return [...plan, dbFile];
+}
+
+/** Deletes purgePlan(dbFile) in its order and returns it. A failed delete is purge_incomplete, listing what remains. */
+export function purge(dbFile: string): string[] {
+  const plan = purgePlan(dbFile);
+  for (const [i, p] of plan.entries()) {
+    try {
+      rmSync(p, { recursive: p.endsWith('.packs'), force: true });
+    } catch (e) {
+      throw new ChaError('conflict', 'purge_incomplete', `Could not delete ${p} (${e instanceof Error ? e.message : String(e)}). `
+        + `Still present: ${plan.slice(i).join(', ')}. Run cha purge again.`);
+    }
+  }
+  return plan;
 }
 
 /** `tokens` is the identifier sub-token column of chunks_fts (04 section 3.4.4); it is not stored in `chunks`. */
@@ -498,6 +626,42 @@ export function replaceAuthorship(db: Database, snapshotId: number, authors: Aut
                   JOIN authors a ON a.id = fa.author_id WHERE fa.file_id = files.id AND a.is_bot = 0)
                 WHERE repo_id = ?`).run(snapshotId);
   });
+}
+
+/** One author's authorship inputs and DOA results on one file (04 section 4.2). */
+export interface Share {
+  file_id: number; author_id: number; is_bot: 0 | 1; created_file: 0 | 1; changes: number; others_changes: number;
+  doa: number | null; is_doa_author: 0 | 1;
+}
+/** The snapshot's file_authorship rows with each author's bot flag, by file path, then author ID (first seen). */
+export function shares(db: Database, snapshotId: number): Share[] {
+  return db.prepare(`SELECT fa.file_id, fa.author_id, a.is_bot, fa.created_file, fa.changes, fa.others_changes, fa.doa, fa.is_doa_author
+                     FROM file_authorship fa JOIN authors a ON a.id = fa.author_id JOIN files f ON f.id = fa.file_id
+                     WHERE fa.repo_id = ? ORDER BY f.path, fa.author_id`).all(snapshotId) as unknown as Share[];
+}
+
+/**
+ * Analysis output is derived data (04 section 3.4.6): in one transaction, clears the snapshot's DOA columns, then sets
+ * the given rows. Rows not given (bots, files outside DOA scope) keep doa NULL, doa_norm NULL and is_doa_author 0.
+ * ponytail: one transaction for every row, like replaceAuthorship; batch by 500 with a yield if NFR-17's stall test flags it.
+ */
+export function setDoa(db: Database, snapshotId: number,
+  rows: { file_id: number; author_id: number; doa: number; doa_norm: number; is_doa_author: 0 | 1 }[]): void {
+  tx(db, () => {
+    db.prepare('UPDATE file_authorship SET doa = NULL, doa_norm = NULL, is_doa_author = 0 WHERE repo_id = ?').run(snapshotId);
+    const update = db.prepare('UPDATE file_authorship SET doa = ?, doa_norm = ?, is_doa_author = ? WHERE repo_id = ? AND file_id = ? AND author_id = ?');
+    for (const r of rows) {
+      const { changes } = update.run(r.doa, r.doa_norm, r.is_doa_author, snapshotId, r.file_id, r.author_id);
+      if (Number(changes) !== 1) throw new Error(`No authorship row for file ${r.file_id} and author ${r.author_id}`);
+    }
+  });
+}
+
+export interface AuthorInfo { id: number; display_name: string; is_bot: 0 | 1; last_commit_at: number }
+/** The snapshot's authors in ID order (first seen in history). No e-mail hash: nothing downstream needs it (SEC-13). */
+export function listAuthors(db: Database, snapshotId: number): AuthorInfo[] {
+  return db.prepare('SELECT id, display_name, is_bot, last_commit_at FROM authors WHERE repo_id = ? ORDER BY id')
+    .all(snapshotId) as unknown as AuthorInfo[];
 }
 
 /**

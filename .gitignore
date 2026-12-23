@@ -6,6 +6,8 @@ media/ask.js*
 *.vsix
 .env
 .env.*
+*.sqlite
+*.sqlite-*
 .fixtures/
 .vscode-test/
 notes/
