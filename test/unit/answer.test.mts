@@ -11,16 +11,18 @@ import {
 } from '../../src/core/answer.js';
 import { ChaError, parseConfig } from '../../src/core/config.js';
 import { chunkFiles, inventory } from '../../src/core/ingest.js';
-import { generateJson, type Reply } from '../../src/core/llm.js';
+import { embed, generateJson, type Reply } from '../../src/core/llm.js';
 import { promptNonce, type Policy } from '../../src/core/redact.js';
 import { search, type Fused } from '../../src/core/retrieval.js';
-import { open, upsertSnapshot, type Database, type RepoRow, type StoredChunk } from '../../src/core/store.js';
+import { open, setEmbeddings, upsertSnapshot, type Database, type RepoRow, type StoredChunk } from '../../src/core/store.js';
 import { HEADS } from '../fixtures/heads.mjs';
 
 vi.mock('../../src/core/retrieval.js', async (importOriginal) =>
   ({ ...await importOriginal<typeof import('../../src/core/retrieval.js')>(), search: vi.fn() }));
 vi.mock('../../src/core/llm.js', async (importOriginal) =>
-  ({ ...await importOriginal<typeof import('../../src/core/llm.js')>(), generateJson: vi.fn() }));
+  ({ ...await importOriginal<typeof import('../../src/core/llm.js')>(), generateJson: vi.fn(), embed: vi.fn() }));
+// The real search(), for the tests that need its order of redaction and embedding; it calls the mocked embed().
+const { search: realSearch } = await vi.importActual<typeof import('../../src/core/retrieval.js')>('../../src/core/retrieval.js');
 
 const CONTENT = resolve('.fixtures/content');
 const P = HEADS.content;
@@ -58,6 +60,7 @@ afterAll(async () => {
 beforeEach(() => {
   vi.mocked(search).mockReset();
   vi.mocked(generateJson).mockReset();
+  vi.mocked(embed).mockReset();
 });
 
 /** The stored chunk of `path` starting at `start`, as search() returns it. */
@@ -67,8 +70,9 @@ function hit(path: string, start: number): Fused<StoredChunk> {
   if (!c) throw new Error(`No chunk ${path}:${start}`);
   return { ...c, score: 0.03, ftsRank: 1, vecRank: 2 };
 }
+/** search() hands the query's counts to its callback, then returns them with the hits. */
 const retrieved = (hits: Fused<StoredChunk>[], redactions: Record<string, number> = {}) =>
-  vi.mocked(search).mockResolvedValue({ hits, redactions });
+  vi.mocked(search).mockImplementation((...a) => { a[5]?.(redactions); return Promise.resolve({ hits, redactions }); });
 const reply = (data: unknown, tokensIn = 100, tokensOut = 20): Reply => ({ raw: JSON.stringify(data), data, tokensIn, tokensOut, attempts: 1 });
 const garbage = (raw: string, tokens: Partial<Reply> = {}): Reply => ({ raw, data: undefined, attempts: 1, ...tokens });
 const replies = (...r: Reply[]) => r.forEach((x) => vi.mocked(generateJson).mockResolvedValueOnce(x));
@@ -404,6 +408,7 @@ describe('ask: errors are recorded, not refusals (04 section 3.10.1; TC-52 core)
     vi.mocked(search).mockRejectedValueOnce(new ChaError('conflict', 'reindex_needed', 'x'));
     await expect(ask(db, snap, QUESTION, OPTS)).rejects.toMatchObject({ code: 'reindex_needed' });
     expect(lastRow()).toMatchObject({ error: 'reindex_needed', retrieved: [] });
+    expect(Object.keys(lastRow().latency_ms)).toEqual(['retrieve', 'total']); // a failed retrieval keeps its time (05 metric 14)
 
     retrieved([hit(OWNER, 4)]);
     replies(reply(answer([claim('found', cite(OWNER, 4, 4, FIND))])));
@@ -442,5 +447,22 @@ describe('retrieveOnly (cha ask --retrieve-only, D16)', () => {
     vi.mocked(search).mockRejectedValueOnce(new ChaError('provider', 'provider_error', 'x'));
     await expect(retrieveOnly(db, snap, QUESTION, OPTS)).rejects.toMatchObject({ code: 'provider_error' });
     expect(lastRow()).toMatchObject({ mode: 'retrieve_only', error: 'provider_error', output: null });
+    expect(Object.keys(lastRow().latency_ms)).toEqual(['retrieve', 'total']);
+  });
+});
+
+describe('a failed query embedding through the real search() (SEC-10, D19)', () => {
+  it('the error row of ask and of retrieveOnly holds the query redaction counts; the query was sent redacted', async () => {
+    setEmbeddings(db, snap, [{ id: hit(OWNER, 4).id, vector: new Float32Array(768).fill(1) }]); // one vector, so search() embeds
+    vi.mocked(search).mockImplementation(realSearch);
+    const error = new ChaError('provider', 'provider_error', 'Model call failed after 4 attempt(s): HTTP 503');
+    vi.mocked(embed).mockRejectedValue(error);
+    const question = 'Who reads ops-lead@corp.invalid mail?';
+    await expect(ask(db, snap, question, OPTS)).rejects.toBe(error);
+    expect(lastRow()).toMatchObject({ mode: 'cha', error: 'provider_error', redactions: { email: 1 }, prompt: null });
+    await expect(retrieveOnly(db, snap, question, OPTS)).rejects.toBe(error);
+    expect(lastRow()).toMatchObject({ mode: 'retrieve_only', error: 'provider_error', redactions: { email: 1 } });
+    expect(vi.mocked(embed).mock.calls.map((c) => c[0])).toEqual([['Who reads [REDACTED:email] mail?'], ['Who reads [REDACTED:email] mail?']]);
+    expect(vi.mocked(generateJson)).not.toHaveBeenCalled();
   });
 });

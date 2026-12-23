@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
-  baselineMismatch, checkSpans, computeResults, loadQuestions, metricsSha256, runQuestions, type Results,
+  baselineMismatch, checkSha, checkSpans, computeResults, loadQuestions, metricsSha256, runQuestions, type Results,
 } from '../../eval/run_eval';
 import {
   ChaError, checkQuestion, exitCode, isFullSha, llmModeFromEnv, parseConfig, prefixVersion, saltFromEnv, settingsFromEnv, type Config,
@@ -218,6 +218,17 @@ function pickSnapshot(db: Database, config: Config, id: number | undefined): Rep
 }
 
 /**
+ * A ready snapshot without stats.doa_files was indexed by Week 1 code, which kept .mailmap chunks (author names), so no
+ * answer is generated from it; refused as riskReport refuses it, before any model call. Retrieval alone may still read it.
+ */
+function requireAnalysed(s: RepoRow): void {
+  if ((JSON.parse(s.stats) as { doa_files?: number }).doa_files === undefined) {
+    throw new ChaError('conflict', 'reindex_needed', `Snapshot ${s.id} was indexed by an earlier CHA version: `
+      + 'remove it with cha purge and index again with cha index.');
+  }
+}
+
+/**
  * FR-24, FR-25, FR-32: a verified answer or a refusal, or with --retrieve-only the ranked chunks (FR-18). Every input
  * check, the snapshot choice, the gate and the commit check (D18) come before any model call; each ask then writes one
  * qa_log row (FR-26, D16).
@@ -248,6 +259,7 @@ async function askCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ sna
       startModel(config, env);
       return { snapshot, hits: await retrieveOnly(db, snapshot, question, { config, policy }) };
     }
+    requireAnalysed(snapshot);
     // D18: the validator reads the cited lines with git show at the snapshot SHA, so the clone must hold it (04 section 3.14).
     const root = repoDir === undefined ? snapshot.repo_root : await repoRoot(repoDir);
     await resolveCommit(root, snapshot.sha);
@@ -295,8 +307,9 @@ async function chaCommit(env: NodeJS.ProcessEnv): Promise<string> {
 /**
  * FR-34, NFR-05, NFR-10 (04 section 3.15; D20): asks each `ask`-path question of one set once, then writes the results file
  * built from qa_log alone; --from-log rebuilds it from an earlier run's rows with no snapshot pick, gate, model
- * configuration or call. Every input is checked before the database opens, and the snapshot, gold spans, gate and commit
- * before any model call. A baseline that differs is baseline_mismatch (exit 1) after the results file is written.
+ * configuration or call. Every input is checked before the database opens, and the snapshot (analysed, at the file's sha),
+ * gold spans, gate, commit and a new eval_run before any model call. A baseline that differs is baseline_mismatch (exit 1)
+ * after the results file is written.
  */
 async function evalCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ results: Results; file: string }> {
   const { values: v } = parseArgs({
@@ -315,8 +328,8 @@ async function evalCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ re
   const condition = v.condition ?? 'cha';
   if (!CONDITIONS.includes(condition)) throw badArgument(`--condition must be one of ${CONDITIONS.join(', ')}.`);
   if (condition !== 'cha') throw new ChaError('invalid', 'not_built', `--condition ${condition} is not built yet (FR-36, CHA-43).`);
-  if (fromLog !== undefined && !/^[A-Za-z0-9._-]{1,120}$/.test(fromLog)) {
-    throw badArgument('--from-log must name an eval run: at most 120 letters, digits, ".", "_" or "-".');
+  if (fromLog !== undefined && !/^[A-Za-z0-9._-]{1,128}$/.test(fromLog)) {
+    throw badArgument('--from-log must name an eval run: at most 128 letters, digits, ".", "_" or "-".');
   }
   if (fromLog !== undefined && (v.run !== undefined || v.snapshot !== undefined)) {
     throw badArgument("--from-log reads the run's own snapshot and repetition: drop --run and --snapshot.");
@@ -330,7 +343,10 @@ async function evalCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ re
     baseline = parsed;
   }
   const repetition = Number(v.run ?? '1');
-  const evalRun = fromLog ?? `${set.stem}.${condition}.r${repetition}.${new Date().toISOString().replace(/[-:]|\.\d{3}/g, '')}`;
+  // A random suffix keeps two runs started in the same second apart (runQuestions refuses an id that has rows); at most
+  // 80 + 14 + 6 + 17 + 7 = 124 characters (stem, the longest DD-13 condition, run, time, suffix), within --from-log's 128.
+  const evalRun = fromLog
+    ?? `${set.stem}.${condition}.r${repetition}.${new Date().toISOString().replace(/[-:]|\.\d{3}/g, '')}.${crypto.randomUUID().slice(0, 6)}`;
   const file = resolve(v.out ?? join('eval', 'results', `${evalRun}.json`));
   if (v.out !== undefined && (!file.endsWith('.json') || !isDirectory(dirname(file)))) throw badArgument('--out must name a .json file in an existing folder.');
   if (lstatSync(file, { throwIfNoEntry: false })) throw new ChaError('invalid', 'file_exists', `${file} exists: a results file is never overwritten.`);
@@ -341,6 +357,8 @@ async function evalCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ re
   try {
     if (live) {
       const snapshot = pickSnapshot(db, live.config, v.snapshot === undefined ? undefined : Number(v.snapshot));
+      requireAnalysed(snapshot);
+      checkSha(set, snapshot);
       checkSpans(db, snapshot.id, set.questions);
       const policy = policyFor(live.config, snapshot.visibility);
       gate(policy); // once, before the first question (04 section 5.4)

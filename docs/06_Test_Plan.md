@@ -591,7 +591,7 @@ The M5 VSIX from the tagged `ci.yml` run is attached to the GitHub release by ha
 | Secret | `GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}`, given (since Week 2) only to the two steps that need it, not to the job: the first fails early when the secret is missing, the other indexes and evaluates. Secrets cannot be referenced directly in `if:` conditionals, so a step checks the environment variable instead ([GitHub Docs: Using secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets), via WebFetch summary). `CHA_SALT` is random per run |
 | Mode | `CHA_LLM_MODE=live` through the bundled CLI |
 | Inputs | Question set and repository (PetClinic or the evaluation repository); both public. Since Week 2: the question file and the three model settings; the repository URL and SHA are read from the question file (public GitHub `https` URLs only); a path with `..` or a control-set file is refused |
-| Output | Results file and a `qa_log` export uploaded as artefacts (since Week 2, the `eval-live` artifact holds the results file and the database). The workflow never records or commits cassettes |
+| Output | The results file only, uploaded as the `eval-live` artifact; the database (questions as typed, raw responses) is deleted with the runner, so these numbers are never reported (NFR-10). Only `dev_v<N>.jsonl` on PetClinic or `eval_v<N>.jsonl` on a 05 section 2.1 repository may run. The workflow never records or commits cassettes |
 | Data rule | Public repositories only (03, C-15, SEC-01). The contamination-control repository is evaluated locally, never on a hosted runner, and has no committed cassettes |
 
 ### 5.3 Pinned versions

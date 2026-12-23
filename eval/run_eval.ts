@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { ask, type AskOptions, type RefusalReason } from '../src/core/answer';
-import { ChaError, safeRelPath } from '../src/core/config';
+import { ChaError, isFullSha, safeRelPath } from '../src/core/config';
 import { cassetteKey as canonicalSha256 } from '../src/core/llm';
 import type { Policy } from '../src/core/redact';
 import { evalRunRows, getSnapshot, indexedLineCount, type Database, type RepoRow } from '../src/core/store';
@@ -20,7 +20,8 @@ export interface Question {
   id: string; question: string; answerable: boolean; type: QuestionType; answer_path: 'ask' | 'risk';
   evidence: Span[]; alt_evidence: Span[];
 }
-export interface QuestionSet { questions: Question[]; sha256: string; stem: string }
+/** `sha`: the commit the file declares (05 section 3.5, one per file), or null for the FR-34 subset, which declares none. */
+export interface QuestionSet { questions: Question[]; sha256: string; stem: string; sha: string | null }
 
 const REASONS = ['schema_invalid', 'path_not_found', 'bad_range', 'quote_too_short', 'quote_not_in_span', 'outside_context'] as const satisfies readonly Reason[];
 const REFUSALS = ['no_context', 'model_output_invalid', 'model_not_found', 'no_valid_claims'] as const satisfies readonly RefusalReason[];
@@ -29,8 +30,9 @@ const MAX_QUESTION = 2_000; // qa_log.question CHECK, as checkQuestion
 /**
  * FR-34 subset checks (05 section 3.5): one JSON object per UTF-8 line, blank lines skipped; id, question, answerable,
  * type; answerable false exactly for type unanswerable (05:291); answer_path ask or risk, default risk for ownership;
- * gold spans with safe relative paths and 1 <= start <= end. Ids and question texts are unique: qa_log rows join their
- * question on (eval_run, question text) (D20). Every failure is ChaError('invalid', 'bad_question_file', '<file>:<line>: <rule>').
+ * gold spans with safe relative paths and 1 <= start <= end; a declared sha is a full commit SHA, the same on every line
+ * that has one. Ids and question texts are unique: qa_log rows join their question on (eval_run, question text) (D20).
+ * Every failure is ChaError('invalid', 'bad_question_file', '<file>:<line>: <rule>').
  */
 export function loadQuestions(file: string): QuestionSet {
   const fail = (line: number | null, rule: string) =>
@@ -47,6 +49,7 @@ export function loadQuestions(file: string): QuestionSet {
   const questions: Question[] = [];
   const ids = new Set<string>();
   const texts = new Set<string>();
+  let sha: string | null = null;
   for (const [i, raw] of text.split('\n').entries()) {
     const line = i + 1;
     if (raw.trim() === '') continue;
@@ -71,6 +74,11 @@ export function loadQuestions(file: string): QuestionSet {
     if ((r.type === 'unanswerable') === r.answerable) throw fail(line, 'answerable must be false exactly when type is unanswerable');
     const answerPath = r.answer_path ?? (r.type === 'ownership' ? 'risk' : 'ask');
     if (answerPath !== 'ask' && answerPath !== 'risk') throw fail(line, 'answer_path must be ask or risk');
+    if (r.sha !== undefined) {
+      if (typeof r.sha !== 'string' || !isFullSha(r.sha)) throw fail(line, 'sha must be a full lowercase hexadecimal commit SHA');
+      if (sha !== null && r.sha !== sha) throw fail(line, `sha differs from ${sha} (one commit per file, 05 section 3.5)`);
+      sha = r.sha;
+    }
     const spans = (key: 'evidence' | 'alt_evidence'): Span[] => {
       const list = r[key] ?? [];
       if (!Array.isArray(list)) throw fail(line, `${key} must be a list of {path, start_line, end_line}`);
@@ -94,7 +102,15 @@ export function loadQuestions(file: string): QuestionSet {
     questions.push(q);
   }
   if (questions.length === 0) throw fail(null, 'no questions');
-  return { questions, sha256: createHash('sha256').update(bytes).digest('hex'), stem: name.slice(0, -'.jsonl'.length) };
+  return { questions, sha256: createHash('sha256').update(bytes).digest('hex'), stem: name.slice(0, -'.jsonl'.length), sha };
+}
+
+/** 05 section 3.5: a file that declares its commit is scored only on a snapshot of that commit. Before any model call. */
+export function checkSha(set: QuestionSet, snapshot: RepoRow): void {
+  if (set.sha !== null && set.sha !== snapshot.sha) {
+    throw new ChaError('invalid', 'sha_mismatch', `The question file is pinned to commit ${set.sha}, but snapshot ${snapshot.id} is at `
+      + `${snapshot.sha}: index that commit, or name its snapshot with --snapshot.`);
+  }
 }
 
 /** 05 section 3.3: every gold span is an indexed file of the snapshot with end_line <= its line count. Before any model call. */
@@ -112,11 +128,15 @@ export function checkSpans(db: Database, snapshotId: number, questions: Question
 
 /**
  * Asks each `ask`-path question once, in file order, with the run's eval_run and repetition. ask() writes one row per
- * question, errors included; an error is logged and the run goes on, except a policy refusal, which stops it.
+ * question, errors included; an error is logged and the run goes on, except a policy refusal, which stops it. An
+ * eval_run that already has rows is refused before the first question, so two runs never merge (eval_run_exists).
  */
 export async function runQuestions(db: Database, snapshot: RepoRow, questions: Question[], opts: {
   config: AskOptions['config']; policy: Policy; evalRun: string; repetition: number; log: (line: string) => void;
 }): Promise<void> {
+  if (evalRunRows(db, opts.evalRun).length > 0) {
+    throw new ChaError('conflict', 'eval_run_exists', `This database already has qa_log rows for eval run ${opts.evalRun}: run cha eval again.`);
+  }
   for (const q of questions.filter((x) => x.answer_path === 'ask')) {
     const t = performance.now();
     const ms = () => Math.round(performance.now() - t);
@@ -254,8 +274,9 @@ export function computeResults(db: Database, evalRun: string, set: QuestionSet):
   if (!first) throw new ChaError('not_found', 'unknown_eval_run', `This database has no qa_log rows for eval run ${evalRun}.`);
   const byText = new Map<string, typeof rows>();
   for (const r of rows) byText.set(r.question, [...(byText.get(r.question) ?? []), r]);
-  const timing: Timing['questions'] = {};
-  const qaIds: Record<string, number> = {};
+  // Null prototypes: a question id `__proto__` is an own key here, not the inherited setter (same JSON).
+  const timing: Timing['questions'] = Object.create(null) as Timing['questions'];
+  const qaIds: Record<string, number> = Object.create(null) as Record<string, number>;
   const questions = set.questions.map((q): QuestionResult => {
     const base = {
       id: q.id, type: q.type, answerable: q.answerable, answer_path: q.answer_path, refusal_reason: null, error: null,
@@ -264,8 +285,8 @@ export function computeResults(db: Database, evalRun: string, set: QuestionSet):
     if (q.answer_path === 'risk') return { ...base, status: 'not_scored' }; // RQ4 routing to riskReport is CHA-35/CHA-43
     const found = byText.get(q.question) ?? [];
     if (found.length === 0) return { ...base, status: 'missing' };
-    // ponytail: two runs started in the same second share an eval_run; their rows are flagged, not told apart. Add a run
-    // ID column to qa_log if that ever happens outside tests.
+    // Each eval_run is new when its run starts (a random suffix, and runQuestions refuses one with rows), so this needs
+    // a row written by hand, or two runs started together drawing one suffix (1 in 16.7 million): flagged, never joined.
     if (found.length > 1) return { ...base, status: 'error', error: 'duplicate_rows' };
     const r = found[0]!;
     qaIds[q.id] = r.id;

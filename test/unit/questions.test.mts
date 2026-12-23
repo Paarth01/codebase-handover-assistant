@@ -2,7 +2,9 @@
 // Schema in eval/questions/question.schema.json (Ajv) plus the rules a schema cannot state. The inline samples below make
 // every rule fail once, so the test is not vacuous while only the fixture set exists. Gold spans against the code are
 // checked by `cha eval` itself before any model call (checkSpans), on an index of the set's repository at its SHA.
-import { readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
 import { describe, expect, it } from 'vitest';
@@ -155,5 +157,54 @@ describe('every rule fails on an inline sample', () => {
     ['31 dev questions', 'dev_v1.jsonl', devRows({ ...DEV_MIX, locate: 9 }), '31 rows, at most 30'],
   ])('refuses %s', (_, name, rows, rule) => {
     expect(problems(name, rows)).toEqual(expect.arrayContaining([expect.stringContaining(rule)]));
+  });
+});
+
+describe('eval-live.yml runs only the sets 06 section 5.2 allows on a hosted runner', () => {
+  const WORKFLOW = readFileSync('.github/workflows/eval-live.yml', 'utf8');
+  const CHECK = /node -e '([^']*)' "\$Q"/.exec(WORKFLOW)?.[1] ?? '';
+  const PETCLINIC = 'https://github.com/spring-projects/spring-petclinic';
+  /** Runs the workflow's own check on eval/questions/<name> in a temporary folder: its GITHUB_OUTPUT on success, else undefined. */
+  function check(name: string, rows: object[]): string | undefined {
+    const root = mkdtempSync(join(tmpdir(), 'cha-live-'));
+    try {
+      mkdirSync(join(root, 'eval', 'questions'), { recursive: true });
+      writeFileSync(join(root, 'eval', 'questions', name), rows.map((r) => JSON.stringify(r)).join('\n'));
+      const output = join(root, 'output.txt');
+      writeFileSync(output, '');
+      const r = spawnSync(process.execPath, ['-e', CHECK, `eval/questions/${name}`], { cwd: root, env: { ...process.env, GITHUB_OUTPUT: output } });
+      return r.status === 0 ? readFileSync(output, 'utf8') : undefined;
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+  const row = (o: object = {}) => ({ id: 'dev-1', set: 'dev', repo_url: PETCLINIC, sha: 'a'.repeat(40), ...o });
+
+  it('passes the development set on PetClinic and the evaluation set on a 05 section 2.1 repository, giving the URL and SHA', () => {
+    expect(check('dev_v1.jsonl', [row(), row({ id: 'dev-2' })])).toBe(`url=${PETCLINIC}\nsha=${'a'.repeat(40)}\n`);
+    expect(check('eval_v1.jsonl', [row({ set: 'eval', repo_url: 'https://github.com/openmrs/openmrs-core' })])).toContain('url=https://github.com/openmrs/openmrs-core');
+  });
+
+  it.each([
+    ['the control set (CHA-44 runs locally only)', 'control_v1.jsonl', [row({ set: 'control' })]],
+    ['control questions in a dev file', 'dev_v1.jsonl', [row({ set: 'control' })]],
+    ['a peer set', 'peer_a_v1.jsonl', [row({ set: 'peer_a' })]],
+    ['a dev set on another public repository', 'dev_v1.jsonl', [row({ repo_url: 'https://github.com/someone/other' })]],
+    ['a later line on another repository', 'dev_v1.jsonl', [row(), row({ id: 'dev-2', repo_url: 'https://github.com/someone/other' })]],
+    ['a later line at another commit', 'dev_v1.jsonl', [row(), row({ id: 'dev-2', sha: 'b'.repeat(40) })]],
+    ['a short SHA', 'dev_v1.jsonl', [row({ sha: 'abc1234' })]],
+    ['an empty file', 'dev_v1.jsonl', []],
+  ])('refuses %s', (_, name, rows) => {
+    expect(check(name, rows)).toBeUndefined();
+  });
+
+  it('checks before the key and the clone, and uploads the results file only, never the database', () => {
+    const at = (s: string) => WORKFLOW.indexOf(s);
+    expect(CHECK).not.toBe('');
+    expect(at("node -e '")).toBeLessThan(at('secrets.GEMINI_API_KEY'));
+    expect(at("node -e '")).toBeLessThan(at('git clone'));
+    const upload = WORKFLOW.slice(at('actions/upload-artifact'));
+    expect(upload).toContain('live.json');
+    expect(upload).not.toContain('sqlite');
   });
 });

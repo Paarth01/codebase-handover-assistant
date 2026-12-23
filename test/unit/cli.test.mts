@@ -252,6 +252,7 @@ describe('cha ask without --retrieve-only (CHA-27; FR-25, FR-32, SEC-06, D18)', 
   let fetches: number;
 
   // A ready content snapshot at P from the inventory alone: 0 chunks, so an ask is refused no_context with no model call.
+  // stats.doa_files marks a snapshot indexed by Week 2 code, which has the analysis stage and skips .mailmap.
   beforeEach(async () => {
     const d = open(db, { create: true });
     try {
@@ -260,6 +261,7 @@ describe('cha ask without --retrieve-only (CHA-27; FR-25, FR-32, SEC-06, D18)', 
         embed_model: ENV.CHA_EMBEDDING_MODEL, embed_dim: 768, embed_prefix_version: 'none', grammar_versions: '{}', module_root: '', index_prefix: '',
       });
       await inventory({ db: d, snapshot, root: CONTENT, config: parseConfig(settingsFromEnv(ENV)), stats: {} });
+      setStats(d, snapshot.id, { doa_files: 0 }, []);
       setStatus(d, snapshot.id, 'ready');
     } finally {
       d.close();
@@ -277,6 +279,17 @@ describe('cha ask without --retrieve-only (CHA-27; FR-25, FR-32, SEC-06, D18)', 
     expect(gitArgs()).toEqual([expect.stringContaining(`rev-parse --verify --quiet --end-of-options ${HEADS.content}^{commit}`)]);
     expect([vi.mocked(cp.spawn).mock.calls.length, fetches]).toEqual([0, 0]);
     expect(qaRows()).toEqual([{ mode: 'cha', refused: 1, refusal_reason: 'no_context', error: null }]);
+  });
+
+  it('refuses a snapshot indexed by Week 1 code (no stats.doa_files; it may hold .mailmap chunks) before any git process, model call or row; --retrieve-only still reads it', async () => {
+    const d = new Db(db);
+    try { d.prepare("UPDATE repos SET stats = '{}'").run(); } finally { d.close(); }
+    expect(await run(['ask', QUESTION, '--db', db, '--json'], ENV)).toBe(1);
+    expect(JSON.parse(out)).toMatchObject({ error: { kind: 'conflict', code: 'reindex_needed', message: expect.stringContaining('cha purge') as unknown } });
+    expect([gitCalls(), fetches, qaRows()]).toEqual([0, 0, []]);
+    out = '';
+    expect(await run(['ask', QUESTION, '--retrieve-only', '--db', db], ENV)).toBe(0);
+    expect(out).toContain('no chunks found');
   });
 
   it.each([

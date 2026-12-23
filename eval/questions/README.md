@@ -66,6 +66,7 @@ export CHA_SALT=<private value> CHA_GENERATION_MODEL=<model id> CHA_EMBEDDING_MO
 # 1. Record into a FRESH database file (FTS5 statistics cover every snapshot in a file, so a second snapshot would
 #    change rankings, prompts and cassette keys). Cassettes go to eval/cassettes/ (CHA_CASSETTE_DIR's default).
 CHA_LLM_MODE=record node dist/cli.js index --repo <pc> --sha <sha> --visibility public --db pc-rec.sqlite
+mkdir -p eval/results   # not in a fresh checkout, and cha eval refuses an --out whose folder is missing
 CHA_LLM_MODE=record node dist/cli.js eval --db pc-rec.sqlite --questions eval/questions/dev_v1.jsonl --out eval/results/dev_v1-record.json
 
 # 2. Replay with no key on another fresh file: the metrics hash must equal the record run's.
@@ -84,8 +85,10 @@ rm eval/results/dev_v1-record.json
 node dist/cli.js eval --db pc-rec.sqlite --questions eval/questions/dev_v1.jsonl --from-log <eval_run> --out eval/results/dev_v1-record.json
 ```
 
-Exit codes: 0 when the run is complete; 1 when a row errored or is missing (for example a replay cassette miss) or a
-`--baseline` differs; 2 for invalid input, an unindexed gold span or a policy refusal. Without `--out` the file goes to
+Exit codes: 0 when the run is complete; 1 when a row errored or is missing (for example a replay cassette miss), a
+`--baseline` differs, the snapshot was indexed by Week 1 code (`reindex_needed`) or the run id already has rows
+(`eval_run_exists`); 2 for invalid input, an unindexed gold span, a file whose `sha` is not the snapshot's commit
+(`sha_mismatch`) or a policy refusal. Without `--out` the file goes to
 `eval/results/<eval_run>.json`; an existing file is never overwritten.
 
 Before committing:

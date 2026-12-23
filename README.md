@@ -188,6 +188,7 @@ redacted code excerpts to the model (04 section 3.14).
    #   not to support the claim." A refusal prints "Not found in the codebase at commit <sha>." and up to 5 unverified leads.
    cha risk --db pc.sqlite [--module <name>] [--json]
    #   "# Knowledge risk" in Markdown: truck factor status, warnings, then knowledge islands per module and per file.
+   mkdir -p eval/results   # not in a fresh checkout, and cha eval refuses an --out whose folder is missing
    cha eval --db pc.sqlite --questions eval/questions/dev_v1.jsonl --out eval/results/<name>.json
    #   eval run <id>: <n> questions, then citation validity, correct and false refusal (counts next to rates), tokens,
    #   latency p50/p95 and the results file. Add --baseline eval/baseline/dev_v1.json to compare the metrics.

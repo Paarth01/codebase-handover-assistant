@@ -10,7 +10,7 @@ import { Ajv } from 'ajv';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { computeResults, loadQuestions, percentile, type Results } from '../../eval/run_eval.js';
 import { cassetteKey } from '../../src/core/llm.js';
-import { insertQaLog, open, upsertSnapshot, type Database, type QaLogRow, type RepoRow } from '../../src/core/store.js';
+import { Db, insertQaLog, open, upsertSnapshot, type Database, type QaLogRow, type RepoRow } from '../../src/core/store.js';
 import { HEADS } from '../fixtures/heads.mjs';
 import { cha, claimOn, CONTENT, fakeKey, noNetwork, query, quotable, stubGemini, type Run } from './harness.mjs';
 
@@ -43,6 +43,7 @@ describe('loadQuestions (FR-34 subset of 05 section 3.5)', () => {
       { id: 'u.1', question: 'q'.repeat(2_000), answerable: false, type: 'unanswerable' }, '']);
     const set = loadQuestions(file);
     expect(set.stem).toBe('set_v1');
+    expect(set.sha).toBeNull(); // the FR-34 subset declares no commit
     expect(set.sha256).toBe(createHash('sha256').update(readFileSync(file)).digest('hex'));
     expect(set.questions.map((q) => [q.id, q.question.length, q.answer_path, q.evidence.length, q.alt_evidence.length]))
       .toEqual([['q1', 9, 'ask', 1, 0], ['own-1', 4, 'risk', 0, 0], ['u.1', 2_000, 'ask', 0, 0]]);
@@ -67,11 +68,18 @@ describe('loadQuestions (FR-34 subset of 05 section 3.5)', () => {
     ['evidence that is not a list', [{ ...VALID, evidence: 'A.java' }], 1, 'evidence'],
     ['a line that is not JSON', ['', '{nope'], 2, 'JSON'],
     ['a line that is an array', ['[1]'], 1, 'object'],
+    ['a sha that is not a full commit SHA', [{ ...VALID, sha: 'abc1234' }], 1, 'sha'],
+    ['two commits in one file (05 section 3.5)', [{ ...VALID, sha: 'a'.repeat(40) }, { ...VALID, id: 'q2', question: 'Other?', sha: 'b'.repeat(40) }], 2, 'sha'],
   ])('refuses %s as bad_question_file, naming the line', (_, lines, line, rule) => {
     const file = write(lines);
     expect(() => loadQuestions(file)).toThrow(expect.objectContaining({
       kind: 'invalid', code: 'bad_question_file', message: expect.stringMatching(new RegExp(`set_v1\\.jsonl:${line}: .*${rule}`)) as unknown,
     }) as Error);
+  });
+
+  it('keeps the commit the file declares (05 section 3.5: one repo_url and sha per file)', () => {
+    const sha = 'c'.repeat(40);
+    expect(loadQuestions(write([{ ...VALID, sha }, { ...VALID, id: 'q2', question: 'Other?', sha }])).sha).toBe(sha);
   });
 
   it.each([
@@ -180,6 +188,16 @@ describe('computeResults from qa_log rows alone (05 section 4.2; D20; NFR-10)', 
     expect(r.metrics.questions[0]).toMatchObject({ id: 'A1', status: 'error', error: 'duplicate_rows' });
     expect(r.qa_ids).toEqual({});
   });
+
+  it('a question with id __proto__ keeps its qa_id and timing in the JSON and the percentiles (no inherited setter)', () => {
+    const run = 'proto_v1.cha.r1.20270101T000000Z';
+    writeFileSync(join(dir, 'proto_v1.jsonl'), JSON.stringify({ id: '__proto__', question: 'Question proto?', answerable: false, type: 'unanswerable' }));
+    const id = insertQaLog(db, row('Question proto?', { eval_run: run, refused: 1, refusal_reason: 'model_not_found', latency_ms: { total: 42 } }));
+    const r = computeResults(db, run, loadQuestions(join(dir, 'proto_v1.jsonl')));
+    expect(JSON.stringify(r.qa_ids)).toBe(`{"__proto__":${id}}`);
+    expect(JSON.stringify(r.timing.questions)).toBe('{"__proto__":{"total":42}}');
+    expect(r.timing.aggregates.total).toEqual({ p50: 42, p95: 42 });
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -213,7 +231,7 @@ const resultsOf = (file: string) => JSON.parse(readFileSync(file, 'utf8')) as Re
 const EVAL_OUTPUT_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['eval_run', 'results', 'complete', 'metrics_sha256', 'aggregates'],
   properties: {
-    eval_run: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,120}$' }, results: { type: 'string' }, complete: { type: 'boolean' },
+    eval_run: { type: 'string', pattern: '^[A-Za-z0-9._-]{1,128}$' }, results: { type: 'string' }, complete: { type: 'boolean' },
     metrics_sha256: { type: 'string', pattern: '^[0-9a-f]{64}$' },
     aggregates: { type: 'object', required: ['n', 'scored', 'errors', 'missing', 'citation_validity', 'correct_refusal', 'false_refusal', 'tokens'] },
   },
@@ -258,7 +276,7 @@ describe('cha eval on the content fixture, recorded then replayed (TC-96, TC-93,
     const r = resultsOf(join(dir, 'a.json'));
     expect(r.complete).toBe(true);
     expect(r.run).toMatchObject({ from_log: false, mode: 'replay', node: process.version, metrics_sha256: cassetteKey(r.metrics) });
-    expect(r.run.eval_run).toMatch(/^fixture_v1\.cha\.r1\.\d{8}T\d{6}Z$/);
+    expect(r.run.eval_run).toMatch(/^fixture_v1\.cha\.r1\.\d{8}T\d{6}Z\.[0-9a-f]{6}$/);
     expect(r.run.cha_commit).toMatch(/^[0-9a-f]{40}$/); // this checkout's HEAD
     expect(r.metrics.questions.map((q) => [q.id, q.status])).toEqual(QUESTIONS.map((q) => [q.id, q.answerable ? 'answered' : 'refused']));
     expect(Object.keys(r.qa_ids)).toEqual(QUESTIONS.map((q) => q.id));
@@ -376,6 +394,65 @@ describe('cha eval on the content fixture, recorded then replayed (TC-96, TC-93,
     }
   });
 
+  it('a question file pinned to another commit is sha_mismatch before any request or row (05 section 3.5)', async () => {
+    const file = join(dir, 'pinned_v1.jsonl');
+    const other = 'f'.repeat(40);
+    writeFileSync(file, jsonl(QUESTIONS.map((q) => ({ ...q, sha: other }))));
+    const rows = qaCount(db('a'));
+    fetches = 0;
+    offline();
+    const r = await evalOn('a', file, join(dir, 'pinned.json'), REPLAY());
+    expect(r.code).toBe(2);
+    expect(JSON.parse(r.out)).toMatchObject({ error: { kind: 'invalid', code: 'sha_mismatch', message: expect.stringContaining(other) as unknown } });
+    expect(r.err).toContain(P);
+    expect([fetches, qaCount(db('a')), existsSync(join(dir, 'pinned.json'))]).toEqual([0, rows, false]);
+  });
+
+  it('two runs started in the same second get their own eval_run and complete apart; a taken id is eval_run_exists before any request', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+    try {
+      offline();
+      const one = await evalOn('b', questions, join(dir, 'same-1.json'), REPLAY());
+      const two = await evalOn('b', questions, join(dir, 'same-2.json'), REPLAY());
+      expect([one.code, two.code], one.err + two.err).toEqual([0, 0]);
+      const [r1, r2] = [resultsOf(join(dir, 'same-1.json')), resultsOf(join(dir, 'same-2.json'))];
+      expect(r1.run.eval_run).toMatch(/^fixture_v1\.cha\.r1\.20270101T000000Z\.[0-9a-f]{6}$/);
+      expect(r2.run.eval_run).not.toBe(r1.run.eval_run);
+      expect([r1.complete, r2.complete]).toEqual([true, true]);
+      // Force the first run's suffix: the third start is refused before any request, row or results file.
+      const uuid = vi.spyOn(crypto, 'randomUUID').mockReturnValue(`${r1.run.eval_run.slice(-6)}00-0000-4000-8000-000000000000` as ReturnType<typeof crypto.randomUUID>);
+      const rows = qaCount(db('b'));
+      fetches = 0;
+      const r = await evalOn('b', questions, join(dir, 'same-3.json'), REPLAY());
+      uuid.mockRestore();
+      expect(r.code).toBe(1);
+      expect(JSON.parse(r.out)).toMatchObject({ error: { kind: 'conflict', code: 'eval_run_exists', message: expect.stringContaining(r1.run.eval_run) as unknown } });
+      expect([fetches, qaCount(db('b')), existsSync(join(dir, 'same-3.json'))]).toEqual([0, rows, false]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a snapshot indexed before the analysis stage (Week 1 code kept .mailmap chunks) is reindex_needed before any request; --from-log still reads it', async () => {
+    const run = (sql: string, ...params: string[]) => { const d = new Db(db('b')); try { d.prepare(sql).run(...params); } finally { d.close(); } };
+    const [{ stats }] = query<{ stats: string }>(db('b'), 'SELECT stats FROM repos') as [{ stats: string }];
+    run("UPDATE repos SET stats = json_remove(stats, '$.doa_files')");
+    try {
+      const rows = qaCount(db('b'));
+      fetches = 0;
+      offline();
+      const r = await evalOn('b', questions, join(dir, 'old.json'), REPLAY());
+      expect(r.code).toBe(1);
+      expect(JSON.parse(r.out)).toMatchObject({ error: { kind: 'conflict', code: 'reindex_needed' } });
+      expect([fetches, qaCount(db('b')), existsSync(join(dir, 'old.json'))]).toEqual([0, rows, false]);
+      const rebuilt = await evalOn('b', questions, join(dir, 'old-from-log.json'), REPLAY(), ['--from-log', resultsOf(join(dir, 'b.json')).run.eval_run]);
+      expect(rebuilt.code, rebuilt.err).toBe(0);
+    } finally {
+      run('UPDATE repos SET stats = ?', stats);
+    }
+  });
+
   const Q = () => ['--questions', questions];
   it.each([
     ['TC-107(b): --questions naming a folder', () => ['--questions', dir], 'bad_argument'],
@@ -390,6 +467,7 @@ describe('cha eval on the content fixture, recorded then replayed (TC-96, TC-93,
     ['--from-log with a path character', () => [...Q(), '--from-log', '../x'], 'bad_argument'],
     ['--from-log with --run', () => [...Q(), '--from-log', 'x', '--run', '2'], 'bad_argument'],
     ['--from-log naming no run', () => [...Q(), '--from-log', 'nope'], 'unknown_eval_run'],
+    ['--from-log naming no run, as long as the longest eval_run (124 characters)', () => [...Q(), '--from-log', 'x'.repeat(124)], 'unknown_eval_run'],
     ['--baseline naming a folder', () => [...Q(), '--baseline', dir], 'bad_argument'],
     ['--baseline holding no JSON object', () => [...Q(), '--baseline', questions], 'bad_argument'],
     ['--judge (M5, not declared)', () => [...Q(), '--judge'], 'bad_argument'],

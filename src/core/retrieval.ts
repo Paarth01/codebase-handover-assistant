@@ -61,12 +61,13 @@ export function fuse<T extends ChunkKey>(fts: T[], vec: T[]): Fused<T>[] {
  * settings match the configuration that llm.configure() received (FR-07); loadVectors re-checks the stored vectors before
  * any model call. The question is embedded with the query prefix through redact.outbound, so the gate (SEC-01, SEC-16)
  * runs before the only model call. A question with no FTS token uses the vector list alone. The query's redaction counts
- * come back too, for qa_log.redactions (SEC-10, Week 2 D19).
+ * come back too, for qa_log.redactions (SEC-10, Week 2 D19); `onRedactions` gets them before the embedding call, so a
+ * caller still has them when that call fails.
  * ponytail: vectors load from the database on every call; the extension (M3) caches one snapshot's matrix and drops it
  * on re-index, purge or deactivate (04 section 3.7).
  */
-export async function search(db: Database, snapshot: RepoRow, question: string, policy: Policy, signal?: AbortSignal):
-    Promise<{ hits: Fused<StoredChunk>[]; redactions: Record<string, number> }> {
+export async function search(db: Database, snapshot: RepoRow, question: string, policy: Policy, signal?: AbortSignal,
+    onRedactions?: (counts: Record<string, number>) => void): Promise<{ hits: Fused<StoredChunk>[]; redactions: Record<string, number> }> {
   const dim = snapshot.embed_dim;
   const { ids, matrix } = await loadVectors(db, snapshot.id, { model: snapshot.embed_model, dim, prefixVersion: snapshot.embed_prefix_version });
   const match = ftsQuery(question);
@@ -76,6 +77,7 @@ export async function search(db: Database, snapshot: RepoRow, question: string, 
   if (ids.length > 0) {
     const { texts, counts } = await outbound([embeddingInput(snapshot.embed_prefix_version, 'query', question)], policy);
     redactions = counts;
+    onRedactions?.(counts);
     const [q] = await embed(texts, signal);
     vecIds = topK(matrix, dim, normalize(q!)).map((row) => ids[row]!);
   }

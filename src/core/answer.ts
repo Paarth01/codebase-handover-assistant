@@ -148,12 +148,18 @@ function logError(db: Database, row: QaLogRow, t0: number, e: unknown): unknown 
   return e;
 }
 
-/** FR-18 into the row: chunk IDs and ranks, and the query's redaction counts (SEC-10, D19). */
+/**
+ * FR-18 into the row: chunk IDs and ranks, and the query's redaction counts (SEC-10, D19). The counts and the time are
+ * recorded also when the query embedding fails, as the later stages are.
+ */
 async function retrieve(db: Database, snapshot: RepoRow, question: string, opts: LogOptions, row: QaLogRow): Promise<Fused<StoredChunk>[]> {
   const t = performance.now();
-  const { hits, redactions } = await search(db, snapshot, question, opts.policy, opts.signal);
-  row.latency_ms.retrieve = since(t);
-  addCounts(row.redactions, redactions);
+  let hits: Fused<StoredChunk>[];
+  try {
+    ({ hits } = await search(db, snapshot, question, opts.policy, opts.signal, (c) => addCounts(row.redactions, c)));
+  } finally {
+    row.latency_ms.retrieve = since(t);
+  }
   row.retrieved = hits.map((h) => ({ chunkId: h.id, path: h.path, start: h.start_line, end: h.end_line, ftsRank: h.ftsRank, vecRank: h.vecRank, score: h.score }));
   return hits;
 }
