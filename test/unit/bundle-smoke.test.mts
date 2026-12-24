@@ -121,3 +121,65 @@ describe.runIf(process.env.CHA_BUNDLE_SMOKE === '1')('the CLI bundle in replay (
     expect(existsSync(db)).toBe(false);
   });
 });
+
+// The peer-study bundles (07 CHA-45a, CHA-45b; design F11). Each dist/study_*.js runs only its own entry (the shared
+// eval/study_protocol.ts has none), and the chat bundle loads @google/genai, ajv and secretlint as dist/cli.js does (the W0
+// spike 2 lesson). One cassette is recorded in-process against the fake Gemini API (a SCRIPTED reply); then the chat runs
+// as a child process in replay with no key and PATH only. Modules are loaded inside the block, so this block only appends.
+describe.runIf(process.env.CHA_BUNDLE_SMOKE === '1')('the peer-study bundles (CHA-45a, CHA-45b; TC-132 replay; design F11)', () => {
+  const USAGES = { study_chat: 'usage: node dist/study_chat.js', study_session: 'usage: node dist/study_session.js',
+    study_analysis: 'usage: node dist/study_analysis.js' };
+  let fs: typeof import('node:fs');
+  let dir: string;
+  let cassettes: string;
+  const chatArgs = () => ['--participant', 'S01', '--position', '2', '--protocol', join(dir, 'protocol.json'), '--data', join(dir, 'data'),
+    '--settings', join(dir, 'settings.json')];
+  const node = (name: string, argv: string[], o: { input?: string; env?: Record<string, string> } = {}) => {
+    const system = process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}; // Windows runs need it
+    return spawnSync(process.execPath, [resolve(`dist/${name}.js`), ...argv], {
+      encoding: 'utf8', input: o.input ?? '', env: { PATH: process.env.PATH ?? '', ...system, ...o.env } });
+  };
+
+  beforeAll(async () => {
+    for (const name of Object.keys(USAGES)) expect(existsSync(`dist/${name}.js`), 'run npm run build first').toBe(true);
+    fs = await import('node:fs');
+    const { parseConfig } = await import('../../src/core/config.js');
+    const { configure, generateJson } = await import('../../src/core/llm.js');
+    const { outbound, policyFor } = await import('../../src/core/redact.js');
+    const { CHAT_SCHEMA, chatPrompt } = await import('../../eval/study_chat.js');
+    dir = mkdtempSync(join(tmpdir(), 'cha-study-bundle-'));
+    cassettes = join(dir, 'cassettes');
+    const blank = { file: '', sha256: '' };
+    fs.writeFileSync(join(dir, 'protocol.json'), JSON.stringify({ version: 1, cap_s: 240, wrapup_s: 20, vscode_version: '', vsix_sha256: '',
+      sets: { A: blank, B: blank, C: blank }, practice: ['', '', ''], bootstrap_resamples: 1000, seeds: { assignment: 1, bootstrap: 2, grader2: 3 },
+      participants: { S01: 'S1' } }));
+    fs.writeFileSync(join(dir, 'settings.json'), JSON.stringify({ 'cha.generationModel': 'fixture-gen-model', 'cha.embeddingModel': 'fixture-embed-model' }));
+    fs.mkdirSync(join(dir, 'data', 'S01'), { recursive: true });
+    fs.writeFileSync(join(dir, 'data', 'S01', 'block2.jsonl'), `${JSON.stringify({ type: 'display', question_id: 'B-1', index: 1, at: 'x', at_ms: 1 })}\n`);
+    const cfg = parseConfig({ generationModel: 'fixture-gen-model', embeddingModel: 'fixture-embed-model' });
+    configure(cfg, fakeKey(), 'record', cassettes);
+    stubGemini({ generate: () => JSON.stringify({ reply: 'A SCRIPTED reply.' }) });
+    const { texts: [sent] } = await outbound([chatPrompt([{ message: 'hello', reply: null }])], policyFor(cfg, 'public'));
+    await generateJson(sent!, CHAT_SCHEMA);
+    vi.unstubAllGlobals();
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('dist/study_chat.js answers from replay with no key, records the turn and its build, and runs no other tool', () => {
+    const r = node('study_chat', chatArgs(), { input: 'hello\n\n', env: { CHA_LLM_MODE: 'replay', CHA_CASSETTE_DIR: cassettes } });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('Assistant:\nA SCRIPTED reply.\n');
+    expect(`${r.stdout}${r.stderr}`).not.toMatch(/cassette_miss|usage: node dist\//);
+    const records = fs.readFileSync(join(dir, 'data', 'S01', 'block2.chat.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(records.map((x) => x.type)).toEqual(['chat_start', 'turn', 'chat_end']);
+    expect(records[0]!.tools).toMatch(/^([0-9a-f]{40}(-dirty)?|unknown)$/); // esbuild.mjs stamps the commit
+    expect(records[1]).toMatchObject({ question_id: 'B-1', sent: 'Participant: hello', reply: 'A SCRIPTED reply.', error: null });
+  });
+
+  it.each(Object.keys(USAGES))('dist/%s.js --help prints its own usage only and exits 0', (name) => {
+    const r = node(name, ['--help']);
+    expect(r.status, r.stderr).toBe(0);
+    const text = `${r.stdout}${r.stderr}`;
+    for (const [other, usage] of Object.entries(USAGES)) expect(text.includes(usage), other).toBe(other === name);
+  });
+});

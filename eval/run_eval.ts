@@ -383,7 +383,7 @@ export function baselineMismatch(metrics: Metrics, baseline: object): string | u
 // FR-37 blind grading (CHA-43, 05 section 5.10): a sheet of one or more complete runs' answers, each run under a random
 // code, rows shuffled, with a separate key; then the graded sheet back in, as rates per condition.
 
-const SHEET_COLUMNS = ['row', 'code', 'question_id', 'type', 'question', 'gold_answer', 'gold_facts', 'gold_evidence', 'answer',
+export const SHEET_COLUMNS = ['row', 'code', 'question_id', 'type', 'question', 'gold_answer', 'gold_facts', 'gold_evidence', 'answer',
   'accuracy', 'support', 'facts_present', 'notes'] as const;
 const KEY_COLUMNS = ['row', 'code', 'condition', 'eval_run', 'qa_id', 'question_id', 'questions_sha256'] as const;
 /** Sheet answers with no claim to show; eval/rubric.md scores them. */
@@ -400,10 +400,10 @@ function csvField(value: string | number): string {
   return `"${(/^[=+\-@]/.test(s) ? `'${s}` : s).replaceAll('"', '""')}"`;
 }
 /** UTF-8 with a BOM, so spreadsheets read it as UTF-8, and CRLF line ends. */
-const csv = (rows: (string | number)[][]) => `\ufeff${rows.map((r) => r.map(csvField).join(',')).join('\r\n')}\r\n`;
+export const csv = (rows: (string | number)[][]) => `\ufeff${rows.map((r) => r.map(csvField).join(',')).join('\r\n')}\r\n`;
 
 /** RFC 4180 records as a spreadsheet may save them: BOM dropped, CRLF or LF, quoted or bare fields; blank lines skipped. */
-function parseCsv(text: string): string[][] {
+export function parseCsv(text: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
@@ -438,6 +438,10 @@ function parseCsv(text: string): string[][] {
 
 const ref = (s: { path: string; start_line: number; end_line: number }) => `${s.path}:${s.start_line}-${s.end_line}`;
 const numbered = (items: string[]) => items.map((x, i) => `${i + 1}. ${x}`).join(' | ');
+/** A sheet row's question cells, question_id to gold_evidence (FR-37; the peer-study sheet of study_analysis.ts uses them too). */
+export const goldCells = (q: Question): string[] => [q.id, q.type, q.question, q.gold_answer,
+  numbered(q.gold_facts.map((f, k) => (q.key_facts.includes(k) ? `${f} [key]` : f))),
+  [...q.evidence.map(ref), ...q.alt_evidence.map((s) => `alt ${ref(s)}`)].join('; ')];
 
 /**
  * A row's answer as graders see it: for cha the verified claims of its output only (no unsupported claim, lead, excerpt or
@@ -485,9 +489,7 @@ export function exportSheet(db: Database, set: QuestionSet, runs: string[]): { s
     [lines[i], lines[j]] = [lines[j]!, lines[i]!];
   }
   const name = (i: number) => `r${String(i + 1).padStart(3, '0')}`;
-  const sheet = lines.map(({ code, row, q }, i) => [name(i), code, q.id, q.type, q.question, q.gold_answer,
-    numbered(q.gold_facts.map((f, k) => (q.key_facts.includes(k) ? `${f} [key]` : f))),
-    [...q.evidence.map(ref), ...q.alt_evidence.map((s) => `alt ${ref(s)}`)].join('; '), sheetAnswer(row), '', '', '', '']);
+  const sheet = lines.map(({ code, row, q }, i) => [name(i), code, ...goldCells(q), sheetAnswer(row), '', '', '', '']);
   const key = lines.map(({ code, run, row, q }, i) => [name(i), code, row.condition, run, row.id, q.id, set.sha256]);
   return { sheet: csv([[...SHEET_COLUMNS], ...sheet]), key: csv([[...KEY_COLUMNS], ...key]), rows: lines.length };
 }

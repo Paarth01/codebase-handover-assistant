@@ -11,3 +11,7 @@ media/ask.js*
 .fixtures/
 .vscode-test/
 notes/
+# Peer study (05 sections 5 and 9.1): session files, grading sheets, keys and graded copies hold participants' answers, and
+# the peer sets stay private until the last session. Only protocol.json and the text-free analysis JSON are committed.
+eval/study/data/
+eval/study/private/
