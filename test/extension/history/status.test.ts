@@ -7,7 +7,7 @@ import { rmSync } from 'node:fs';
 import * as vscode from 'vscode';
 import { Db } from '../../../src/core/store';
 import { API_KEY, STATUS_MENU } from '../../../src/extension/state';
-import { expected, freshSuite, indexHistory, messages, sql, stub, workspaceDb } from '../helpers';
+import { expected, freshSuite, holdGit, indexHistory, messages, sql, stub, workspaceDb } from '../helpers';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -48,7 +48,16 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     await api().askView.ready();
     const seen = new Set<string>();
     let done = false;
+    // Held at mining's first git call (after listing and chunking reported progress), so the run is certainly still going
+    // when the second index comes: on a fast runner the history fixture otherwise indexes before it (PR #90 CI).
+    const gate = holdGit((args) => args.includes('--absolute-git-dir'));
     const run = indexHistory().finally(() => { done = true; });
+    try {
+      await gate.reached();
+    } catch (e) {
+      gate.release();
+      throw e;
+    }
     const watch = (async () => {
       while (!done) {
         seen.add(api().status.text);
@@ -64,13 +73,18 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     assert.equal(api().risk.view()?.message, 'Indexing… the tree refreshes when it finishes.');
     // R1: a second index, here after a change of the embedding model, is refused before it touches the running index's
     // model configuration; otherwise the running index's embedding stage asks for the other model and misses its cassette.
-    await update('embeddingModel', 'cha-test-other-embedding');
-    const second = await messages(() => vscode.commands.executeCommand('cha.index'));
-    // R1, the Ask half: an Ask with the other embedding model stops at the snapshot pick, before startModel, which would
-    // refuse it too; had it configured llm.ts, the running index's embedding stage would miss its cassette and `await run`
-    // would fail. The Index half (an Ask in flight) is content/index-ask.test.ts's R1 test.
-    assert.equal(await api().askView.receive({ type: 'ask', requestId: 'r-during-index', question: 'Who owns the owner module?' }), undefined);
-    await update('embeddingModel', undefined);
+    let second: Awaited<ReturnType<typeof messages>>;
+    try {
+      await update('embeddingModel', 'cha-test-other-embedding');
+      second = await messages(() => vscode.commands.executeCommand('cha.index'));
+      // R1, the Ask half: an Ask with the other embedding model stops at the snapshot pick, before startModel, which would
+      // refuse it too; had it configured llm.ts, the running index's embedding stage would miss its cassette and `await run`
+      // would fail. The Index half (an Ask in flight) is content/index-ask.test.ts's R1 test.
+      assert.equal(await api().askView.receive({ type: 'ask', requestId: 'r-during-index', question: 'Who owns the owner module?' }), undefined);
+    } finally {
+      await update('embeddingModel', undefined);
+      gate.release();
+    }
     assert.deepEqual(second.warning, ['An index is already running in this window: wait for it to end.']);
     await run; // fails on any warning or error of the first index
     await watch;

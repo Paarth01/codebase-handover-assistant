@@ -3,7 +3,6 @@
 // serves the rest, and the answers of CHA-75 are the rows CHA-76 opens. Expected values come from the CLI's own results
 // (FR-50).
 import * as assert from 'node:assert/strict';
-import childProcess from 'node:child_process';
 import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import * as vscode from 'vscode';
@@ -12,7 +11,8 @@ import { repoRoot } from '../../../src/core/git';
 import { Db, type Database, type RepoRow } from '../../../src/core/store';
 import { repoKey } from '../../../src/extension/state';
 import {
-  accessible, chaProcesses, expected, fetchAttempts, freshSuite, logCount, logged, logText, ROOT, sql as sqlOf, stub, withEnv, withUi, type Shown,
+  accessible, chaProcesses, expected, fetchAttempts, freshSuite, holdGit, logCount, logged, logText, ROOT, sql as sqlOf, stub, withEnv, withUi,
+  type Shown,
 } from '../helpers';
 
 interface Expected {
@@ -26,33 +26,6 @@ const PAYLOADS = ['<img src=x onerror=alert(1)>', '<script>alert(1)</script>', '
 
 const count = (text: string, part: string) => text.split(part).length - 1;
 const same = (a: string, b: string) => relative(a, b) === '';
-
-/**
- * Holds the git calls (execFile: rev-parse, show) that `match` until release(), so a test acts while a command waits
- * there. Every extension shares the module, as in chaProcesses.
- */
-function holdGit(match: (args: string[], cwd: string) => boolean): { reached(): Promise<void>; release(): void } {
-  const real = childProcess.execFile as (...a: unknown[]) => unknown;
-  const held: (() => void)[] = [];
-  Object.assign(childProcess, {
-    execFile(this: unknown, ...a: unknown[]) {
-      const [, args, opts] = a as [string, unknown, { cwd?: string } | undefined];
-      if (!Array.isArray(args) || !match(args as string[], String(opts?.cwd ?? ''))) return real.apply(this, a);
-      held.push(() => void real.apply(this, a));
-      return undefined;
-    },
-  });
-  return {
-    async reached() {
-      for (let i = 0; i < 200 && held.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
-      assert.ok(held.length > 0, 'no git call was held');
-    },
-    release() {
-      Object.assign(childProcess, { execFile: real });
-      for (const call of held.splice(0)) call();
-    },
-  };
-}
 
 describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA-75, CHA-76)', () => {
   const api = freshSuite();

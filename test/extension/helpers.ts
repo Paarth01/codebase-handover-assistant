@@ -129,6 +129,33 @@ export async function withEnv<T>(vars: Record<string, string | undefined>, fn: (
 }
 
 /**
+ * Holds the git calls (execFile: rev-parse, show) that `match` until release(), so a test acts while a command waits
+ * there. Every extension shares the module, as in chaProcesses.
+ */
+export function holdGit(match: (args: string[], cwd: string) => boolean): { reached(): Promise<void>; release(): void } {
+  const real = childProcess.execFile as (...a: unknown[]) => unknown;
+  const held: (() => void)[] = [];
+  Object.assign(childProcess, {
+    execFile(this: unknown, ...a: unknown[]) {
+      const [, args, opts] = a as [string, unknown, { cwd?: string } | undefined];
+      if (!Array.isArray(args) || !match(args as string[], String(opts?.cwd ?? ''))) return real.apply(this, a);
+      held.push(() => void real.apply(this, a));
+      return undefined;
+    },
+  });
+  return {
+    async reached() {
+      for (let i = 0; i < 200 && held.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(held.length > 0, 'no git call was held');
+    },
+    release() {
+      Object.assign(childProcess, { execFile: real });
+      for (const call of held.splice(0)) call();
+    },
+  };
+}
+
+/**
  * The processes CHA itself starts while fn runs: child_process calls from its bundle (or its git.ts, if the host maps stack
  * traces). Every extension shares the module, so the built-in git extension's calls are told apart by their stack.
  */
