@@ -484,29 +484,38 @@ export function purgePlan(dbFile: string): string[] {
   return locked(dbFile, () => purgePaths(dbFile));
 }
 
-/** A lock that holds no process id, or a reclaim guard, younger than this may belong to a claim still being made. */
+/**
+ * A lock that holds no process id, or a reclaim guard, younger than this may belong to a claim still being made; an older one
+ * was most likely left by an interrupted process. Neither is ever removed automatically: an older one's refusal names it.
+ */
 const LOCK_GRACE_MS = 10_000;
 
 /**
  * <db>.lock (04 section 4.5): indexSnapshot and purge hold it for their whole run, so neither starts while the other runs in
  * any process (a CLI, another window, this one). It holds the holder's process id and the claim's creation time, published
- * whole (publish), so it never exists empty while a claim is made. A lock whose process has ended, or that holds no id and
- * is older than LOCK_GRACE_MS, is stale. A stale lock is reclaimed only under <db>.lock.reclaim, held for the reclaim alone:
- * the lock is read again under it and removed only if still stale, so two processes that saw one stale lock never both go
- * ahead. A lock found gone, before the guard or under it, is never removed: this claim is published once more, since any
- * process may publish one there without the guard. A live holder, a younger lock without an id, a guard another process holds
- * (or one gone since, which may be a fresh one by now), a claim published first, or a name still delete pending (EPERM, see
- * publish) is conflict/index_running. Returns the release, which removes the lock only while it holds this claim.
- * ponytail: a process id the OS has reused keeps a stale lock live (delete the file by hand); a process stopped mid-reclaim
- * leaves a guard that refuses for LOCK_GRACE_MS, and two processes removing one abandoned guard can both reclaim (a second
- * crash during a reclaim); an OS file lock is the upgrade path.
+ * whole (publish), so it never exists empty while a claim is made. Only a lock whose process has ended is stale, and it is
+ * reclaimed only under <db>.lock.reclaim, held for the reclaim alone: the lock is read again under it and removed only if
+ * still stale, so two processes that saw one stale lock never both go ahead. A lock found gone, before the guard or under it,
+ * is never removed: this claim is published once more, since any process may publish one there without the guard. A live
+ * holder, a lock without an id, a guard there (or one gone since, which may be a fresh one by now), a claim published first, or
+ * a name still delete pending (EPERM, see publish) is conflict/index_running. A lock without an id and a guard are never
+ * removed automatically, whatever their age (two processes judging one abandoned could both remove it and go ahead): once
+ * older than LOCK_GRACE_MS, the refusal names the file for the user to delete. Returns the release, which removes the lock
+ * only while it holds this claim.
+ * ponytail: a process id the OS has reused keeps a stale lock live, and a process stopped mid-reclaim leaves a guard (or, without
+ * hard links, mid-claim an empty lock) that refuses until the user deletes it; an OS file lock is the upgrade path. Liveness
+ * is process.kill(pid, 0), so every process using one database must share a host and a pid namespace and name it by one path
+ * (SQLite's WAL needs the same host for its -shm anyway).
  */
 export function lockDatabase(dbFile: string): () => void {
   const lock = `${dbFile}.lock`;
   const claim = `${process.pid} ${Date.now()}`;
-  const busy = (holder?: number | null | 'gone') => new ChaError('conflict', 'index_running', typeof holder === 'number'
-    ? `CHA process ${holder} is indexing or purging ${dbFile}: wait for it to end, then try again.`
-    : `Another CHA process is indexing or purging ${dbFile}: wait for it to end, then try again.`);
+  const busy = (holder?: number | null | 'gone' | 'left', file = lock) => new ChaError('conflict', 'index_running',
+    holder === 'left'
+      ? `A lock left by an interrupted CHA process blocks ${dbFile}: if no CHA process is running, delete ${file} and try again.`
+      : typeof holder === 'number'
+        ? `CHA process ${holder} is indexing or purging ${dbFile}: wait for it to end, then try again.`
+        : `Another CHA process is indexing or purging ${dbFile}: wait for it to end, then try again.`);
   const release = () => removeIfHeld(lock, claim);
   if (publish(lock, claim)) return release;
   const seen = lockHolder(lock);
@@ -520,14 +529,8 @@ export function lockDatabase(dbFile: string): () => void {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EPERM') throw e; // EPERM: delete pending (publish), so held
     }
-    // Held by another process, or gone since: a guard there now may be a fresh one, so only an old one is removed.
-    if (!held || Date.now() - held.mtimeMs < LOCK_GRACE_MS) throw busy();
-    try {
-      unlinkSync(guard); // abandoned by a process stopped mid-reclaim
-    } catch {
-      // gone already
-    }
-    if (!publish(guard, claim)) throw busy();
+    // Never removed, even when old: an old one was most likely left by a process stopped mid-reclaim, so it is named.
+    throw busy(held && Date.now() - held.mtimeMs >= LOCK_GRACE_MS ? 'left' : undefined, guard);
   }
   try {
     // Read again under the guard: another reclaim may have replaced it with a live claim, or reclaimed and released it.
@@ -552,7 +555,7 @@ export function lockDatabase(dbFile: string): () => void {
  * Creates `file` holding `content` unless a file is there (false). The content goes to a temporary file first, which is
  * hard-linked into place, so `file` never exists without it.
  * ponytail: where the file system has no hard links, `file` is created (wx) and then written, so a reader in between sees
- * it empty (held for LOCK_GRACE_MS, then stale), and a writer stopped in between blocks the lock for as long; without POSIX
+ * it empty (held), and a writer stopped in between leaves it empty until the user deletes it (lockDatabase); without POSIX
  * delete (FAT, many SMB servers) a just-released file another process still has open is delete pending, so creating or reading
  * it fails with EPERM, taken as held (false here), which also refuses a file another user's permissions keep from this one.
  */
@@ -597,16 +600,16 @@ function removeIfHeld(file: string, claim: string): void {
   try {
     if (readFileSync(file, 'utf8') === claim) unlinkSync(file);
   } catch {
-    // gone already; a lock left behind goes stale when this process ends, a guard after LOCK_GRACE_MS
+    // gone already; a lock left behind goes stale when this process ends, a guard refuses until the user deletes it
   }
 }
 
 /**
  * Who holds `lock`: a live process id; null for a lock without an id younger than LOCK_GRACE_MS (a claim being written in
- * place) or one still delete pending (EPERM, see publish); 'gone' when there is none; undefined when it is stale (its process
- * has ended, or it has held no id for longer).
+ * place) or one still delete pending (EPERM, see publish); 'left' for an older one without an id (never stale: lockDatabase);
+ * 'gone' when there is none; undefined when it is stale (its process has ended).
  */
-function lockHolder(lock: string): number | null | undefined | 'gone' {
+function lockHolder(lock: string): number | null | undefined | 'gone' | 'left' {
   let text: string;
   let age: number;
   try {
@@ -619,7 +622,7 @@ function lockHolder(lock: string): number | null | undefined | 'gone' {
     throw e;
   }
   const pid = Number(/^(\d+)(?: \d+)?$/.exec(text)?.[1]); // a bare id: a lock from before the creation time was added
-  if (!Number.isInteger(pid) || pid <= 0) return age < LOCK_GRACE_MS ? null : undefined;
+  if (!Number.isInteger(pid) || pid <= 0) return age < LOCK_GRACE_MS ? null : 'left';
   try {
     process.kill(pid, 0); // signal 0 sends nothing: it only checks that the process exists
     return pid;

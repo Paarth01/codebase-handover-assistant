@@ -139,6 +139,11 @@ describe('<db>.lock: Index and Purge exclude each other across processes (04 sec
       ? `Another CHA process is indexing or purging ${db}: wait for it to end, then try again.`
       : `CHA process ${holder} is indexing or purging ${db}: wait for it to end, then try again.`,
   }) as Error;
+  const left = (file: string) => expect.objectContaining({ // a file never removed automatically: the user deletes it
+    kind: 'conflict', code: 'index_running',
+    message: `A lock left by an interrupted CHA process blocks ${db}: if no CHA process is running, delete ${file} and try again.`,
+  }) as Error;
+  const unlinked = () => vi.mocked(fs.unlinkSync).mock.calls.map(([p]) => p).filter((p) => p === lock() || p === guard());
 
   it.each([
     ['a live process', String(process.ppid), process.ppid],
@@ -152,15 +157,25 @@ describe('<db>.lock: Index and Purge exclude each other across processes (04 sec
     expect(fs.readFileSync(lock(), 'utf8')).toBe(text);
   });
 
-  it.each([
-    ['a process that has ended', ended, false],
-    ['no process id, written over 10 s ago', () => '', true],
-  ])('a lock left by %s is stale: purge reclaims it, completes and leaves no lock, guard or temporary file', (_, text, old) => {
+  it('a lock left by a process that has ended is stale: purge reclaims it, completes and leaves no lock, guard or temporary file', () => {
     chaDatabase();
-    writeFileSync(lock(), text());
-    if (old) age(lock());
+    writeFileSync(lock(), ended());
     expect(purge(db)).toEqual([packs, ...siblings(), db]);
     expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it.each([
+    ['empty (a claim stopped between create and write, without hard links)', ''],
+    ['unparsable (a file made by hand)', 'not a claim'],
+  ])('a lock %s and older than 10 s is never removed: purgePlan and purge refuse, naming it to delete by hand', (_, text) => {
+    chaDatabase();
+    writeFileSync(lock(), text);
+    age(lock());
+    for (const f of [purgePlan, purge]) expect(() => f(db)).toThrow(left(lock()));
+    expect(vi.mocked(fs.rmSync)).not.toHaveBeenCalled();
+    expect(unlinked()).toEqual([]);
+    expect(all().every((p) => existsSync(p))).toBe(true);
+    expect([fs.readFileSync(lock(), 'utf8'), existsSync(guard())]).toEqual([text, false]);
   });
 
   it('two processes reclaiming one stale lock: the second re-reads it under the guard, finds the first one\'s claim and refuses; that claim stays', () => {
@@ -179,16 +194,47 @@ describe('<db>.lock: Index and Purge exclude each other across processes (04 sec
     expect(existsSync(guard())).toBe(false); // released
   });
 
-  it('a reclaim guard another process holds refuses at once (index_running); one older than 10 s is abandoned: removed, and the stale lock reclaimed', () => {
+  it('a reclaim guard another process holds refuses at once (index_running); one older than 10 s is never removed: refused, naming it to delete by hand', () => {
     chaDatabase();
-    writeFileSync(lock(), ended());
+    const stale = ended();
+    writeFileSync(lock(), stale);
     writeFileSync(guard(), other);
     expect(() => purge(db)).toThrow(running());
-    expect([fs.readFileSync(lock(), 'utf8'), fs.readFileSync(guard(), 'utf8'), all().every((p) => existsSync(p))])
-      .toEqual([expect.stringMatching(/^\d+$/), other, true]);
     age(guard());
-    expect(purge(db)).toEqual([packs, ...siblings(), db]);
-    expect(fs.readdirSync(dir)).toEqual([]);
+    expect(() => purge(db)).toThrow(left(guard()));
+    expect(vi.mocked(fs.rmSync)).not.toHaveBeenCalled();
+    expect(unlinked()).toEqual([]);
+    expect([fs.readFileSync(lock(), 'utf8'), fs.readFileSync(guard(), 'utf8'), all().every((p) => existsSync(p))])
+      .toEqual([stale, other, true]);
+  });
+
+  it('two processes both seeing one old reclaim guard: neither removes it, both refuse naming it', () => {
+    chaDatabase();
+    const stale = ended();
+    writeFileSync(lock(), stale);
+    writeFileSync(guard(), other);
+    age(guard());
+    // The other process runs whole between this process's reading of the guard's age and its decision. Had either removed
+    // the guard it judged abandoned, it would have published its own, and the other would then have removed that one.
+    let second: unknown;
+    vi.mocked(fs.statSync).mockImplementation(((p: string, o: never) => {
+      const s = realFs.statSync(p, o);
+      if (p === guard() && second === undefined) {
+        second = null;
+        try {
+          purgePlan(db);
+        } catch (e) {
+          second = e;
+        }
+      }
+      return s;
+    }) as typeof fs.statSync);
+    expect(() => purge(db)).toThrow(left(guard()));
+    expect(second).toEqual(left(guard()));
+    expect(vi.mocked(fs.rmSync)).not.toHaveBeenCalled();
+    expect(unlinked()).toEqual([]);
+    expect([realFs.readFileSync(lock(), 'utf8'), realFs.readFileSync(guard(), 'utf8'), all().every((p) => existsSync(p))])
+      .toEqual([stale, other, true]);
   });
 
   const onRead = (path: () => string, n: number, fn: (read: () => unknown) => unknown) => {
