@@ -350,6 +350,30 @@ describe('<db>.lock: Index and Purge exclude each other across processes (04 sec
     expect(fs.readFileSync(lock(), 'utf8')).toBe(other);
   });
 
+  it('without hard links, a claim paused part-way (only a process id that has ended visible): a purge meanwhile refuses and deletes nothing; resumed, the first purge completes', () => {
+    chaDatabase();
+    vi.mocked(fs.linkSync).mockImplementation(() => { throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' }); });
+    const partial = endedPid(); // what another process reads mid-write: digits that name an ended process, no creation time yet
+    let paused = false;
+    let meanwhile: unknown = 'no error';
+    vi.mocked(fs.writeFileSync).mockImplementation((p, d, o) => {
+      if (paused || p !== lock() || (o as { flag?: string } | undefined)?.flag !== 'wx') return realFs.writeFileSync(p, d, o);
+      paused = true;
+      realFs.writeFileSync(p, partial, o); // the wx create, with the claim only part-written
+      try {
+        purgePlan(db); // another process's purge while this writer is paused
+      } catch (e) {
+        meanwhile = e;
+      }
+      expect(fs.readFileSync(lock(), 'utf8')).toBe(partial); // it removed nothing
+      realFs.writeFileSync(p, d); // the writer resumes and finishes its claim
+    });
+    expect(purge(db)).toEqual([packs, ...siblings(), db]);
+    expect(meanwhile).toEqual(running());
+    expect(vi.mocked(fs.rmSync).mock.calls.length).toBeGreaterThan(0);
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
   it('without hard links (link fails with EPERM) the lock is written in place, holds this process id and is removed; a live lock still refuses', () => {
     chaDatabase();
     vi.mocked(fs.linkSync).mockImplementation(() => { throw Object.assign(new Error('EPERM: operation not permitted, link'), { code: 'EPERM' }); });
