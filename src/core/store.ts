@@ -1,5 +1,5 @@
 import * as sqlite from 'node:sqlite';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { dirname } from 'node:path';
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { ChaError, prefixVersion, type Config } from './config';
@@ -484,51 +484,133 @@ export function purgePlan(dbFile: string): string[] {
   return locked(dbFile, () => purgePaths(dbFile));
 }
 
+/** A lock that holds no process id, or a reclaim guard, younger than this may belong to a claim still being made. */
+const LOCK_GRACE_MS = 10_000;
+
 /**
  * <db>.lock (04 section 4.5): indexSnapshot and purge hold it for their whole run, so neither starts while the other runs in
- * any process (a CLI, another window, this one). It holds the holder's process id; a lock whose process has ended, or that
- * holds no id, is stale and is taken over. A live holder, or one that took over the same stale lock first, is
- * conflict/index_running. Returns the release.
- * ponytail: a process id the OS has reused keeps a stale lock live (delete the file by hand), and two processes taking over
- * one stale lock, or one read between its creation and its id, can both go ahead; an OS file lock is the upgrade path.
+ * any process (a CLI, another window, this one). It holds the holder's process id and the claim's creation time, published
+ * whole (publish), so it never exists empty while a claim is made. A lock whose process has ended, or that holds no id and
+ * is older than LOCK_GRACE_MS, is stale. A stale lock is reclaimed only under <db>.lock.reclaim, held for the reclaim alone:
+ * the lock is read again under it and removed only if still stale, so two processes that saw one stale lock never both go
+ * ahead. A lock found gone, before the guard or under it, is never removed: this claim is published once more, since any
+ * process may publish one there without the guard. A live holder, a younger lock without an id, a guard another process holds
+ * (or one gone since, which may be a fresh one by now), a claim published first, or a name still delete pending (EPERM, see
+ * publish) is conflict/index_running. Returns the release, which removes the lock only while it holds this claim.
+ * ponytail: a process id the OS has reused keeps a stale lock live (delete the file by hand); a process stopped mid-reclaim
+ * leaves a guard that refuses for LOCK_GRACE_MS, and two processes removing one abandoned guard can both reclaim (a second
+ * crash during a reclaim); an OS file lock is the upgrade path.
  */
 export function lockDatabase(dbFile: string): () => void {
   const lock = `${dbFile}.lock`;
-  const remove = () => {
+  const claim = `${process.pid} ${Date.now()}`;
+  const busy = (holder?: number | null | 'gone') => new ChaError('conflict', 'index_running', typeof holder === 'number'
+    ? `CHA process ${holder} is indexing or purging ${dbFile}: wait for it to end, then try again.`
+    : `Another CHA process is indexing or purging ${dbFile}: wait for it to end, then try again.`);
+  const release = () => removeIfHeld(lock, claim);
+  if (publish(lock, claim)) return release;
+  const seen = lockHolder(lock);
+  if (seen === 'gone' && publish(lock, claim)) return release; // released meanwhile
+  if (seen !== undefined) throw busy(seen);
+  const guard = `${lock}.reclaim`;
+  if (!publish(guard, claim)) {
+    let held: Stats | undefined;
     try {
-      unlinkSync(lock);
-    } catch {
-      // gone already; a lock left behind goes stale when this process ends
-    }
-  };
-  for (let retry = false; ; retry = true) {
-    try {
-      writeFileSync(lock, String(process.pid), { flag: 'wx' });
-      return remove;
+      held = statSync(guard, { throwIfNoEntry: false });
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      if (retry) { // another process took over the same stale lock first
-        throw new ChaError('conflict', 'index_running', `Another CHA process is indexing or purging ${dbFile}: wait for it to end, then try again.`);
+      if ((e as NodeJS.ErrnoException).code !== 'EPERM') throw e; // EPERM: delete pending (publish), so held
+    }
+    // Held by another process, or gone since: a guard there now may be a fresh one, so only an old one is removed.
+    if (!held || Date.now() - held.mtimeMs < LOCK_GRACE_MS) throw busy();
+    try {
+      unlinkSync(guard); // abandoned by a process stopped mid-reclaim
+    } catch {
+      // gone already
+    }
+    if (!publish(guard, claim)) throw busy();
+  }
+  try {
+    // Read again under the guard: another reclaim may have replaced it with a live claim, or reclaimed and released it.
+    const now = lockHolder(lock);
+    if (now !== undefined && now !== 'gone') throw busy(now);
+    if (now === undefined) {
+      try {
+        unlinkSync(lock); // still stale: only a guard holder removes a stale lock, and nothing can publish over one
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; // any other failure is reported, never taken as gone
       }
     }
-    const holder = lockHolder(lock);
-    if (holder !== undefined) {
-      throw new ChaError('conflict', 'index_running', `CHA process ${holder} is indexing or purging ${dbFile}: wait for it to end, then try again.`);
-    }
-    remove(); // stale: its process has ended
+    // Gone, never unlinked: a claim published there meanwhile without the guard stays, and this publish fails.
+    if (!publish(lock, claim)) throw busy();
+    return release;
+  } finally {
+    removeIfHeld(guard, claim);
   }
 }
 
-/** The live process that holds `lock`, or undefined when there is none or it has ended (a stale lock). */
-function lockHolder(lock: string): number | undefined {
-  let pid: number;
+/**
+ * Creates `file` holding `content` unless a file is there (false). The content goes to a temporary file first, which is
+ * hard-linked into place, so `file` never exists without it.
+ * ponytail: where the file system has no hard links, `file` is created (wx) and then written, so a reader in between sees
+ * it empty (held for LOCK_GRACE_MS, then stale), and a writer stopped in between blocks the lock for as long; without POSIX
+ * delete (FAT, many SMB servers) a just-released file another process still has open is delete pending, so creating or reading
+ * it fails with EPERM, taken as held (false here), which also refuses a file another user's permissions keep from this one.
+ */
+function publish(file: string, content: string): boolean {
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  writeFileSync(tmp, content);
   try {
-    pid = Number(readFileSync(lock, 'utf8'));
+    linkSync(tmp, file);
+    return true;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; // released meanwhile
+    const code = (e as NodeJS.ErrnoException).code ?? '';
+    if (code === 'EEXIST') return false;
+    // EISDIR: libuv's code for Windows' ERROR_INVALID_FUNCTION, which a file system without hard links (FAT) can return
+    if (!['EPERM', 'ENOTSUP', 'EXDEV', 'ENOSYS', 'EISDIR'].includes(code)) throw e;
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // left behind: never read
+    }
+  }
+  try {
+    writeFileSync(file, content, { flag: 'wx' });
+    return true;
+  } catch (e) {
+    if (['EEXIST', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')) return false; // EPERM: delete pending
     throw e;
   }
-  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+}
+
+/** Removes `file` if it still holds `claim`, so a release never deletes another process's claim. */
+function removeIfHeld(file: string, claim: string): void {
+  try {
+    if (readFileSync(file, 'utf8') === claim) unlinkSync(file);
+  } catch {
+    // gone already; a lock left behind goes stale when this process ends, a guard after LOCK_GRACE_MS
+  }
+}
+
+/**
+ * Who holds `lock`: a live process id; null for a lock without an id younger than LOCK_GRACE_MS (a claim being written in
+ * place) or one still delete pending (EPERM, see publish); 'gone' when there is none; undefined when it is stale (its process
+ * has ended, or it has held no id for longer).
+ */
+function lockHolder(lock: string): number | null | undefined | 'gone' {
+  let text: string;
+  let age: number;
+  try {
+    text = readFileSync(lock, 'utf8');
+    age = Date.now() - statSync(lock).mtimeMs;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return 'gone'; // released meanwhile
+    if (code === 'EPERM') return null;
+    throw e;
+  }
+  const pid = Number(/^(\d+)(?: \d+)?$/.exec(text)?.[1]); // a bare id: a lock from before the creation time was added
+  if (!Number.isInteger(pid) || pid <= 0) return age < LOCK_GRACE_MS ? null : undefined;
   try {
     process.kill(pid, 0); // signal 0 sends nothing: it only checks that the process exists
     return pid;

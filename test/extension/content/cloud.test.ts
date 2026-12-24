@@ -105,16 +105,16 @@ describe('Cloud-provider controls in record mode (CHA-82; SEC-16, SEC-17, SEC-18
   });
 
   /**
-   * Runs fn inside withUi with the egress modal answered Send to Gemini only after the block is switched on, as a user may do
-   * while it is open (SEC-16a). Other warnings go to withUi's stub, so its `shown` records them.
+   * Runs fn inside withUi with the egress modal answered Send to Gemini (or, with `dismiss`, dismissed) only after the block is
+   * switched on, as a user may do while it is open (SEC-16a). Other warnings go to withUi's stub, so its `shown` records them.
    */
-  async function blockInModal<T>(fn: () => Thenable<T>): Promise<T> {
+  async function blockInModal<T>(fn: () => Thenable<T>, dismiss = false): Promise<T> {
     const outer = vscode.window.showWarningMessage as (...a: unknown[]) => Thenable<unknown>;
     const restore = stub('showWarningMessage', async (message: string, ...rest: unknown[]) => {
       const [options] = rest;
       if (typeof options !== 'object' || options === null || !('modal' in options)) return outer(message, ...rest);
       await update('blockCloudProviders', true);
-      return SEND;
+      return dismiss ? undefined : SEND;
     });
     try {
       return await fn();
@@ -153,6 +153,19 @@ describe('Cloud-provider controls in record mode (CHA-82; SEC-16, SEC-17, SEC-18
       }, SEND);
       assert.equal(result, undefined);
       assert.deepEqual([shown.warning, shown.error, shown.modals], [[BLOCKED], [], []]);
+      assert.equal(calls().length, n);
+      assert.deepEqual(sqliteFiles(), []);
+    } finally {
+      await update('blockCloudProviders', undefined);
+    }
+  });
+
+  it('#2d TC-121 (a), SEC-16a: the block switched on while the notice is open, the notice then dismissed, refuses Index naming the block', async () => {
+    try {
+      const n = calls().length;
+      const { result, shown } = await withUi('public', () => blockInModal(index, true));
+      assert.equal(result, undefined);
+      assert.deepEqual([shown.warning, shown.error], [[BLOCKED], []]); // the block, read again right after the modal, comes first
       assert.equal(calls().length, n);
       assert.deepEqual(sqliteFiles(), []);
     } finally {

@@ -107,7 +107,9 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     gate(policyFor({ ...config, blockCloud: cloudBlocked() }, visibility));
     const notice = mode !== 'replay' && noticeAt === null; // SEC-16c: replay sends nothing
     const accepted = !notice || await acceptEgress(config, repo.root);
-    gate(policyFor(config, visibility, accepted)); // declined: notice_not_accepted, before the key, the salt, any file or request
+    // Declined: notice_not_accepted, before the key, the salt, any file or request; the block read again first (SEC-16a), so
+    // one switched on while the modal was open refuses here, before the key read, whichever button was chosen.
+    gate(policyFor({ ...config, blockCloud: cloudBlocked() }, visibility, accepted));
     const acceptedAt = Date.now();
     const startModel = await prepareModel(config); // every await of the model start, the key read after every prompt
     // SEC-16a: the block read again after every prompt and await, so one switched on meanwhile refuses here; from the run's

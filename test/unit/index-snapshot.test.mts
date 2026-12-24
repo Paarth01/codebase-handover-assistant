@@ -162,7 +162,8 @@ describe('indexSnapshot (04 section 3.4.1; FR-50)', () => {
     const held: string[] = [];
     await indexSnapshot(req(), policyFor(config, 'public'), () => held.push(readFileSync(lockOf('c'), 'utf8')));
     expect(held.length).toBeGreaterThan(0);
-    expect(new Set(held)).toEqual(new Set([String(process.pid)]));
+    expect(new Set(held).size).toBe(1); // one claim: this process id and its creation time
+    expect(held[0]).toMatch(new RegExp(`^${process.pid} \\d+$`));
     expect(existsSync(lockOf('c'))).toBe(false);
     const abort = new AbortController();
     await expect(indexSnapshot(req({ dbFile: join(dir, 'd.sqlite') }), policyFor(config, 'public'), () => abort.abort(), abort.signal))

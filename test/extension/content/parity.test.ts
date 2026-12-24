@@ -212,22 +212,22 @@ describe('CHA: Purge Index and the FR-50 pairs (CHA-84; SEC-09, UC-10, TC-85, TC
     };
     let notifications = 0;
     const restore = stub('withProgress', (() => { notifications++; return Promise.resolve(undefined); }) as never);
-    let first: ReturnType<typeof withUi<RepoRow | undefined>> | undefined;
-    let settling: Promise<unknown> | undefined;
     try {
-      first = withUi(undefined, index);
+      const first = withUi(undefined, index);
       for (let i = 0; i < 200 && !reached; i++) await new Promise((r) => setTimeout(r, 50));
       assert.ok(reached, 'the index never read the salt');
-      settling = deactivate();
+      const settling = deactivate();
       assert.ok(settling instanceof Promise, 'deactivate() found no run while it read the salt');
+      release();
+      await settling;
+      // The stub stays until the command has settled, so a progress notification after the salt read is counted.
+      const { result, shown } = await first;
+      assert.deepEqual([result, shown.warning, shown.error, notifications], [undefined, [], [], 0]);
     } finally {
       release();
       secrets.get = original;
       restore();
     }
-    await settling;
-    const { result, shown } = await first;
-    assert.deepEqual([result, shown.warning, shown.error, notifications], [undefined, [], [], 0]);
     assert.equal(api().status.text, `CHA: ready @${exp.cli.content.index.snapshot.sha.slice(0, 7)} · cloud`);
   });
 
