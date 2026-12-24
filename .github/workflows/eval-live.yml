@@ -1,4 +1,4 @@
-# Live evaluation (06 section 5.2; 04 section 8.9; spec-eval-ci 4.9). Manual dispatch only: never on push or pull request.
+# Live evaluation (06 section 5.2; 04 section 8.9). Manual dispatch only: never on push or pull request.
 # Only the development set (PetClinic) and the evaluation set (the evaluation repository) run here, both public (05
 # section 2.2); the contamination-control set (CHA-44), the peer sets and the benchmark subsets run locally only.
 # CHA_LLM_MODE is live, never record, so it never records or commits cassettes.

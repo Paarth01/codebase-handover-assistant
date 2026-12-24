@@ -1,0 +1,108 @@
+/* Ask view (04 section 3.13.3; NFR-20, TC-126). Colours and fonts come only from VS Code theme variables, so light, dark
+   and high-contrast themes apply; every verdict is in words, never colour alone; focus is always visible. */
+body {
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size);
+  color: var(--vscode-foreground);
+  padding: 0 8px;
+}
+
+form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+label {
+  flex-basis: 100%;
+}
+
+input {
+  flex: 1 1 12em;
+  min-width: 0;
+  padding: 4px;
+  font: inherit;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+}
+
+button {
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border: 1px solid var(--vscode-contrastBorder, transparent);
+}
+
+button:hover:not(:disabled) {
+  background: var(--vscode-button-hoverBackground);
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* Citations and leads are buttons that read as links (O10). */
+button.cite,
+button.lead {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--vscode-textLink-foreground);
+  text-decoration: underline;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+button.cite:hover,
+button.lead:hover {
+  background: none;
+  color: var(--vscode-textLink-activeForeground);
+}
+
+:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 2px;
+}
+
+pre {
+  margin: 4px 0 8px;
+  padding: 4px;
+  font-family: var(--vscode-editor-font-family);
+  font-size: var(--vscode-editor-font-size);
+  background: var(--vscode-textCodeBlock-background);
+  white-space: pre;
+  overflow-x: auto;
+  tab-size: 4;
+}
+
+.verdict,
+.notice,
+#index-state,
+#status {
+  color: var(--vscode-descriptionForeground);
+}
+
+#error {
+  color: var(--vscode-errorForeground);
+}
+
+/* Bidi controls in model text cannot reorder the text around it. */
+.claim {
+  unicode-bidi: isolate;
+}
+
+h2,
+h3 {
+  font-size: 1.1em;
+  margin: 12px 0 4px;
+}
+
+ol,
+ul {
+  padding-left: 1.5em;
+}

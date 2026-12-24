@@ -24,9 +24,16 @@ copyFileSync('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'dist/web-tree
 const packages = new Set(Object.keys(extension.metafile.inputs)
   .map((file) => /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(file)?.[1])
   .filter(Boolean));
+// ponytail: a package without a licence file gets its README's "License" section, up to the first link reference (only
+// data-uri-to-buffer 4.0.1, through @google/genai, today); a package with neither needs a hand-written notice here.
+const readmeLicence = (root) => {
+  const readme = readdirSync(root).find((f) => /^readme(\.md)?$/i.test(f));
+  return readme && /^Licen[cs]e\s*\n[-=]+\n([\s\S]*)/im.exec(readFileSync(join(root, readme), 'utf8'))?.[1].split(/^\[[^\]]+\]:\s/m)[0];
+};
 const notices = [...packages].sort().map((root) => {
   const licence = readdirSync(root).find((f) => /^licen[cs]e/i.test(f));
-  if (!licence) throw new Error(`No licence file in bundled package ${root}; add its notice by hand.`);
-  return `==== ${root.slice(root.lastIndexOf('node_modules/') + 'node_modules/'.length)}\n\n${readFileSync(join(root, licence), 'utf8').trim()}\n`;
+  const text = (licence ? readFileSync(join(root, licence), 'utf8') : readmeLicence(root))?.trim();
+  if (!text) throw new Error(`No licence file or README licence section in bundled package ${root}; add its notice by hand.`);
+  return `==== ${root.slice(root.lastIndexOf('node_modules/') + 'node_modules/'.length)}\n\n${text}\n`;
 });
 writeFileSync('dist/THIRD_PARTY_NOTICES.txt', notices.join('\n'));
