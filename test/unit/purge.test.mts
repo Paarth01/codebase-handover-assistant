@@ -12,7 +12,7 @@ import { HEADS } from '../fixtures/heads.mjs';
 
 vi.mock('node:fs', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs')>();
-  return { ...real, rmSync: vi.fn(real.rmSync) };
+  return { ...real, rmSync: vi.fn(real.rmSync), unlinkSync: vi.fn(real.unlinkSync) };
 });
 
 let dir: string;
@@ -117,6 +117,54 @@ describe('store.purgePlan and store.purge (04 section 4.5)', () => {
     expect(() => purge(db)).toThrow(expect.objectContaining({ kind: 'invalid', code: 'not_cha_database' }) as Error);
     expect(fs.readdirSync(dir, { recursive: true })).toEqual(before);
     expect(vi.mocked(fs.rmSync)).not.toHaveBeenCalled();
+  });
+});
+
+describe('<db>.lock: Index and Purge exclude each other across processes (04 section 4.5)', () => {
+  const lock = () => `${db}.lock`;
+
+  it('a lock held by a live process refuses purgePlan and purge (index_running), deleting nothing', () => {
+    chaDatabase();
+    writeFileSync(lock(), String(process.ppid)); // the parent process: alive, and not this one
+    for (const f of [purgePlan, purge]) expect(() => f(db)).toThrow(expect.objectContaining({ kind: 'conflict', code: 'index_running' }) as Error);
+    expect(vi.mocked(fs.rmSync)).not.toHaveBeenCalled();
+    expect(all().every((p) => existsSync(p))).toBe(true);
+    expect(fs.readFileSync(lock(), 'utf8')).toBe(String(process.ppid));
+  });
+
+  it.each([
+    ['a process that has ended', () => String(spawnSync(process.execPath, ['-e', '']).pid)],
+    ['no process id', () => ''],
+  ])('a lock left by %s is stale: purge clears it, completes and leaves no lock', (_, pid) => {
+    chaDatabase();
+    writeFileSync(lock(), pid());
+    expect(purge(db)).toEqual([packs, ...siblings(), db]);
+    expect([...all(), lock()].filter((p) => existsSync(p))).toEqual([]);
+  });
+
+  it('two processes taking over one stale lock: the one whose write comes second is index_running, deleting nothing', () => {
+    chaDatabase();
+    writeFileSync(lock(), String(spawnSync(process.execPath, ['-e', '']).pid));
+    // Between this process's removal of the stale lock and its retry, the other process removes it too and writes its own.
+    vi.mocked(fs.unlinkSync).mockImplementationOnce((p) => { writeFileSync(p, String(process.ppid)); });
+    expect(() => purge(db)).toThrow(expect.objectContaining({
+      kind: 'conflict', code: 'index_running', message: `Another CHA process is indexing or purging ${db}: wait for it to end, then try again.`,
+    }) as Error);
+    expect(vi.mocked(fs.rmSync)).not.toHaveBeenCalled();
+    expect(all().every((p) => existsSync(p))).toBe(true);
+    expect(fs.readFileSync(lock(), 'utf8')).toBe(String(process.ppid)); // the other process's lock stays
+  });
+
+  it('purge holds the lock (this process id) through deletion and removes it, also when a delete fails', () => {
+    chaDatabase();
+    let held: string | undefined;
+    vi.mocked(fs.rmSync).mockImplementationOnce(() => {
+      held = fs.readFileSync(lock(), 'utf8');
+      throw Object.assign(new Error('EBUSY: resource busy'), { code: 'EBUSY' });
+    });
+    expect(() => purge(db)).toThrow(expect.objectContaining({ code: 'purge_incomplete' }) as Error);
+    expect(held).toBe(String(process.pid));
+    expect(existsSync(lock())).toBe(false);
   });
 });
 

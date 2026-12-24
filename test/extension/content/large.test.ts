@@ -46,14 +46,16 @@ function stallMonitor(label: () => string): () => Record<string, number> {
   const worst: Record<string, number> = {};
   let last = performance.now();
   let was = label();
-  const timer = setInterval(() => {
+  const sample = () => {
     const now = performance.now();
     const is = label();
     const key = was === is ? is : `${was}→${is}`;
     worst[key] = Math.max(worst[key] ?? 0, Math.round(now - last));
     [last, was] = [now, is];
-  }, 10);
+  };
+  const timer = setInterval(sample, 10);
   return () => {
+    sample(); // the gap since the last tick, so a synchronous step just before the command settled is measured too
     clearInterval(timer);
     return worst;
   };

@@ -362,14 +362,31 @@ describe('authors and file authorship (FR-10, SEC-13)', () => {
     expect(count('SELECT count(*) AS n FROM file_authorship')).toBe(0);
   });
 
-  it('writes more than 500 rows in 500-row batches: a failure in batch 2 keeps batch 1 only; a re-run writes every row once (B1-3)', async () => {
-    const { snap } = snapshotWithChunks();
+  /** 501 authors with one row on each of the two files: 1,002 rows, so batches of 500, 500 and 2. */
+  const manyRows = () => {
     const authors = Array.from({ length: 501 }, (_, i) => ({
       display_name: `Author ${i}`, email_hash: i.toString(16).padStart(64, '0'), is_bot: 0, first_commit_at: i, last_commit_at: i,
     }) as const);
     const rows: AuthorshipRow[] = authors.flatMap((a) => ['src/owner/Owner.java', 'src/vet/Vet.java'].map((path) => ({
       path, email_hash: a.email_hash, created_file: 0, changes: 1, others_changes: 0, lines_added: 0, lines_deleted: 0, last_change_at: 1,
     }) as const));
+    return { authors, rows };
+  };
+
+  it('CHA-83: checks the signal after each yield, so Cancel stops before the next 500-row transaction (cancelled; a re-run rewrites)', async () => {
+    const { snap } = snapshotWithChunks();
+    const { authors, rows } = manyRows();
+    let checks = 0;
+    const signal = { get aborted() { return ++checks > 1; } } as AbortSignal; // aborted after batch 1
+    await expect(replaceAuthorship(db, snap.id, authors, rows, signal)).rejects.toMatchObject({ kind: 'cancelled', code: 'cancelled' });
+    expect(count('SELECT count(*) AS n FROM file_authorship')).toBe(500);
+    await replaceAuthorship(db, snap.id, authors, rows);
+    expect(count('SELECT count(*) AS n FROM file_authorship')).toBe(1002);
+  });
+
+  it('writes more than 500 rows in 500-row batches: a failure in batch 2 keeps batch 1 only; a re-run writes every row once (B1-3)', async () => {
+    const { snap } = snapshotWithChunks();
+    const { authors, rows } = manyRows();
     expect(rows).toHaveLength(1002); // batches of 500, 500 and 2
     const bad = rows.map((r, i) => (i === 700 ? { ...r, path: 'gone.java' } : r));
     await expect(replaceAuthorship(db, snap.id, authors, bad)).rejects.toThrow(/gone\.java names an unknown file or author/);

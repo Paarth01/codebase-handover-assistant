@@ -22,6 +22,7 @@ export interface TestApi {
   status: vscode.StatusBarItem;
   refreshStatus(): Promise<void>;
   secrets: vscode.SecretStorage;
+  workspaceState: vscode.Memento; // the Ask view's answer binding and purge marker (askView.ts)
 }
 
 let status: vscode.StatusBarItem | undefined;
@@ -87,7 +88,8 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     const sha = await resolveCommit(repo.root, 'HEAD'); // FR-01: content is read at this SHA, never the work tree
     let visibility: Visibility | undefined;
     let noticeAt: number | null = null;
-    if (existsSync(repo.dbFile)) {
+    const hadDb = existsSync(repo.dbFile); // read without the lock: indexSnapshot checks it again under it (expectDb)
+    if (hadDb) {
       const db = store.open(repo.dbFile, { create: false });
       try {
         visibility = store.listSnapshots(db)[0]?.visibility; // DD-17: the first declaration binds every later snapshot
@@ -101,41 +103,50 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
       void vscode.window.showInformationMessage('Indexing cancelled: no visibility was declared.');
       return undefined;
     }
-    gate(policyFor(config, visibility)); // SEC-16a and SEC-01 first, so a refused index shows no notice
+    // SEC-16a (the block read again after the prompts above) and SEC-01 first, so a refused index shows no notice
+    gate(policyFor({ ...config, blockCloud: cloudBlocked() }, visibility));
     const notice = mode !== 'replay' && noticeAt === null; // SEC-16c: replay sends nothing
-    const policy = policyFor(config, visibility, !notice || await acceptEgress(config, repo.root));
-    gate(policy); // declined: notice_not_accepted, before the salt, any file or request; indexSnapshot checks again
+    const accepted = !notice || await acceptEgress(config, repo.root);
+    gate(policyFor(config, visibility, accepted)); // declined: notice_not_accepted, before the key, the salt, any file or request
     const acceptedAt = Date.now();
     const startModel = await prepareModel(config); // every await of the model start, the key read after every prompt
+    // SEC-16a: the block read again after every prompt and await, so one switched on meanwhile refuses here; from the run's
+    // start below, the settings listener (stopCloudRuns) aborts it instead. indexSnapshot checks again.
+    const policy = policyFor({ ...config, blockCloud: cloudBlocked() }, visibility, accepted);
+    gate(policy);
     if (indexingPct() !== undefined) throw running(); // nothing awaits between these checks and the set
     startModel(true); // R1: refused (ask_running) before any progress shows, else reserves the run and configures llm.ts
     started = true;
     setIndexing(0);
     void refreshStatus();
     refreshRisk();
-    const salt = await getOrCreateSalt(context.secrets);
-    mkdirSync(context.globalStorageUri.fsPath, { recursive: true });
-    const wasm = { runtimeWasm: join(context.extensionPath, 'dist', 'web-tree-sitter.wasm'), grammarDir: join(context.extensionPath, 'grammars') };
+    // Registered at once, so deactivate() or the block aborts the run, and waits for it, from the salt read on (A8).
     const abort = new AbortController();
-    // SEC-16c (CHA-82 D2-A): an accepted notice is recorded on the snapshot row before the first embedding call.
-    const req = { repo: repo.root, sha, visibility, dbFile: repo.dbFile, config, salt, wasm, ...(notice && { noticeAt: acceptedAt }) };
-    // After startModel(true), so no prompt sits inside the notification. The title is the short SHA only, never repository text.
-    const indexing = Promise.resolve(vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `CHA: Indexing ${sha.slice(0, 7)}`, cancellable: true },
-      async (progress, token) => {
-        const stop = token.onCancellationRequested(() => abort.abort()); // 04 section 3.13.2: the token drives an AbortController
-        let shown = 0;
-        try {
-          return await indexSnapshot(req, policy, (stage, pct) => {
-            setIndexing(pct);
-            void refreshStatus();
-            progress.report({ message: progressMessage(stage, pct), increment: pct - shown });
-            shown = pct;
-          }, abort.signal);
-        } finally {
-          stop.dispose();
-        }
-      }));
+    const indexing = (async () => {
+      const salt = await getOrCreateSalt(context.secrets);
+      if (abort.signal.aborted) throw new ChaError('cancelled', 'cancelled', 'Indexing was cancelled.'); // no notification, no git
+      mkdirSync(context.globalStorageUri.fsPath, { recursive: true });
+      const wasm = { runtimeWasm: join(context.extensionPath, 'dist', 'web-tree-sitter.wasm'), grammarDir: join(context.extensionPath, 'grammars') };
+      // SEC-16c (CHA-82 D2-A): an accepted notice is recorded on the snapshot row before the first embedding call.
+      const req = { repo: repo.root, sha, visibility, dbFile: repo.dbFile, config, salt, wasm, expectDb: hadDb, ...(notice && { noticeAt: acceptedAt }) };
+      // After startModel(true), so no prompt sits inside the notification. The title is the short SHA only, never repository text.
+      return vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `CHA: Indexing ${sha.slice(0, 7)}`, cancellable: true },
+        async (progress, token) => {
+          const stop = token.onCancellationRequested(() => abort.abort()); // 04 section 3.13.2: the token drives an AbortController
+          let shown = 0;
+          try {
+            return await indexSnapshot(req, policy, (stage, pct) => {
+              setIndexing(pct);
+              void refreshStatus();
+              progress.report({ message: progressMessage(stage, pct), increment: pct - shown });
+              shown = pct;
+            }, abort.signal);
+          } finally {
+            stop.dispose();
+          }
+        });
+    })();
     indexRun = { abort, done: indexing.then(() => undefined, () => undefined) };
     const snapshot = await indexing;
     log(`event=index snapshot=${snapshot.id} status=${snapshot.status} sha=${sha.slice(0, 7)}`);
@@ -163,9 +174,9 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
  * detail; nothing is deleted unless it is confirmed. Refused while this window indexes or an Ask holds the database open,
  * the only commands that keep it open across an await (E6); checked again after the modal, and nothing awaits between that
  * check and the delete. The key and the author-hash salt stay (E11). Returns the removed paths (tests).
- * ponytail: another window or a CLI holding the file is not detected (04 section 11): on Windows the delete fails with
- * purge_incomplete (run it again). A writer blocks purgePlan's read-only open (up to the 5 s busy timeout) only in a file
- * still in rollback-journal mode; a WAL file's writer blocks no reader (store.ts open).
+ * An index in another window or a CLI holds <db>.lock, so purgePlan and purge refuse it too (index_running; store.ts).
+ * ponytail: another window's open Ask takes no lock and is not detected (04 section 11): on Windows the delete fails with
+ * purge_incomplete (run it again).
  */
 async function purgeIndex(context: vscode.ExtensionContext): Promise<string[] | undefined> {
   try {
@@ -268,6 +279,24 @@ async function clearApiKey(secrets: vscode.SecretStorage): Promise<void> {
   void vscode.window.showInformationMessage('Gemini API key cleared.');
 }
 
+const BLOCKED_RUN = 'Cloud providers are now blocked for this workspace (cha.blockCloudProviders): CHA stopped its running Index or Ask '
+  + 'and sends nothing more. A request already sent cannot be recalled.';
+
+/**
+ * SEC-16a on running commands: the block switched on while this window indexes or asks aborts both, so no further embedding
+ * batch or model request is sent, and says why (a warning, and the Ask's error in the view). The index ends failed (cancelled)
+ * and resumes on a re-run once the block is off (FR-08).
+ * ponytail: a request already sent cannot be recalled; the abort only stops waiting for its answer.
+ */
+function stopCloudRuns(): void {
+  const index = indexRun !== undefined && !indexRun.abort.signal.aborted;
+  indexRun?.abort.abort();
+  const ask = abortAsk(BLOCKED_RUN);
+  if (!index && !ask) return;
+  log(`event=block action=abort index=${index} ask=${ask}`);
+  void vscode.window.showWarningMessage(BLOCKED_RUN);
+}
+
 /** Registers only; opens no database and loads no grammar or secret scanner (NFR-16). */
 export function activate(context: vscode.ExtensionContext): TestApi | undefined {
   initHost(context);
@@ -290,6 +319,7 @@ export function activate(context: vscode.ExtensionContext): TestApi | undefined 
     vscode.window.registerTreeDataProvider('cha.questions', emptyTree),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('cha')) return;
+      if (cloudBlocked()) stopCloudRuns();
       void refreshStatus();
       refreshRisk();
     }),
@@ -316,7 +346,10 @@ export function activate(context: vscode.ExtensionContext): TestApi | undefined 
   setTimeout(() => void refreshStatus(), 0);
   // Test accessor: only in Test mode, so the shipped extension exposes nothing extra (04 section 3.13.1).
   return context.extensionMode === vscode.ExtensionMode.Test
-    ? { globalStorageUri: context.globalStorageUri, logUri: context.logUri, askView: askViewApi, risk: riskViewApi, status, refreshStatus, secrets: context.secrets }
+    ? {
+      globalStorageUri: context.globalStorageUri, logUri: context.logUri, askView: askViewApi, risk: riskViewApi, status, refreshStatus,
+      secrets: context.secrets, workspaceState: context.workspaceState,
+    }
     : undefined;
 }
 

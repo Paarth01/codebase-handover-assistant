@@ -339,7 +339,7 @@ export async function mine(ctx: MineContext): Promise<void> {
   const history = await mineHistory(log, ctx.salt, ctx.config.botPatterns, ctx.signal);
   const kept = keptFiles(db, snapshot.id).map((f) => f.path);
   const keep = new Set(kept);
-  await replaceAuthorship(db, snapshot.id, history.authors, history.rows.filter((r) => keep.has(r.path)));
+  await replaceAuthorship(db, snapshot.id, history.authors, history.rows.filter((r) => keep.has(r.path)), ctx.signal);
   // FR-16 input: the commit that started the most kept files' lineages (a renamed file counts for its creation), the
   // first on a tie in path order; analysis.ts warns when it is more than half the kept files.
   const added = new Map<string, number>();

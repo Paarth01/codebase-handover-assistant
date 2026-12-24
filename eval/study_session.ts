@@ -7,8 +7,8 @@ import { basename, dirname, resolve } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import { ChaError, exitCode } from '../src/core/config';
 import {
-  append, blockOf, blockPath, DEFAULTS, errorLine, loadProtocol, openQuestion, participantArg, plain, positionArg, readRecords, setFile,
-  sha256, stamp, studyArgs, TOOLS_COMMIT, type StudyRecord,
+  append, blockOf, blockPath, DEFAULTS, dropUnfinishedLine, errorLine, loadProtocol, openQuestion, participantArg, plain, positionArg,
+  readRecords, setFile, sha256, stamp, studyArgs, TOOLS_COMMIT, type StudyRecord,
 } from './study_protocol';
 
 export interface PeerQuestion { id: string; type: string; question: string }
@@ -240,6 +240,7 @@ async function run(args: string[], env: NodeJS.ProcessEnv, io: Io): Promise<numb
   const write = (record: object) => append(file, record);
   let start = 0;
   if (v.resume) {
+    dropUnfinishedLine(file); // readRecords ignored that fragment; the first recovery write must not join it
     const open = openQuestion(records);
     const shown = records.filter((r) => r.type === 'display');
     if (open !== null) {

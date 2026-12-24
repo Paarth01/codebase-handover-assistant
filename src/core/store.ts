@@ -1,5 +1,5 @@
 import * as sqlite from 'node:sqlite';
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { ChaError, prefixVersion, type Config } from './config';
@@ -476,10 +476,79 @@ const PACK_FILE = /^[A-Za-z0-9._-]+-v[0-9]+\.md$/;
  * regular file that opens read-only with user_version 1 and a repos table, the pack folder (if any) is a real folder (not
  * a link) holding only regular files named <name>-v<n>.md, and each journal path is a regular file. A hot journal is
  * rolled back first; any other SQLite error (a writer holding the file past the busy timeout) is rethrown as it is.
- * ponytail: a writer blocks the check only in a file still in rollback-journal mode (indexed before WAL); a WAL file's writer
- * never blocks a reader, so its -wal and -shm are listed and, on Windows, their delete fails with purge_incomplete.
+ * The check holds <db>.lock (lockDatabase), so a running index in any process is index_running before anything is read; a WAL
+ * file's writer never blocks a reader, so the lock is what holds an index off.
+ * ponytail: another process's open read (an Ask) takes no lock; on Windows the delete then fails with purge_incomplete.
  */
 export function purgePlan(dbFile: string): string[] {
+  return locked(dbFile, () => purgePaths(dbFile));
+}
+
+/**
+ * <db>.lock (04 section 4.5): indexSnapshot and purge hold it for their whole run, so neither starts while the other runs in
+ * any process (a CLI, another window, this one). It holds the holder's process id; a lock whose process has ended, or that
+ * holds no id, is stale and is taken over. A live holder, or one that took over the same stale lock first, is
+ * conflict/index_running. Returns the release.
+ * ponytail: a process id the OS has reused keeps a stale lock live (delete the file by hand), and two processes taking over
+ * one stale lock, or one read between its creation and its id, can both go ahead; an OS file lock is the upgrade path.
+ */
+export function lockDatabase(dbFile: string): () => void {
+  const lock = `${dbFile}.lock`;
+  const remove = () => {
+    try {
+      unlinkSync(lock);
+    } catch {
+      // gone already; a lock left behind goes stale when this process ends
+    }
+  };
+  for (let retry = false; ; retry = true) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      return remove;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      if (retry) { // another process took over the same stale lock first
+        throw new ChaError('conflict', 'index_running', `Another CHA process is indexing or purging ${dbFile}: wait for it to end, then try again.`);
+      }
+    }
+    const holder = lockHolder(lock);
+    if (holder !== undefined) {
+      throw new ChaError('conflict', 'index_running', `CHA process ${holder} is indexing or purging ${dbFile}: wait for it to end, then try again.`);
+    }
+    remove(); // stale: its process has ended
+  }
+}
+
+/** The live process that holds `lock`, or undefined when there is none or it has ended (a stale lock). */
+function lockHolder(lock: string): number | undefined {
+  let pid: number;
+  try {
+    pid = Number(readFileSync(lock, 'utf8'));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined; // released meanwhile
+    throw e;
+  }
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  try {
+    process.kill(pid, 0); // signal 0 sends nothing: it only checks that the process exists
+    return pid;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM' ? pid : undefined; // EPERM: alive, but another user's
+  }
+}
+
+/** Runs fn holding <db>.lock. A missing folder holds no database (purgePaths is not_indexed), so there is nothing to lock. */
+function locked<T>(dbFile: string, fn: () => T): T {
+  if (!existsSync(dirname(dbFile))) return fn();
+  const release = lockDatabase(dbFile);
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
+
+function purgePaths(dbFile: string): string[] {
   const stat = (p: string) => lstatSync(p, { throwIfNoEntry: false });
   const refuse = (why: string) => new ChaError('invalid', 'not_cha_database', `${dbFile}: ${why}; nothing was deleted.`);
   const st = stat(dbFile);
@@ -538,18 +607,23 @@ export function purgePlan(dbFile: string): string[] {
 export const PROVIDER_COPIES_NOTICE = 'Copies of redacted code excerpts and questions already sent to the Gemini API are outside '
   + "CHA's control and were not deleted. Provider data terms: https://aistudio.google.com/docs/terms";
 
-/** Deletes purgePlan(dbFile) in its order and returns it. A failed delete is purge_incomplete, listing what remains. */
+/**
+ * Deletes purgePlan(dbFile) in its order and returns it, holding <db>.lock from the check to the last delete, so no index
+ * starts in between. A failed delete is purge_incomplete, listing what remains.
+ */
 export function purge(dbFile: string): string[] {
-  const plan = purgePlan(dbFile);
-  for (const [i, p] of plan.entries()) {
-    try {
-      rmSync(p, { recursive: p.endsWith('.packs'), force: true });
-    } catch (e) {
-      throw new ChaError('conflict', 'purge_incomplete', `Could not delete ${p} (${e instanceof Error ? e.message : String(e)}). `
-        + `Still present: ${plan.slice(i).join(', ')}. Run cha purge again.`);
+  return locked(dbFile, () => {
+    const paths = purgePaths(dbFile);
+    for (const [i, p] of paths.entries()) {
+      try {
+        rmSync(p, { recursive: p.endsWith('.packs'), force: true });
+      } catch (e) {
+        throw new ChaError('conflict', 'purge_incomplete', `Could not delete ${p} (${e instanceof Error ? e.message : String(e)}). `
+          + `Still present: ${paths.slice(i).join(', ')}. Run cha purge again.`);
+      }
     }
-  }
-  return plan;
+    return paths;
+  });
 }
 
 /** `tokens` is the identifier sub-token column of chunks_fts (04 section 3.4.4); it is not stored in `chunks`. */
@@ -693,8 +767,10 @@ export interface AuthorshipRow {
  * snapshot, and the re-run deletes and rewrites again (FR-08). Pass authors in history order, oldest first, so lower author
  * IDs mean "first seen" (3.6.2). Each authorship row must name a `files` path and an author in `authors`. `files.revisions`
  * becomes the file's non-bot commits: each commit has one author, so that is the sum of non-bot authors' changes.
+ * Cancel (`signal`) is checked after each yield, before the next transaction (CHA-83).
  */
-export async function replaceAuthorship(db: Database, snapshotId: number, authors: AuthorRow[], rows: AuthorshipRow[]): Promise<void> {
+export async function replaceAuthorship(db: Database, snapshotId: number, authors: AuthorRow[], rows: AuthorshipRow[],
+  signal?: AbortSignal): Promise<void> {
   tx(db, () => {
     db.prepare('DELETE FROM file_authorship WHERE repo_id = ?').run(snapshotId);
     db.prepare('DELETE FROM authors WHERE repo_id = ?').run(snapshotId);
@@ -708,6 +784,7 @@ export async function replaceAuthorship(db: Database, snapshotId: number, author
                             WHERE f.repo_id = ? AND f.path = ? AND a.email_hash = ?`);
   for (let i = 0; i < rows.length; i += 500) {
     await yieldToLoop();
+    if (signal?.aborted) throw new ChaError('cancelled', 'cancelled', 'Indexing was cancelled; a re-run resumes.');
     tx(db, () => {
       for (const r of rows.slice(i, i + 500)) {
         const { changes } = share.run(r.created_file, r.changes, r.others_changes, r.lines_added, r.lines_deleted, r.last_change_at,

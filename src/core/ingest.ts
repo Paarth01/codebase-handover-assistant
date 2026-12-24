@@ -2,7 +2,8 @@
 // and identifier tokens for full-text search (FR-06). Content comes from the git object store, never the work tree.
 // The embedding stage, the only one that sends anything off the machine, is embed.ts. indexSnapshot runs every stage
 // in order for both front ends (FR-50).
-import { join, posix, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join, posix } from 'node:path';
 import { setImmediate as yieldToLoop, setTimeout as nextTurn } from 'node:timers/promises';
 import { Language, Parser, Query, type Node, type Tree } from 'web-tree-sitter';
 import { analyse } from './analysis';
@@ -12,7 +13,7 @@ import { blobReader, commitTimeMs, lsTree, repoRoot, resolveCommit, type TreeEnt
 import { mine } from './gitmine';
 import { gate, redact, type Policy } from './redact';
 import {
-  acceptNotice, assertFtsInSync, getSnapshot, insertChunks, insertFiles, open, setStats, setStatus, upsertSnapshot, type ChunkRow, type Database,
+  acceptNotice, assertFtsInSync, getSnapshot, insertChunks, insertFiles, lockDatabase, open, setStats, setStatus, upsertSnapshot, type ChunkRow, type Database,
   type FileRow, type RepoRow, type SkipReason, type Visibility,
 } from './store';
 
@@ -449,6 +450,8 @@ export interface IndexRequest {
   salt: string; // the author e-mail HMAC key (SEC-13): CHA_SALT in the CLI, SecretStorage in the extension
   wasm: WasmPaths;
   noticeAt?: number; // SEC-16c: when the extension's egress notice was accepted, recorded before any model call (CHA-82 D2-A)
+  // Whether dbFile existed when the extension read its visibility and notice, before the lock; the CLI leaves it unset.
+  expectDb?: boolean;
 }
 
 export interface IndexContext {
@@ -510,6 +513,7 @@ async function runStages(ctx: IndexContext, onProgress?: IndexProgress): Promise
       setStats(ctx.db, ctx.snapshot.id, ctx.stats, ctx.warnings);
     }
     report(STAGES[STAGES.length - 1]![0], 100);
+    if (ctx.signal?.aborted) throw cancelled(); // a Cancel at the last report: not ready, the vectors stay for the re-run
     setStatus(ctx.db, ctx.snapshot.id, 'ready');
   } catch (e) {
     setStatus(ctx.db, ctx.snapshot.id, 'failed', e instanceof ChaError ? e.code : 'internal_error');
@@ -517,14 +521,11 @@ async function runStages(ctx: IndexContext, onProgress?: IndexProgress): Promise
   }
 }
 
-// ponytail: one run per resolved database path in this process; another process, or another spelling of the path (case on
-// Windows), is held off only by SQLite's busy timeout (04 section 11).
-const running = new Set<string>();
-
 /**
  * One index (04 section 3.4.1): the SHA and visibility, then the gate, before any git call, file or row; then the commit
- * check, the database file, the snapshot row and the stages. A ready snapshot is returned unchanged. The front end has
- * configured llm.ts; the gate runs again before every embedding batch.
+ * check, <db>.lock for the whole run (store.lockDatabase: index_running while any process, this one included, indexes or
+ * purges the file), the database file, the snapshot row and the stages. A ready snapshot is returned unchanged. The front
+ * end has configured llm.ts; the gate runs again before every embedding batch.
  */
 export async function indexSnapshot(req: IndexRequest, policy: Policy, onProgress?: IndexProgress, signal?: AbortSignal): Promise<RepoRow> {
   if (!isFullSha(req.sha)) {
@@ -539,10 +540,12 @@ export async function indexSnapshot(req: IndexRequest, policy: Policy, onProgres
   if ((await resolveCommit(root, req.sha)) !== req.sha) throw new ChaError('invalid', 'sha_not_found', `${req.sha} is not a commit in ${root}.`);
   const commitTime = await commitTimeMs(root, req.sha);
   if (signal?.aborted) throw cancelled(); // a Cancel during the git checks: no file and no row
-  const key = resolve(req.dbFile);
-  if (running.has(key)) throw new ChaError('conflict', 'index_running', 'This repository is being indexed already: wait for that run to end.');
-  running.add(key);
+  const release = lockDatabase(req.dbFile);
   try {
+    // A purge or an index in another process between the caller's read and the lock: no stale visibility or lost notice.
+    if (req.expectDb !== undefined && existsSync(req.dbFile) !== req.expectDb) {
+      throw new ChaError('conflict', 'index_changed', 'The index was purged or created while Index started: run Index again.');
+    }
     const db = open(req.dbFile, { create: true });
     try {
       const { config } = req;
@@ -561,6 +564,6 @@ export async function indexSnapshot(req: IndexRequest, policy: Policy, onProgres
       db.close();
     }
   } finally {
-    running.delete(key);
+    release();
   }
 }

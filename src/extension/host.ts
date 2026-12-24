@@ -162,9 +162,8 @@ export async function modelMode(): Promise<{ mode: LlmMode; dir: string }> {
 /**
  * SEC-16c (04 section 3.13.7): the modal before a repository's first cloud call. It names the provider, what is sent and the
  * data terms (the button opens them and asks again). Returns whether calls may go ahead; the caller records an acceptance.
- * Replay sends nothing, so callers do not ask then.
- * ponytail: each command reads its settings once at its start, so a block switched on while this modal (or the visibility
- * pick) is open applies from the next command; re-reading cloudBlocked() after each prompt is the upgrade path.
+ * Replay sends nothing, so callers do not ask then. Callers read cloudBlocked() again after it (SEC-16a), so a block switched
+ * on while it is open refuses; one switched on later aborts the running command (extension.ts stopCloudRuns).
  */
 export async function acceptEgress(config: Config, root: string): Promise<boolean> {
   const { egressNotice, GEMINI_TERMS } = await import('../core/redact.js');

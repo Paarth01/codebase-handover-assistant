@@ -174,6 +174,9 @@ export function studySheet(protocol: Protocol, data: string, participants: strin
         throw new ChaError('invalid', 'block_open', `${file}: a question was shown but never answered: run study_session.js run --resume, or record a deviation.`);
       }
       const qs = questionSet(block.set);
+      if (records.find((r) => r.type === 'block_start')?.questions_sha256 !== qs.sha256) { // the key names the revision shown
+        throw new ChaError('invalid', 'bad_session_file', `${file}: its block_start records another questions_sha256 than protocol.json's set ${block.set}: its answers were shown from another revision of the set.`);
+      }
       let code: string;
       do {
         code = Array.from({ length: 3 }, () => String.fromCharCode(65 + randomInt(26))).join('');
@@ -393,11 +396,11 @@ export function analyse(o: AnalyseInput): StudyResults {
     if (!files.has(file)) files.set(file, read());
     return files.get(file) as T;
   };
-  /** LN messages (turns not refused as too long) and pastes per question (05:823, 05:693). */
+  /** LN messages (turns not refused as too long or as queued past their question's end) and pastes per question (05:823, 05:693). */
   const chatCounts = (p: string, k: number) => once(blockPath(o.data, p, k, '.chat.jsonl'), () => {
     const counts = new Map<string, { messages: number; pastes: number }>();
     for (const t of readRecords(blockPath(o.data, p, k, '.chat.jsonl'))) {
-      if (t.type !== 'turn' || t.error === 'too_long' || typeof t.question_id !== 'string') continue;
+      if (t.type !== 'turn' || t.error === 'too_long' || t.error === 'question_ended' || typeof t.question_id !== 'string') continue;
       const c = counts.get(t.question_id) ?? { messages: 0, pastes: 0 };
       counts.set(t.question_id, { messages: c.messages + 1, pastes: c.pastes + (t.paste === true ? 1 : 0) });
     }

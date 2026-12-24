@@ -3,7 +3,7 @@
 // study_analysis.ts each bundle this module, and an entry-point check inlined into a bundle would be true in all three.
 // Node standard library and config.ts only, so the timer and the chat never load node:sqlite.
 import { createHash } from 'node:crypto';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, truncateSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 import { ChaError } from '../src/core/config';
@@ -164,6 +164,21 @@ export function readRecords(file: string): StudyRecord[] {
     }
     return r as StudyRecord;
   });
+}
+
+/**
+ * Before a restarted tool appends to its own session file: cuts off an unterminated last line (a record cut short by a
+ * crash), keeping every complete record, so the next record starts a line of its own and never makes it malformed.
+ */
+export function dropUnfinishedLine(file: string): void {
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(file);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw e;
+  }
+  if (bytes.length > 0 && bytes.at(-1) !== 0x0a) truncateSync(file, bytes.lastIndexOf(0x0a) + 1);
 }
 
 /** The question on screen: the last display with no later answer for it, else null. */

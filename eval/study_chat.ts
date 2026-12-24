@@ -11,8 +11,8 @@ import { ChaError, exitCode, llmModeFromEnv, parseConfig, type Config } from '..
 import { configure, generateJson } from '../src/core/llm';
 import { egressNotice, gate, GEMINI_TERMS, outbound, policyFor, type Policy } from '../src/core/redact';
 import {
-  append, blockOf, blockPath, DEFAULTS, errorLine, loadProtocol, openQuestion, participantArg, plain, positionArg, readRecords, stamp,
-  studyArgs, TOOLS_COMMIT,
+  append, blockOf, blockPath, DEFAULTS, dropUnfinishedLine, errorLine, loadProtocol, openQuestion, participantArg, plain, positionArg,
+  readRecords, stamp, studyArgs, TOOLS_COMMIT,
 } from './study_protocol';
 
 /** 05:698, verbatim. */
@@ -97,6 +97,7 @@ export const TEXT = {
   unavailable: (code: string) => `The assistant is unavailable right now (${code}). Please tell the facilitator.`,
   tooLong: (max: number) => `This message is too long to send (over ${max} characters). Please shorten it.`,
   dropped: '(The oldest messages for this question no longer fit and are not sent.)',
+  questionEnded: '(This message was typed for a question that has ended, so it was not sent.)',
   interrupted: '(The message you were typing was discarded and not sent. To end the chat, please ask the facilitator.)',
   replay: (mode: string) => `study_chat: CHA_LLM_MODE=${mode} (test mode, no model calls)`,
 };
@@ -129,7 +130,9 @@ function start(argv: string[], env: NodeJS.ProcessEnv): Session & { mode: string
   const data = resolve(v.data ?? DEFAULTS.data);
   const chatFile = blockPath(data, block.participant, block.position, '.chat.jsonl');
   mkdirSync(dirname(chatFile), { recursive: true });
-  // Append-only: a restart appends a second chat_start (a deviation the facilitator logs), never refuses.
+  // Append-only: a restart appends a second chat_start (a deviation the facilitator logs), never refuses; a record cut short
+  // by a crash is cut off first, so chat_start never joins it.
+  dropUnfinishedLine(chatFile);
   append(chatFile, { type: 'chat_start', ...stamp(), participant: block.participant, position: block.position, condition: 'LN',
     provider: config.provider, model: config.generationModel, mode, tools: TOOLS_COMMIT });
   return { config, policy, timerFile: blockPath(data, block.participant, block.position), chatFile, mode };
@@ -146,7 +149,10 @@ function chat(s: Session, io: Io, gapMs: number): Promise<number> {
   let question: string | null | undefined;
   let n = 0;
 
-  async function turn(message: string): Promise<void> {
+  const openNow = () => openQuestion(readRecords(s.timerFile));
+
+  /** One message, bound to `asked`, the question open when it was accepted (or the error reading it then). */
+  async function turn(message: string, asked: string | null | Error): Promise<void> {
     const record = {
       type: 'turn', ...stamp(), question_id: null as string | null, n: 0, lines: message.split('\n').length, chars: message.length,
       paste: isPaste(message), sent: null as string | null, redactions: {} as Record<string, number>, reply: null as string | null,
@@ -154,28 +160,38 @@ function chat(s: Session, io: Io, gapMs: number): Promise<number> {
       attempts: null as number | null, latency_ms: null as number | null, dropped_turns: 0,
     };
     try {
-      const open = openQuestion(readRecords(s.timerFile));
-      if (open !== question) { // 05:696: a new history at each question
-        if (history.length > 0) out.write(`${TEXT.newQuestion}\n`);
-        [history, n, question] = [[], 0, open];
-      }
-      record.question_id = open;
-      record.n = ++n;
-      const max = s.config.maxInputTokens * CHARS_PER_TOKEN; // Q-S8: CHA's own budget (NFR-03)
-      const turns = (): Turn[] => [...history, { message, reply: null }];
-      if (chatPrompt([{ message, reply: null }]).length > max) {
-        record.error = 'too_long';
-        out.write(`${TEXT.tooLong(max)}\n`);
+      if (asked instanceof Error) throw asked;
+      record.question_id = asked;
+      if (openNow() !== asked) { // its question ended while it waited: never sent, logged or kept under the next one
+        record.error = 'question_ended';
+        out.write(`${TEXT.questionEnded}\n`);
         return;
       }
-      // The question's oldest turns leave once the prompt is over budget, or one long exchange would block every later message.
-      while (chatPrompt(turns()).length > max) {
-        history.shift();
-        record.dropped_turns++;
+      if (asked !== question) { // 05:696: a new history at each question
+        if (history.length > 0) out.write(`${TEXT.newQuestion}\n`);
+        [history, n, question] = [[], 0, asked];
       }
-      if (record.dropped_turns > 0) out.write(`${TEXT.dropped}\n`);
-      const text = chatPrompt(turns());
-      const { texts: [sent], counts } = await outbound([text], s.policy);
+      record.n = ++n;
+      const max = s.config.maxInputTokens * CHARS_PER_TOKEN; // Q-S8: CHA's own budget (NFR-03)
+      // On the redacted prompt as sent: a placeholder can be longer than what it replaces. The question's oldest turns leave
+      // once it is over budget, or one long exchange would block every later message; a message over it alone is refused and
+      // the history kept. ponytail: one redaction pass of the whole prompt per dropped turn (usually one); redact each turn
+      // once and join the results if a pilot shows long questions slowing the chat.
+      const redacted = (drop: number) => outbound([chatPrompt([...history.slice(drop), { message, reply: null }])], s.policy);
+      let drop = 0;
+      let r = await redacted(0);
+      while (r.texts[0]!.length > max) {
+        if (drop === history.length) {
+          record.error = 'too_long';
+          out.write(`${TEXT.tooLong(max)}\n`);
+          return;
+        }
+        r = await redacted(++drop);
+      }
+      history.splice(0, drop);
+      record.dropped_turns = drop;
+      if (drop > 0) out.write(`${TEXT.dropped}\n`);
+      const { texts: [sent], counts } = r;
       [record.sent, record.redactions] = [sent!, counts]; // SEC-10: logged whether or not the call succeeds
       const t0 = performance.now();
       try {
@@ -203,7 +219,9 @@ function chat(s: Session, io: Io, gapMs: number): Promise<number> {
   return new Promise((done) => {
     let chain = Promise.resolve();
     const messages = collector((m) => {
-      chain = chain.then(() => turn(m)).catch((e: unknown) => { out.write(`${errorLine('study_chat', e)}\n`); }).then(prompt);
+      let asked: string | null | Error; // read on acceptance, not when the turn comes: the timer may move on meanwhile
+      try { asked = openNow(); } catch (e) { asked = e as Error; }
+      chain = chain.then(() => turn(m, asked)).catch((e: unknown) => { out.write(`${errorLine('study_chat', e)}\n`); }).then(prompt);
     }, gapMs);
     rl.on('line', (l) => {
       if (l.trim() === END_COMMAND) {

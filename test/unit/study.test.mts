@@ -226,6 +226,31 @@ describe('TC-132: eval/study_chat.ts, the LN condition (FR-36, NFR-06, SEC-03, S
       ['B-1', 1, false, 1, 2], ['B-1', 2, false, 1, 2], ['B-2', 1, false, 1, 2]]);
   });
 
+  it('05:696: a message belongs to the question open when it was accepted; one still queued when that question ends is never sent', async () => {
+    const prompts: string[] = [];
+    live({ onCall: (x) => prompts.push(x.texts[0]!) });
+    const fake = globalThis.fetch;
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let requests = 0;
+    vi.stubGlobal('fetch', async (...a: Parameters<typeof fetch>) => { requests++; await held; return fake(...a); });
+    const c = start({ GEMINI_API_KEY: fakeKey() });
+    c.input.write('m1\n\n');
+    await vi.waitFor(() => expect(requests).toBe(1), { timeout: 10_000 });
+    c.input.write('m2\n\n'); // accepted while m1's reply is awaited, with B-1 open
+    await new Promise((r) => setTimeout(r, 50));
+    appendFileSync(timerFile(), jsonl([{ type: 'answer', question_id: 'B-1' }, display('B-2')]));
+    release();
+    await vi.waitFor(() => expect(turns()).toHaveLength(2), { timeout: 10_000 });
+    await c.say('m3');
+    c.input.end();
+    expect(await c.done).toBe(0);
+    expect(prompts).toEqual(['Participant: m1', 'Participant: m3']);
+    expect(turns().map((t) => [t.question_id, t.n, t.error, t.sent])).toEqual([
+      ['B-1', 1, null, 'Participant: m1'], ['B-1', 0, 'question_ended', null], ['B-2', 1, null, 'Participant: m3']]);
+    expect(c.out.text.split(chat.TEXT.questionEnded)).toHaveLength(2);
+  });
+
   it('SEC-05 (Q-S1): the reply is printed as plain text, control characters removed but tab and newline, Markdown and HTML literal', async () => {
     const reply = 'A\u001b[31mred\u009b2J\rB\u0007\tTab\nLine ![x](https://example.invalid/?d=1) <script>x</script>';
     live({ generate: () => JSON.stringify({ reply }) });
@@ -341,6 +366,36 @@ describe('TC-132: eval/study_chat.ts, the LN condition (FR-36, NFR-06, SEC-03, S
     expect(c.out.text).toContain(chat.TEXT.tooLong(4000));
     expect(calls).toEqual([]);
     expect(turns()[0]).toMatchObject({ error: 'too_long', sent: null, paste: true, chars: 4001 });
+  });
+
+  it('NFR-03 parity: the budget holds for the redacted prompt as sent (a placeholder can be longer than what it replaces)', async () => {
+    const prompts: string[] = [];
+    live({ onCall: (x) => prompts.push(x.texts[0]!) });
+    const c = start({ GEMINI_API_KEY: fakeKey() }, { settingsFile: settings({ 'cha.maxInputTokens': 1000 }) });
+    const mails = (n: number) => Array(n).fill('a@b.io').join(' '); // 6 characters each, 16 as [REDACTED:email]
+    const b = 'b'.repeat(1500);
+    await c.say(mails(150)); // 1,049 characters, 2,549 redacted: fits alone
+    await c.say(b); // with a's turn 2,590 characters before redaction but 4,090 after: a's turn is dropped
+    await c.say(mails(300)); // 2,099 characters, 5,099 redacted: over the budget on its own; the history stays
+    await c.say('d');
+    c.input.end();
+    expect(await c.done).toBe(0);
+    expect(prompts).toEqual([`Participant: ${Array(150).fill('[REDACTED:email]').join(' ')}`, `Participant: ${b}`,
+      `Participant: ${b}\nAssistant: ok\nParticipant: d`]);
+    expect(turns().map((t) => [t.error, t.dropped_turns, t.sent === null])).toEqual([[null, 0, false], [null, 1, false], ['too_long', 0, true], [null, 0, false]]);
+    expect(c.out.text).toContain(chat.TEXT.tooLong(4000));
+  });
+
+  it('a restart cuts off an unfinished last line of the chat file (a record cut short by a crash) before chat_start; complete records stay', async () => {
+    live();
+    const before = jsonl([{ type: 'chat_start' }, { type: 'turn', question_id: 'B-1', error: null }]);
+    writeFileSync(chatFile(), `${before}{"type":"tu`);
+    const c = start({ GEMINI_API_KEY: fakeKey() });
+    c.input.write('m1\n\n');
+    c.input.end();
+    expect(await c.done).toBe(0);
+    expect(readFileSync(chatFile(), 'utf8').startsWith(`${before}{"type":"chat_start",`)).toBe(true);
+    expect(readRecords(chatFile()).map((r) => r.type)).toEqual(['chat_start', 'turn', 'chat_start', 'turn', 'chat_end']);
   });
 
   it('a provider error shows only its code; the record keeps the redacted text sent (SEC-10); the next message is answered', async () => {
@@ -624,6 +679,19 @@ describe('the session timer, eval/study_session.ts (05 sections 5.3, 5.6, 5.7)',
     expect(done.out.text).toContain('file_exists');
   });
 
+  it('--resume first cuts off an unfinished last line (a record cut short by a crash), keeping every complete record', async () => {
+    const file = blockPath(data, 'S03', 1);
+    mkdirSync(join(data, 'S03'));
+    const complete = jsonl([{ type: 'block_start', participant: 'S03' }, { type: 'display', question_id: 'B-1', index: 1, at: 'x', at_ms: 1 }]);
+    writeFileSync(file, `${complete}{"type":"answer","question_id":"B-`);
+    const t = start(run('S03', 1, ['--resume']));
+    t.input.write('second answer\n-\n5\n');
+    expect(await t.done).toBe(0);
+    expect(readFileSync(file, 'utf8').startsWith(`${complete}{"type":"answer","question_id":"B-1",`)).toBe(true);
+    expect(records().map((r) => [r.type, r.question_id ?? null])).toEqual([['block_start', null], ['display', 'B-1'], ['answer', 'B-1'],
+      ['resume', null], ['display', 'B-2'], ['answer', 'B-2'], ['block_end', null]]);
+  });
+
   it('the input closing mid-question leaves the question open for --resume (exit 1, nothing answered)', async () => {
     const t = start(run('S03', 1));
     await settle();
@@ -846,9 +914,9 @@ function writeDummyStudy(protocol: Protocol, data: string): void {
     }
   }
   const turn = (question_id: string, paste: boolean, error: string | null) =>
-    ({ type: 'turn', question_id, paste, error, sent: error === 'too_long' ? null : 'CHAT-TEXT-SENT', reply: 'CHAT-TEXT-REPLY' });
+    ({ type: 'turn', question_id, paste, error, sent: error === 'too_long' || error === 'question_ended' ? null : 'CHAT-TEXT-SENT', reply: 'CHAT-TEXT-REPLY' });
   writeFileSync(blockPath(data, 'S01', 2, '.chat.jsonl'), jsonl([{ type: 'chat_start' }, turn('B-1', false, null), turn('B-1', true, 'provider_error'),
-    turn('B-1', true, 'too_long'), turn('B-2', false, null), { type: 'chat_end' }]));
+    turn('B-1', true, 'too_long'), turn('B-1', true, 'question_ended'), turn('B-2', false, null), { type: 'chat_end' }]));
   writeFileSync(blockPath(data, 'S01', 3, '.asks.json'), JSON.stringify({ counts: { 'C-1': 2, 'C-2': 1 }, outside: 0 }));
 }
 
@@ -932,6 +1000,18 @@ describe('eval/study_analysis.ts on the dummy study (05 sections 5.10, 6.2-6.6, 
       '--out-key', join(dir, 'k.csv')], inside.stream)).toBe(2);
     expect(inside.text).toContain('eval/study/data');
     expect(existsSync('eval/study/sheet.csv') || existsSync(join(dir, 'k.csv'))).toBe(false);
+  });
+
+  it('sheet refuses a block whose block_start names another questions_sha256 than protocol.json\'s set (another revision): nothing written', async () => {
+    const other = join(dir, 'other-revision');
+    writeDummyStudy(protocol, other);
+    const file = blockPath(other, 'S02', 3);
+    writeFileSync(file, readFileSync(file, 'utf8').replace(protocol.sets[blockOf(protocol, 'S02', 3).set].sha256, 'e'.repeat(64)));
+    const out = sink();
+    expect(await analysis.main(['sheet', '--protocol', protocolFile, '--data', other], out.stream)).toBe(2);
+    expect(out.text).toContain(`bad_session_file: ${file}: `);
+    expect(out.text).toContain('questions_sha256');
+    expect(existsSync(join(other, 'grading'))).toBe(false);
   });
 
   it('the analysis of the dummy study matches the hand calculation', () => {

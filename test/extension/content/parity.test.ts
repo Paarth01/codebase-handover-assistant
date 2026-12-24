@@ -196,4 +196,63 @@ describe('CHA: Purge Index and the FR-50 pairs (CHA-84; SEC-09, UC-10, TC-85, TC
     assert.deepEqual([result, shown.warning, shown.error], [undefined, [], []]); // aborted before its stages: cancelled shows nothing
     assert.equal(api().status.text, `CHA: ready @${exp.cli.content.index.snapshot.sha.slice(0, 7)} · cloud`); // the ready row stays
   });
+
+  it('A8: deactivate() while the run reads its salt aborts it and returns its settling; no notification, the ready row stays', async () => {
+    const secrets = api().secrets;
+    const original = secrets.get.bind(secrets);
+    let release = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    let reached = false;
+    secrets.get = async (key: string) => { // the extension's own SecretStorage object (TestApi.secrets)
+      if (key === SALT_KEY) {
+        reached = true;
+        await gate;
+      }
+      return original(key);
+    };
+    let notifications = 0;
+    const restore = stub('withProgress', (() => { notifications++; return Promise.resolve(undefined); }) as never);
+    let first: ReturnType<typeof withUi<RepoRow | undefined>> | undefined;
+    let settling: Promise<unknown> | undefined;
+    try {
+      first = withUi(undefined, index);
+      for (let i = 0; i < 200 && !reached; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(reached, 'the index never read the salt');
+      settling = deactivate();
+      assert.ok(settling instanceof Promise, 'deactivate() found no run while it read the salt');
+    } finally {
+      release();
+      secrets.get = original;
+      restore();
+    }
+    await settling;
+    const { result, shown } = await first;
+    assert.deepEqual([result, shown.warning, shown.error, notifications], [undefined, [], [], 0]);
+    assert.equal(api().status.text, `CHA: ready @${exp.cli.content.index.snapshot.sha.slice(0, 7)} · cloud`);
+  });
+
+  it('Q11: Purge with the Ask view hidden keeps a marker in workspaceState, so the view\'s next ready (also after a reload) shows the notice', async () => {
+    await viewText();
+    assert.equal(await receive({ type: 'ask', requestId: 'r-parity-hidden', question: exp.questions.answer }), undefined); // binds this database
+    await vscode.commands.executeCommand('workbench.action.closeSidebar');
+    const { result, shown } = await withUi(undefined, purge, 'Purge');
+    assert.equal(result?.at(-1), dbFile, JSON.stringify(shown));
+    assert.equal(api().workspaceState.get('cha.purgedNotice'), true);
+    const text = await viewText();
+    assert.ok(text.includes(PURGED), text);
+    assert.equal(api().workspaceState.get('cha.purgedNotice'), undefined);
+  });
+
+  it('Q11b: with no latest result (as after a window reload), the marker alone makes the next ready show the notice', async () => {
+    await vscode.commands.executeCommand('workbench.action.closeSidebar');
+    const before = logText(api());
+    const asking = receive({ type: 'ask', requestId: 'r-parity-cancelled', question: exp.questions.answer });
+    await receive({ type: 'cancel', requestId: 'r-parity-cancelled' }); // while it runs, so latest is cleared
+    await asking;
+    await logCount(api(), 'event=ask_cancel', before, 1); // the cancel found it running (no answer is bound after the purge)
+    await api().workspaceState.update('cha.purgedNotice', true);
+    const text = await viewText();
+    assert.ok(text.includes(PURGED), text);
+    assert.equal(api().workspaceState.get('cha.purgedNotice'), undefined);
+  });
 });

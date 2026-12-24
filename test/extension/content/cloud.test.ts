@@ -1,5 +1,6 @@
 // CHA-82 in the content workspace, record mode (06 TC-121 (a, b), TC-122, TC-129, TC-109 (c); 04 sections 3.8, 3.13.3,
-// 3.13.7): the block, the egress notice, the key from SecretStorage only, and Cancel or a hidden view during a slow response.
+// 3.13.7): the block (also switched on during a prompt, while the notice is open or a command runs), the egress notice, the key from
+// SecretStorage only, and Cancel or a hidden view during a slow response.
 // The host's fetch is the fake Gemini (design F3, F5: synthetic vectors, scripted answers), so nothing leaves the machine;
 // cassettes go to a temporary folder. One ordered describe: the Index of the first tests is the database the Asks read. Each
 // Ask asks its own question, whose scripted claim names it, so no check reads an answer an earlier test left in the view.
@@ -25,6 +26,8 @@ const KEY = `cha-test-key-${randomUUID()}`; // set through CHA: Set Gemini API K
 const HOST_KEY = `cha-test-key-${randomUUID()}`; // GEMINI_API_KEY in the host's environment, which CHA never reads (#7)
 const SEND = 'Send to Gemini';
 const BLOCKED = 'Cloud providers are blocked for this workspace. No local provider is available in this build (SEC-02 not built).';
+const BLOCKED_RUN = 'Cloud providers are now blocked for this workspace (cha.blockCloudProviders): CHA stopped its running Index or Ask '
+  + 'and sends nothing more. A request already sent cannot be recalled.';
 const DECLINED = 'Data-egress notice not accepted.';
 const NO_KEY = 'No Gemini API key: run "CHA: Set Gemini API Key", or set GEMINI_API_KEY for the CLI.';
 const question = (n: number) => `Where is an owner found by id? case-${n}`;
@@ -101,6 +104,62 @@ describe('Cloud-provider controls in record mode (CHA-82; SEC-16, SEC-17, SEC-18
     await logCount(api(), 'event=notice action=decline', before, 1);
   });
 
+  /**
+   * Runs fn inside withUi with the egress modal answered Send to Gemini only after the block is switched on, as a user may do
+   * while it is open (SEC-16a). Other warnings go to withUi's stub, so its `shown` records them.
+   */
+  async function blockInModal<T>(fn: () => Thenable<T>): Promise<T> {
+    const outer = vscode.window.showWarningMessage as (...a: unknown[]) => Thenable<unknown>;
+    const restore = stub('showWarningMessage', async (message: string, ...rest: unknown[]) => {
+      const [options] = rest;
+      if (typeof options !== 'object' || options === null || !('modal' in options)) return outer(message, ...rest);
+      await update('blockCloudProviders', true);
+      return SEND;
+    });
+    try {
+      return await fn();
+    } finally {
+      restore();
+    }
+  }
+
+  it('#2b TC-121 (a), SEC-16a: the block switched on while the notice is open refuses Index after it: no request, no file', async () => {
+    try {
+      const n = calls().length;
+      const { result, shown } = await withUi('public', () => blockInModal(index));
+      assert.equal(result, undefined);
+      assert.deepEqual([shown.warning, shown.error], [[BLOCKED], []]);
+      assert.equal(calls().length, n);
+      assert.deepEqual(sqliteFiles(), []);
+    } finally {
+      await update('blockCloudProviders', undefined);
+    }
+  });
+
+  it('#2c TC-121 (a), SEC-16a: the block switched on during the visibility pick refuses Index before the notice: no modal, no request, no file', async () => {
+    try {
+      const n = calls().length;
+      const { result, shown } = await withUi('public', async () => {
+        const outer = vscode.window.showQuickPick as (...a: unknown[]) => Thenable<unknown>; // withUi's stub: answers public
+        const restore = stub('showQuickPick', (async (...a: unknown[]) => {
+          await update('blockCloudProviders', true);
+          return outer(...a);
+        }) as never);
+        try {
+          return await index();
+        } finally {
+          restore();
+        }
+      }, SEND);
+      assert.equal(result, undefined);
+      assert.deepEqual([shown.warning, shown.error, shown.modals], [[BLOCKED], [], []]);
+      assert.equal(calls().length, n);
+      assert.deepEqual(sqliteFiles(), []);
+    } finally {
+      await update('blockCloudProviders', undefined);
+    }
+  });
+
   it('#3 TC-121 (b), SEC-16c: the notice names the provider, what is sent and the terms; accepted, Index embeds and remembers it', async () => {
     const before = logText(api());
     const n = calls().length;
@@ -131,6 +190,28 @@ describe('Cloud-provider controls in record mode (CHA-82; SEC-16, SEC-17, SEC-18
     assert.ok(calls().slice(n).some((c) => c.url.includes(':generateContent')));
   });
 
+  it('#4b TC-121 (a), SEC-16a: the block switched on mid-index aborts it: no further embedding request, a warning, failed (cancelled)', async () => {
+    const embeds = (h: FakeGeminiHandle) => h.calls.filter((c) => c.url.includes(':batchEmbedContents')).length;
+    await update('embeddingDimension', 32); // a new snapshot, so this Index embeds again; DD-15 keeps the Asks on the first
+    const slow = fakeGemini({ generate, hold: (url) => url.includes(':batchEmbedContents') });
+    try {
+      const indexing = withUi(undefined, index);
+      await slow.reached();
+      assert.equal(embeds(slow), 1);
+      await update('blockCloudProviders', true);
+      const { result, shown } = await indexing;
+      assert.equal(result, undefined);
+      assert.deepEqual([shown.warning, shown.error], [[BLOCKED_RUN], []]); // the run's own cancelled shows nothing
+      assert.equal(embeds(slow), 1); // the held request only: no batch after the block
+    } finally {
+      slow.restore();
+      await update('blockCloudProviders', undefined);
+      await update('embeddingDimension', undefined);
+    }
+    const row = sql(dbFile, (db) => ({ ...db.prepare('SELECT status, error FROM repos WHERE embed_dim = 32').get() }));
+    assert.deepEqual(row, { status: 'failed', error: 'cancelled' });
+  });
+
   it('#5 TC-121 (a): with cloud providers blocked, Ask shows the block and writes no row; no request', async () => {
     await update('blockCloudProviders', true);
     try {
@@ -139,6 +220,21 @@ describe('Cloud-provider controls in record mode (CHA-82; SEC-16, SEC-17, SEC-18
       assert.ok(text.includes(`Error: ${BLOCKED}`), text);
       assert.deepEqual(shown.modals, []);
       assert.deepEqual([qaRows(), calls().length], [rows, n]);
+    } finally {
+      await update('blockCloudProviders', undefined);
+    }
+  });
+
+  it('#5b TC-121 (a), SEC-16a: the block switched on while an Ask\'s notice is open refuses it: no row, no request, no acceptance', async () => {
+    sql(dbFile, (db) => db.prepare('UPDATE repos SET cloud_notice_at = NULL').run(), true);
+    await view();
+    try {
+      const [rows, n] = [qaRows(), calls().length];
+      await withUi(undefined, () => blockInModal(() => api().askView.receive({ type: 'ask', requestId: `c5b-${randomUUID()}`, question: question(13) })));
+      const { text } = await api().askView.snapshot();
+      // The settings listener stops the Ask while the modal is open (BLOCKED_RUN), or the gate after it refuses (BLOCKED).
+      assert.match(text, /Error: Cloud providers are (now )?blocked for this workspace/);
+      assert.deepEqual([qaRows(), calls().length, noticeAt()], [rows, n, null]);
     } finally {
       await update('blockCloudProviders', undefined);
     }
@@ -221,6 +317,26 @@ describe('Cloud-provider controls in record mode (CHA-82; SEC-16, SEC-17, SEC-18
     assert.ok(existsSync(dbFile));
     const { text } = await api().askView.snapshot();
     assert.ok(text.includes('Claim 11.'), text);
+  });
+
+  it('#9c TC-121 (a), SEC-16a: the block switched on during a slow response stops the Ask: a warning, the reason in the view, no answer', async () => {
+    await view();
+    const slow = fakeGemini({ generate, hold: SLOW });
+    try {
+      const { asking } = await heldAsk(slow, 'c12', 12);
+      await update('blockCloudProviders', true);
+      const { shown } = await asking;
+      assert.deepEqual([shown.warning, shown.error], [[BLOCKED_RUN], []]);
+      assert.equal(slow.calls.filter((c) => SLOW(c.url)).length, 1); // the held generation only
+    } finally {
+      slow.restore();
+      await update('blockCloudProviders', undefined);
+    }
+    const { text } = await api().askView.snapshot();
+    assert.ok(text.includes(`Error: ${BLOCKED_RUN}`), text);
+    assert.doesNotMatch(text, /Claim 12\./);
+    const row = sql(dbFile, (db) => ({ ...db.prepare('SELECT error, output FROM qa_log WHERE question = ? ORDER BY id DESC LIMIT 1').get(question(12)) }));
+    assert.deepEqual(row, { error: 'cancelled', output: null });
   });
 
   it('#10 TC-129, TC-122 (record part): requests go to the Gemini host only, with the SecretStorage key in the header only; no key is stored', async () => {
