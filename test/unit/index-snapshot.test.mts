@@ -169,7 +169,7 @@ describe('indexSnapshot (04 section 3.4.1; FR-50)', () => {
     await expect(indexSnapshot(req({ dbFile: join(dir, 'd.sqlite') }), policyFor(config, 'public'), () => abort.abort(), abort.signal))
       .rejects.toMatchObject({ code: 'cancelled' });
     expect(existsSync(lockOf('d'))).toBe(false);
-    writeFileSync(lockOf('e'), String(process.ppid)); // another live process holds it (a CLI, another window, a purge)
+    writeFileSync(lockOf('e'), `${process.ppid} 1`); // another live process holds it (a CLI, another window, a purge)
     await expect(indexSnapshot(req({ dbFile: join(dir, 'e.sqlite') }), policyFor(config, 'public')))
       .rejects.toMatchObject({ kind: 'conflict', code: 'index_running' });
     expect(existsSync(join(dir, 'e.sqlite'))).toBe(false);

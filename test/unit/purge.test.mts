@@ -132,7 +132,8 @@ describe('<db>.lock: Index and Purge exclude each other across processes (04 sec
   const guard = () => `${db}.lock.reclaim`;
   const mine = new RegExp(`^${process.pid} \\d+$`); // this process's claim: its id and the claim's creation time
   const other = `${process.ppid} 1`; // a claim of the parent process: alive, and not this one
-  const ended = () => String(spawnSync(process.execPath, ['-e', '']).pid);
+  const endedPid = () => String(spawnSync(process.execPath, ['-e', '']).pid);
+  const ended = () => `${endedPid()} 1`; // a complete claim of a process that has ended
   const age = (p: string) => { const t = (Date.now() - 11_000) / 1_000; fs.utimesSync(p, t, t); }; // past the 10 s grace period
   const running = (holder?: number) => expect.objectContaining({
     kind: 'conflict', code: 'index_running', message: holder === undefined
@@ -146,8 +147,9 @@ describe('<db>.lock: Index and Purge exclude each other across processes (04 sec
   const unlinked = () => vi.mocked(fs.unlinkSync).mock.calls.map(([p]) => p).filter((p) => p === lock() || p === guard());
 
   it.each([
-    ['a live process', String(process.ppid), process.ppid],
+    ['a live process', `${process.ppid} 1`, process.ppid],
     ['no process id yet (a claim being written, under 10 s old)', '', undefined],
+    ['part of a process id (a fallback write stopped mid-claim, under 10 s old)', '12', undefined],
   ])('a lock held by %s refuses purgePlan and purge (index_running), deleting nothing', (_, text, holder) => {
     chaDatabase();
     writeFileSync(lock(), text);
@@ -167,8 +169,10 @@ describe('<db>.lock: Index and Purge exclude each other across processes (04 sec
   it.each([
     ['empty (a claim stopped between create and write, without hard links)', ''],
     ['unparsable (a file made by hand)', 'not a claim'],
-  ])('a lock %s and older than 10 s is never removed: purgePlan and purge refuse, naming it to delete by hand', (_, text) => {
+    ['a bare process id of an ended process (a fallback write stopped before the creation time: maybe only part of the id)', '<ended>'],
+  ])('a lock %s and older than 10 s is never removed: purgePlan and purge refuse, naming it to delete by hand', (_, given) => {
     chaDatabase();
+    const text = given === '<ended>' ? endedPid() : given;
     writeFileSync(lock(), text);
     age(lock());
     for (const f of [purgePlan, purge]) expect(() => f(db)).toThrow(left(lock()));

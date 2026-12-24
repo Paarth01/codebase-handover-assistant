@@ -621,7 +621,9 @@ function lockHolder(lock: string): number | null | undefined | 'gone' | 'left' {
     if (code === 'EPERM') return null;
     throw e;
   }
-  const pid = Number(/^(\d+)(?: \d+)?$/.exec(text)?.[1]); // a bare id: a lock from before the creation time was added
+  // Only `<pid> <time>` is a claim: the id is written first, so a space after it marks it complete; a bare id may be part of
+  // one (the wx fallback writes after it creates), so it is never judged dead.
+  const pid = Number(/^(\d+) \d+$/.exec(text)?.[1]);
   if (!Number.isInteger(pid) || pid <= 0) return age < LOCK_GRACE_MS ? null : 'left';
   try {
     process.kill(pid, 0); // signal 0 sends nothing: it only checks that the process exists
