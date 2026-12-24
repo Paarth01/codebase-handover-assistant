@@ -558,7 +558,16 @@ export function lockDatabase(dbFile: string): () => void {
  */
 function publish(file: string, content: string): boolean {
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-  writeFileSync(tmp, content);
+  try {
+    writeFileSync(tmp, content);
+  } catch (e) {
+    try {
+      unlinkSync(tmp); // a partial file a failed write (ENOSPC) left; the write's own error is the one reported
+    } catch {
+      // never created
+    }
+    throw e;
+  }
   try {
     linkSync(tmp, file);
     return true;

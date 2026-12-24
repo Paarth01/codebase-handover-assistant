@@ -313,6 +313,17 @@ describe('<db>.lock: Index and Purge exclude each other across processes (04 sec
     expect(() => purgePlan(db)).toThrow(running(process.ppid));
     expect(fs.readFileSync(lock(), 'utf8')).toBe(other);
   });
+
+  it('a claim whose temporary file cannot be written (ENOSPC) fails with that error and leaves no temporary file', () => {
+    chaDatabase();
+    vi.mocked(fs.writeFileSync).mockImplementationOnce((p) => {
+      realFs.writeFileSync(p, '12'); // a partial claim, as a full disk leaves it
+      throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+    });
+    expect(() => purge(db)).toThrow(/ENOSPC/);
+    expect(vi.mocked(fs.linkSync)).not.toHaveBeenCalled();
+    expect(fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  });
 });
 
 describe('cha purge (SEC-09; TC-85 CLI part; UC-10)', () => {
