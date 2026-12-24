@@ -165,23 +165,30 @@ export async function modelMode(): Promise<{ mode: 'replay'; dir: string }> {
  * index reads at every embedding batch and an Ask through its query embedding and generation (R1). So an index configures
  * it only once it holds this window's run (`index`). An Ask is refused (index_running) only when its embedding settings
  * differ from the running index's; an index is refused (ask_running) when its embedding or generation settings differ from
- * those of an Ask in flight (askConflict); any other pair runs side by side. Returns the Ask's release, called when it ends.
+ * those of an Ask in flight (askConflict); any other pair runs side by side. Every await comes first: the returned start
+ * checks, reserves and configures synchronously, so Index calls it in the same block that publishes its progress, and an
+ * Ask or index can start in between neither. start(true) is the index's; start() returns the Ask's release.
  * ponytail: per-call configuration in llm.ts is the upgrade path, which would let every pair run side by side.
  */
-export async function startModel(config: Config, opts: { index?: boolean } = {}): Promise<() => void> {
+export async function prepareModel(config: Config): Promise<(index?: boolean) => () => void> {
   const [{ configure }, { ChaError }, { mode, dir }] = await Promise.all([import('../core/llm.js'), import('../core/config.js'), modelMode()]);
   const key = await context().secrets.get(API_KEY);
-  if (opts.index) {
-    if (askConflict(config)) throw new ChaError('conflict', 'ask_running', ASK_RUNNING);
-    runConfig = config;
-  } else if (runConfig && differs(runConfig, config, EMBEDDING)) {
-    throw new ChaError('conflict', 'index_running', 'An index with other embedding settings is running in this window: ask again when it ends.');
-  }
-  configure(config, key, mode, dir); // synchronous after the checks, so neither an index nor an Ask starts in between
-  if (opts.index) return () => undefined;
-  asks.add(config);
-  return () => asks.delete(config);
+  return (index) => {
+    if (index && askConflict(config)) throw new ChaError('conflict', 'ask_running', ASK_RUNNING);
+    if (!index && runConfig && differs(runConfig, config, EMBEDDING)) {
+      throw new ChaError('conflict', 'index_running', 'An index with other embedding settings is running in this window: ask again when it ends.');
+    }
+    configure(config, key, mode, dir);
+    if (index) { // reserved only once configured: a start that throws leaves no run behind
+      runConfig = config;
+      return () => undefined;
+    }
+    asks.add(config);
+    return () => asks.delete(config);
+  };
 }
+/** An Ask's model start (prepareModel): configures llm.ts and returns the release it calls when it ends. */
+export const startModel = async (config: Config): Promise<() => void> => (await prepareModel(config))();
 
 // By name, not instanceof: the tests load core from out/ next to the bundle's copy.
 const isChaError = (e: unknown): e is ChaError => e instanceof Error && e.name === 'ChaError';

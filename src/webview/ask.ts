@@ -91,7 +91,10 @@ function settle(requestId: string): void {
 form.addEventListener('submit', (e) => {
   e.preventDefault(); // Enter in the box submits natively
   if (question.value.trim() === '') return;
-  if (current) dropped.add(current);
+  if (current) { // superseded: cancelled as the Cancel button does, so an answer that beat this message unbinds its citations
+    host.postMessage({ type: 'cancel', requestId: current });
+    dropped.add(current);
+  }
   current = `r${Date.now().toString(36)}-${n++}`;
   host.postMessage({ type: 'ask', requestId: current, question: question.value });
   cancel.disabled = false;

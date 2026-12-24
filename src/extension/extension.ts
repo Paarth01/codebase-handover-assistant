@@ -3,8 +3,8 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { RepoRow, Visibility } from '../core/store';
 import { abortAsk, askViewApi, postStatus, registerAskView, type AskViewApi } from './askView';
-import { ASK_RUNNING, askConflict, currentRepo, indexingPct, initHost, log, modelMode, pickedFolder, readSettings, readStatus, report, setIndexing,
-  startModel, userMessage } from './host';
+import { ASK_RUNNING, askConflict, currentRepo, indexingPct, initHost, log, modelMode, pickedFolder, prepareModel, readSettings, readStatus,
+  report, setIndexing, userMessage } from './host';
 import { refreshRisk, registerRiskView, riskViewApi, type RiskViewApi } from './riskView';
 import { API_KEY, getOrCreateSalt, keyFromInput, STATUS_MENU, statusText, statusTooltip } from './state';
 
@@ -81,7 +81,7 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     if (indexingPct() !== undefined) throw running();
     const repo = await currentRepo({ pick: true });
     const config = parseConfig(readSettings());
-    // R1: before the visibility prompt and the run's state; startModel checks again, after the awaits below.
+    // R1: before the visibility prompt; startModel checks again, synchronously with the run's state below.
     if (askConflict(config)) throw new ChaError('conflict', 'ask_running', ASK_RUNNING);
     await modelMode(); // E3: replay only until CHA-82, refused before the visibility prompt
     const sha = await resolveCommit(repo.root, 'HEAD'); // FR-01: content is read at this SHA, never the work tree
@@ -102,12 +102,13 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     // noticeAccepted: safe only while startModel refuses every mode but replay (E3); CHA-82 reads repos.cloud_notice_at.
     const policy = policyFor(config, visibility, true);
     gate(policy); // SEC-01 before the salt and any file; indexSnapshot checks again
-    if (indexingPct() !== undefined) throw running(); // nothing awaits between this check and the set
+    const startModel = await prepareModel(config); // every await of the model start, the key read after the prompt
+    if (indexingPct() !== undefined) throw running(); // nothing awaits between these checks and the set
+    startModel(true); // R1: refused (ask_running) before any progress shows, else reserves the run and configures llm.ts
     started = true;
     setIndexing(0);
     void refreshStatus();
     refreshRisk();
-    await startModel(config, { index: true }); // configures llm.ts only now that this run holds the window (R1)
     const salt = await getOrCreateSalt(context.secrets);
     mkdirSync(context.globalStorageUri.fsPath, { recursive: true });
     const wasm = { runtimeWasm: join(context.extensionPath, 'dist', 'web-tree-sitter.wasm'), grammarDir: join(context.extensionPath, 'grammars') };

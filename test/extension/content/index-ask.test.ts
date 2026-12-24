@@ -322,6 +322,33 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
         await update('generationModel', undefined);
       }
     });
+
+    it('R1: an Ask that starts while an Index awaits is caught when the Index starts, before any progress shows', async () => {
+      const refused = 'An Ask with other model settings is running in this window: index again when it ends.';
+      // Made first, released last: each holdGit wraps the execFile in place when it is made.
+      const askGate = holdGit((args) => args.some((a) => a.startsWith(`${P}:`))); // the Ask's validator reads
+      let held = false; // the Index's resolveCommit only, past its early askConflict check
+      const indexGate = holdGit((args) => !held && args.includes('HEAD^{commit}') && (held = true));
+      let asking: Promise<string | undefined> | undefined;
+      try {
+        await update('generationModel', 'cha-test-other-generation');
+        const indexing = statusTexts(() => withUi(undefined, index)); // parses the other generation model
+        await indexGate.reached();
+        await update('generationModel', undefined);
+        asking = receive({ type: 'ask', requestId: 'r-r1-race', question: exp.questions.answer }); // the default settings
+        await askGate.reached(); // in flight, past its model start
+        indexGate.release();
+        const [{ result, shown }, texts] = await indexing;
+        assert.deepEqual([result, shown.warning, shown.error], [undefined, [refused], []]);
+        assert.deepEqual(texts.filter((t) => t.startsWith('CHA: indexing')), []);
+      } finally {
+        indexGate.release();
+        askGate.release();
+        await update('generationModel', undefined);
+      }
+      await asking;
+      assert.ok((await api().askView.snapshot()).text.includes(`Answer at commit ${P}`));
+    });
   });
 
   describe('CHA-76: open a citation (FR-42, SEC-06)', () => {
@@ -491,6 +518,11 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
         // As when Cancel is pressed before the answer reaches the view: it drops the answer and keeps the one before.
         await receive({ type: 'cancel', requestId: 'r-late' });
         assert.equal(await receive({ type: 'open', ref }), 'unknown_ref'); // that one's database, content, has no such row
+        await closeEditors(); // and the answer shown before opens again (a cleared binding would refuse it too)
+        const { shown } = await withUi(undefined, () => receive({ type: 'open', ref: `q${qaId(exp.questions.answer)}c0k0` }));
+        assert.deepEqual([shown.warning, shown.error], [[], []]);
+        const editor = vscode.window.activeTextEditor;
+        assert.ok(editor && same(join(root, OWNER), editor.document.uri.fsPath), editor?.document.uri.fsPath);
       } finally {
         await closeEditors();
         rmSync(copy, { force: true });
