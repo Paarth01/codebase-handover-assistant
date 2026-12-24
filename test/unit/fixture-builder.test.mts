@@ -3,14 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { HEADS } from '../fixtures/heads.mjs';
 
-// The recorded HEADs of fixtures.test.mts: a direct run must plant byte-identical secrets.
-const HEADS = {
-  history: 'af0eade17a4cfabd51b19075c25cc8045a2dda68',
-  content: 'd2fface777a18aa4776d41fb090d10659db9b269',
-  'repo-config': 'bf4facd17912bdc4eaa0658408ba2464f60e4129',
-};
-
+// The recorded HEADs (test/fixtures/heads.mts): a direct run must plant byte-identical secrets.
 // README "Developing" runs the builder with plain node (type stripping) on a fresh checkout, where out/ does not
 // exist. A scratch cwd has no out/ either, and keeps the build away from the shared .fixtures/.
 describe('fixture builder runs directly (README Developing)', () => {

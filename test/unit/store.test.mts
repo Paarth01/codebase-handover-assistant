@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  assertFtsInSync, Db, ftsSearch, getChunks, getSnapshot, insertChunks, insertFiles, latestReadySnapshot, loadVectors, open,
-  pendingChunks, replaceAuthorship, setEmbeddings, setStats, setStatus, tx, upsertSnapshot,
-  type AuthorshipRow, type ChunkRow, type Database, type NewSnapshot, type RepoRow,
+  assertFtsInSync, Db, ftsSearch, getChunks, getSnapshot, indexedLineCount, insertChunks, insertFiles, insertQaLog, latestReadySnapshot,
+  loadVectors, open, pendingChunks, replaceAuthorship, setEmbeddings, setStats, setStatus, tx, upsertSnapshot,
+  type AuthorshipRow, type ChunkRow, type Database, type FileRow, type NewSnapshot, type QaLogRow, type RepoRow,
 } from '../../src/core/store.js';
 
 const SHA = 'af0eade17a4cfabd51b19075c25cc8045a2dda68';
@@ -190,6 +190,45 @@ describe('files and chunks (FR-02, FR-06, 04 section 4.3)', () => {
     expect(ftsSearch(db, snap.id, '"owner" OR "user"', 20, 'src/vet/')).toEqual([vet]);
     expect(ftsSearch(db, snap.id, '"owner"', 1)).toEqual([ownerTail]);
     expect(ftsSearch(db, snap.id + 1, '"owner"')).toEqual([]);
+  });
+
+  it('indexedLineCount finds only non-skipped files inside the index prefix, by exact path (04 section 3.11.2)', () => {
+    const snap = upsertSnapshot(db, SNAP);
+    const file = (path: string, extra: Partial<FileRow> = {}): FileRow =>
+      ({ path, module: '(root)', language: 'java', size_bytes: 1, line_count: 12, skip_reason: null, in_index_prefix: 1, ...extra });
+    insertFiles(db, snap.id, [file('src/A.java'), file('a.png', { line_count: null, skip_reason: 'binary' }), file('docs/B.md', { in_index_prefix: 0 })]);
+    expect(indexedLineCount(db, snap.id, 'src/A.java')).toBe(12);
+    for (const path of ['a.png', 'docs/B.md', 'src/a.java', 'src/Missing.java', '../src/A.java']) expect(indexedLineCount(db, snap.id, path), path).toBeUndefined();
+    expect(indexedLineCount(db, snap.id + 1, 'src/A.java')).toBeUndefined();
+  });
+});
+
+describe('qa_log (FR-26, 04 section 4.2)', () => {
+  const ROW: Omit<QaLogRow, 'repo_id'> = {
+    created_at: 1_700_000_000_000, mode: 'cha', eval_run: null, repetition: 1, question: 'Where is an owner found?',
+    retrieved: [{ chunkId: 3, path: 'src/A.java', start: 1, end: 9, ftsRank: 1, vecRank: null, score: 0.5 }], sent_chunk_ids: [3],
+    dropped_chunk_ids: [], prompt: 'prompt text', redactions: { email: 1 }, raw_responses: [{ raw: '{}', attempts: 1 }],
+    validation: [{ claim: 0, ok: true, citations: [] }], output: { refused: false, claims: [] }, refused: 0, refusal_reason: null,
+    error: null, provider: 'gemini', gen_model: 'g', embed_model: 'm1', tokens_in: 10, tokens_out: 2, latency_ms: { total: 5 },
+  };
+  const JSON_COLUMNS = ['retrieved', 'sent_chunk_ids', 'dropped_chunk_ids', 'redactions', 'raw_responses', 'validation', 'output', 'latency_ms'] as const;
+
+  it('insertQaLog writes one row with JSON columns and DDL defaults, and returns its ID', () => {
+    const snap = upsertSnapshot(db, SNAP);
+    const id = insertQaLog(db, { ...ROW, repo_id: snap.id });
+    const stored = db.prepare('SELECT * FROM qa_log WHERE id = ?').get(id) as Record<string, unknown>;
+    for (const k of JSON_COLUMNS) stored[k] = JSON.parse(stored[k] as string);
+    expect(stored).toEqual({ ...ROW, id, repo_id: snap.id, condition: 'cha', freshness: null, stale: 0 });
+    const retrieveOnly = insertQaLog(db, { ...ROW, repo_id: snap.id, mode: 'retrieve_only', output: null, prompt: null, gen_model: null });
+    expect(retrieveOnly).toBe(id + 1);
+    expect(db.prepare('SELECT output, prompt FROM qa_log WHERE id = ?').get(retrieveOnly)).toEqual({ output: null, prompt: null });
+  });
+
+  it('raises a CHECK violation for an inconsistent row instead of storing it', () => {
+    const snap = upsertSnapshot(db, SNAP);
+    expect(() => insertQaLog(db, { ...ROW, repo_id: snap.id, error: 'provider_error' })).toThrow(/CHECK/); // error with output
+    expect(() => insertQaLog(db, { ...ROW, repo_id: snap.id, refused: 1 })).toThrow(/CHECK/); // refused with no reason
+    expect(count('SELECT count(*) AS n FROM qa_log')).toBe(0);
   });
 });
 

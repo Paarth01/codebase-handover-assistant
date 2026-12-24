@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ChaError, embeddingInput, exitCode, isFullSha, llmModeFromEnv, notOption, parseConfig, prefixVersion, safeRelPath, saltFromEnv,
+  ChaError, checkQuestion, embeddingInput, exitCode, isFullSha, llmModeFromEnv, notOption, parseConfig, prefixVersion, safeRelPath, saltFromEnv,
   settingsFromEnv,
 } from '../../src/core/config.js';
 
@@ -106,6 +106,19 @@ describe('shared input checks (SEC-06, SEC-07)', () => {
     ['a\\b', false], ['a\0b', false], ['..', false], ['a/../b', false], ['../x', false], ['a/..', false],
     ['./src', false], ['src/.', false], ['a/./b', false], ['src//main', false], ['src/', false], ['.', false],
   ])('safeRelPath(%j) is %s', (p, ok) => expect(safeRelPath(p)).toBe(ok));
+
+  it('checkQuestion accepts 1 to 2,000 characters as typed and refuses a blank or longer question (SEC-06, TC-70)', () => {
+    for (const q of ['Where?', ' x ', 'q'.repeat(2_000)]) expect(() => checkQuestion(q)).not.toThrow();
+    expect(settingError(() => checkQuestion(''))).toMatchObject({ kind: 'invalid', code: 'bad_argument' });
+    expect(settingError(() => checkQuestion(' \t\n'))).toMatchObject({ kind: 'invalid', code: 'bad_argument' });
+    expect(settingError(() => checkQuestion('q'.repeat(2_001)))).toMatchObject({ kind: 'invalid', code: 'question_too_long' });
+    expect(settingError(() => checkQuestion(`${'q'.repeat(1_999)}  `))).toMatchObject({ code: 'question_too_long' }); // untrimmed: the CHECK sees it
+    // Text SQLite cannot store as typed: length() stops at a NUL, and a lone surrogate reads back as U+FFFD (FR-26 row, eval join).
+    for (const q of ['\u0000x', 'a\u0000b', 'a\ud800b', 'a\udc00', '\udc00\ud800']) {
+      expect(settingError(() => checkQuestion(q)), JSON.stringify(q)).toMatchObject({ kind: 'invalid', code: 'bad_argument' });
+    }
+    expect(() => checkQuestion('Where is \ud83d\ude00 used?')).not.toThrow(); // a surrogate pair is one character
+  });
 
   it('notOption rejects a leading dash', () => {
     expect(notOption('-c')).toBe(false);

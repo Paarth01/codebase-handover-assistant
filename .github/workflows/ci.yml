@@ -69,3 +69,117 @@ jobs:
       - run: npx tsc -p . --outDir out
       - run: node test/fixtures/build.mts
       - run: xvfb-run -a npx vscode-test
+
+  # Evaluation replay (06 section 5.1; 04 section 8.9; Week 2 D23). Keyless: every model response comes from cassettes.
+  eval:
+    needs: unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CHA_LLM_MODE: replay
+      CHA_SALT: ci-fixed-salt # 04 section 5.3: a fixed value in CI, so both PetClinic indexes hash authors alike
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+      - run: npm ci
+      - run: npm run build -- --production
+      # Records SYNTHETIC cassettes in-process (scripted answers), then runs node dist/cli.js in replay with no key:
+      # help, index, ask, risk, eval on eval/questions/fixture_v1.jsonl (always with --out) and purge.
+      - name: CLI bundle smoke and fixture evaluation (TC-73a; TC-96 and TC-99 fixture gates)
+        env:
+          CHA_BUNDLE_SMOKE: '1'
+        run: |
+          npx vitest run test/unit/bundle-smoke.test.mts
+          echo "Fixture gates ran on synthetic in-test cassettes with scripted answers: they check the pipeline, not model quality, until real fixture cassettes are recorded with the key (spec-eval-ci C-real)." >> "$GITHUB_STEP_SUMMARY"
+      # The real network is off inside unshare --net (no interface but a down loopback). If the runner refuses unshare,
+      # TC-14 still runs under the fetch guard of test/unit/setup.mts, and the job summary says so.
+      - name: Offline parse with the network disabled (NFR-09, TC-14)
+        run: |
+          if sudo unshare --net true 2>/dev/null; then
+            sudo unshare --net -- sudo -u "$USER" env "PATH=$PATH" "HOME=$HOME" npx vitest run test/unit/offline.test.mts
+          else
+            echo "::warning::unshare --net is not available on this runner; TC-14 ran under the fetch guard only."
+            echo "TC-14 ran under the fetch guard only: unshare --net was refused." >> "$GITHUB_STEP_SUMMARY"
+            npx vitest run test/unit/offline.test.mts
+          fi
+      # The PetClinic steps wait for CHA-32's outputs: dev_v1.jsonl, eval/cassettes/ and eval/baseline/dev_v1.json.
+      # The model settings come from the baseline's config, so they always equal the recording's (cassette keys hold them).
+      - name: PetClinic pin and model settings from the development set and its baseline
+        id: pc
+        if: hashFiles('eval/questions/dev_v1.jsonl') != '' && hashFiles('eval/baseline/dev_v1.json') != ''
+        run: |
+          node -e '
+            const fs = require("fs");
+            const row = JSON.parse(fs.readFileSync("eval/questions/dev_v1.jsonl", "utf8").split("\n").find((l) => l.trim()));
+            const config = JSON.parse(fs.readFileSync("eval/baseline/dev_v1.json", "utf8")).config;
+            const ok = (name, value, re) => { if (!re.test(String(value))) throw new Error(`unexpected ${name}: ${value}`); return `${name}=${value}`; };
+            if (config.snapshot_sha !== row.sha) throw new Error("the baseline was recorded at another commit than dev_v1.jsonl names");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+              ok("url", row.repo_url, /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/),
+              ok("sha", row.sha, /^[0-9a-f]{40}$/),
+              ok("generation_model", config.generation_model, /^[\w.:-]{1,100}$/),
+              ok("embedding_model", config.embedding_model, /^[\w.:-]{1,100}$/),
+              ok("embedding_dimension", config.embedding_dimension, /^[1-9][0-9]{0,4}$/),
+            ].join("\n") + "\n");
+          '
+      # The gate never turns off silently. A skip is a notice before CHA-09's dev_v1.jsonl exists, and a warning once it is
+      # committed without its baseline; neither fails, because the window between CHA-09 and CHA-32 is expected.
+      - name: Say so in the job summary when the PetClinic gate is skipped
+        if: steps.pc.outputs.sha == ''
+        run: |
+          if [ -f eval/questions/dev_v1.jsonl ]; then
+            msg="eval/questions/dev_v1.jsonl is committed without eval/baseline/dev_v1.json: the PetClinic TC-27, TC-93 and TC-99 steps did not run."
+            echo "::warning::$msg"
+          else
+            msg="No eval/questions/dev_v1.jsonl yet (CHA-09, CHA-32): the PetClinic TC-27, TC-93 and TC-99 steps did not run."
+            echo "::notice::$msg"
+          fi
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+      # Full history: mining (FR-10) and NFR-04's authorship need it; a depth-1 clone changes the risk tables.
+      - name: Clone PetClinic at the pinned commit (before any guarded step)
+        if: steps.pc.outputs.sha != ''
+        env:
+          URL: ${{ steps.pc.outputs.url }}
+          SHA: ${{ steps.pc.outputs.sha }}
+        run: git clone --quiet "$URL" "$RUNNER_TEMP/pc" && git -C "$RUNNER_TEMP/pc" cat-file -e "$SHA^{commit}"
+      - name: Index twice, replay the development set twice against the baseline (TC-93, TC-99; NFR-04 TC-27; TC-26)
+        if: steps.pc.outputs.sha != ''
+        env:
+          SHA: ${{ steps.pc.outputs.sha }}
+          CHA_GENERATION_MODEL: ${{ steps.pc.outputs.generation_model }}
+          CHA_EMBEDDING_MODEL: ${{ steps.pc.outputs.embedding_model }}
+          CHA_EMBEDDING_DIMENSION: ${{ steps.pc.outputs.embedding_dimension }}
+          CHA_CASSETTE_DIR: eval/cassettes
+        run: |
+          for n in a b; do
+            node dist/cli.js index --repo "$RUNNER_TEMP/pc" --sha "$SHA" --visibility public --db "$RUNNER_TEMP/$n.sqlite"
+            node dist/cli.js eval --db "$RUNNER_TEMP/$n.sqlite" --questions eval/questions/dev_v1.jsonl \
+              --baseline eval/baseline/dev_v1.json --out "$RUNNER_TEMP/dev-$n.json"
+            node dist/cli.js risk --db "$RUNNER_TEMP/$n.sqlite" --json > "$RUNNER_TEMP/risk-$n.json"
+          done
+          cmp "$RUNNER_TEMP/risk-a.json" "$RUNNER_TEMP/risk-b.json" # NFR-04: same snapshot twice, same risk results
+          # NFR-04 (TC-27): the same chunk and authorship tables in both files; TC-26: the risk report validates.
+          CHA_DIFF_A="$RUNNER_TEMP/a.sqlite" CHA_DIFF_B="$RUNNER_TEMP/b.sqlite" CHA_RISK_JSON="$RUNNER_TEMP/risk-a.json" \
+            npx vitest run test/unit/determinism.test.mts
+          node -e '
+            const [a, b] = process.argv.slice(1).map((f) => JSON.parse(require("fs").readFileSync(f, "utf8")));
+            if (a.run.metrics_sha256 !== b.run.metrics_sha256) { console.error("the two replays gave different metrics (NFR-05)"); process.exit(1); }
+            const g = a.metrics.aggregates;
+            const row = (name, x, floor) => `| ${name} | ${x.valid ?? x.refused}/${x.total ?? x.of} | ${x.rate === null ? "n/a" : (100 * x.rate).toFixed(1) + "%"} | ${floor} |`;
+            console.log(["### PetClinic development set, replayed (development numbers, not evaluation results)", "",
+              "| Metric | Count | Rate | Floor (printed, not enforced at M2) |", "|---|---|---|---|",
+              row("Citation validity", g.citation_validity.citation_micro, ">= 90% (NFR-12)"),
+              row("Correct refusal", g.correct_refusal, ">= 80% (NFR-13)"),
+              row("False refusal", g.false_refusal, "<= 10% (NFR-13)"), "",
+              `metrics_sha256 ${a.run.metrics_sha256} (equal in both replays and to eval/baseline/dev_v1.json)`].join("\n"));
+          ' "$RUNNER_TEMP/dev-a.json" "$RUNNER_TEMP/dev-b.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the metrics files
+        if: always() && steps.pc.outputs.sha != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-metrics
+          path: ${{ runner.temp }}/dev-*.json
+          if-no-files-found: ignore

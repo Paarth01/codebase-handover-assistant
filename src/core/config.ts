@@ -34,6 +34,20 @@ export interface Config {
 export const isFullSha = (s: string): boolean => /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(s);
 export const notOption = (s: string): boolean => !s.startsWith('-');
 
+const MAX_QUESTION = 2_000; // qa_log.question CHECK (04 section 4.2)
+
+/**
+ * SEC-06: a question is not blank, at most 2,000 characters as typed, and stored as typed, so the qa_log row always fits
+ * its CHECK and the eval joins it by text: SQLite's length() stops at a NUL, and a lone surrogate reads back as U+FFFD.
+ */
+export function checkQuestion(question: string): void {
+  if (question.trim() === '') throw new ChaError('invalid', 'bad_argument', 'The question is empty.');
+  if (question.length > MAX_QUESTION) throw new ChaError('invalid', 'question_too_long', `The question is longer than ${MAX_QUESTION} characters.`);
+  if (question.includes('\0') || Buffer.from(question, 'utf8').toString('utf8') !== question) {
+    throw new ChaError('invalid', 'bad_argument', 'The question holds a NUL character or an unpaired surrogate.');
+  }
+}
+
 /** Relative, with no `.`, `..` or empty segment, so it is the one spelling git uses for the path. */
 export function safeRelPath(p: string): boolean {
   return p.length > 0 && !p.startsWith('/') && !/^[A-Za-z]:/.test(p) && !p.includes('\\')

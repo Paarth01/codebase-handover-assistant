@@ -45,15 +45,38 @@ export async function scanSecrets(content: string, filePath: string): Promise<Se
 // same addresses, sometimes with a wider range that the merge below absorbs.
 const EMAIL = /(?=@)(?<=([A-Za-z0-9._%+-]+))@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
+/*
+ * SEC-03 option (a) (Week 2 D4): two identifiers the preset keeps, matched on every path. An AWS access key ID is
+ * AKIA (access key) or ASIA (temporary STS key) and 16 more upper-case letters or digits, 20 characters in all
+ * (AWS IAM User Guide: "Understanding unique ID prefixes"; "Manage access keys", example AKIAIOSFODNN7EXAMPLE).
+ * A GCP service-account `private_key_id` is redacted only as the value of that JSON key, so commit SHAs and other
+ * hex runs stay. In a .json file the preset's GCP rule already covers the whole key file; this catches the same JSON
+ * pasted into any other file or prompt.
+ * ponytail: the IAM API allows key IDs of 16-128 word characters; only the documented 20-character form is matched.
+ * ponytail: only the JSON spelling `"private_key_id": "..."`; add YAML, Python or escaped forms if a repository needs them.
+ */
+const RULES: [ruleId: string, pattern: RegExp][] = [
+  ['aws-access-key-id', /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g],
+  ['gcp-private-key-id', /(?<="private_key_id"\s*:\s*")(?!\[REDACTED:)[^"\\\r\n]+(?=")/g], // not its own placeholder: idempotent
+];
+
+/** 04 section 3.10.7 (SEC-05, D3): backslash-escapes \ ` * _ [ ] ( ) ! # | < > so links, images and HTML stay literal text. */
+export function escapeMd(s: string): string {
+  return s.replace(/[\\`*_[\]()!#|<>]/g, '\\$&');
+}
+
 /**
- * 04 section 3.9.2. Replaces every secretlint finding and e-mail address with `[REDACTED:<ruleId>]` plus the
- * newlines the range held, so line numbers never shift. Overlapping ranges merge into one placeholder named
+ * 04 section 3.9.2. Replaces every secretlint finding, e-mail address and CHA rule match with `[REDACTED:<ruleId>]`
+ * plus the newlines the range held, so line numbers never shift. Overlapping ranges merge into one placeholder named
  * after the range that starts first. `path` is the repository path (it selects path-specific rules) or null
  * for prompts. Counts are per placeholder and rule; the matched text is never returned or logged.
  */
 export async function redact(text: string, path: string | null): Promise<{ text: string; counts: Record<string, number> }> {
-  const emails: SecretHit[] = [...text.matchAll(EMAIL)].map((m) => ({ ruleId: 'email', range: [m.index - m[1]!.length, m.index + m[0].length] }));
-  const hits = [...await scanSecrets(text, path ?? 'prompt.txt'), ...emails]
+  const own: SecretHit[] = [
+    ...[...text.matchAll(EMAIL)].map((m) => ({ ruleId: 'email', range: [m.index - m[1]!.length, m.index + m[0].length] as const })),
+    ...RULES.flatMap(([ruleId, re]) => [...text.matchAll(re)].map((m) => ({ ruleId, range: [m.index, m.index + m[0].length] as const }))),
+  ];
+  const hits = [...await scanSecrets(text, path ?? 'prompt.txt'), ...own]
     .filter((h) => h.range[1] > h.range[0])
     .sort((a, b) => a.range[0] - b.range[0] || b.range[1] - a.range[1]);
   const counts: Record<string, number> = {};

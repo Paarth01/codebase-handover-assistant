@@ -4,7 +4,7 @@ import { isUtf8 } from 'node:buffer';
 import { createHmac } from 'node:crypto';
 import { ChaError, isFullSha, wildcardMatch, type Config } from './config';
 import { git, gitStream } from './git';
-import { keptPaths, replaceAuthorship, type AuthorRow, type AuthorshipRow, type Database, type RepoRow } from './store';
+import { keptFiles, replaceAuthorship, type AuthorRow, type AuthorshipRow, type Database, type RepoRow } from './store';
 
 // FR-10's command, oldest commit first; git.ts adds --no-ext-diff and --no-textconv after `log`. --root and
 // --encoding=UTF-8 override log.showRoot=false (which drops the root commit's numstat) and i18n.logOutputEncoding
@@ -110,7 +110,8 @@ async function* commits(chunks: AsyncIterable<Buffer>): AsyncGenerator<Commit> {
 type Share = Omit<AuthorshipRow, 'path' | 'email_hash' | 'others_changes'>;
 type Lineage = Map<string, Share>; // e-mail hash -> that author's share of one file's history
 
-export interface History { commits: number; authors: AuthorRow[]; rows: AuthorshipRow[] }
+/** `born`: path at the SHA -> the commit that started its lineage (FR-16's imported-history check). */
+export interface History { commits: number; authors: AuthorRow[]; rows: AuthorshipRow[]; born: Map<string, string> }
 
 /**
  * Folds the log, oldest commit first, into authors (in order of first appearance) and one row per file
@@ -133,6 +134,8 @@ export interface History { commits: number; authors: AuthorRow[]; rows: Authorsh
 export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botPatterns: string[], signal?: AbortSignal): Promise<History> {
   if (salt === '') throw new ChaError('invalid', 'bad_setting', 'The author-hash salt is empty; author e-mails are never hashed without a key (SEC-13).');
   const authors = new Map<string, AuthorRow>();
+  // ponytail: a lineage a merge invents for a move with no source has no birth, so its file counts for no commit.
+  const birth = new Map<Lineage, string>(); // lineage -> the commit that started it
   const position = new Map<string, number>(); // sha -> its place in the log
   const firstParent: (number | undefined)[] = []; // place -> its first parent's place
   // path -> every commit that changed it, with the lineage it then had (null: renamed away) and its blob. While they all
@@ -253,6 +256,7 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
     const start = (): Lineage => {
       const l: Lineage = new Map();
       born.add(l);
+      birth.set(l, c.sha);
       return l;
     };
     // A commit's renames move together, so a swap (a -> b, b -> a) keeps each file's own history.
@@ -285,6 +289,7 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
   }
   const isBot = (h: string) => authors.get(h)?.is_bot === 1;
   const rows: AuthorshipRow[] = [];
+  const bornAt = new Map<string, string>();
   const head = firstParent.length - 1;
   for (const raw of paths.keys()) {
     const l = at(raw, head);
@@ -292,11 +297,13 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
     // A name that is not UTF-8 has no row: the inventory reads it as U+FFFD and skips it (unsafe_path, ingest.ts).
     if (!l || !isUtf8(bytes)) continue;
     const path = bytes.toString('utf8');
+    const sha = birth.get(l);
+    if (sha) bornAt.set(path, sha);
     let human = 0;
     for (const [h, s] of l) if (!isBot(h)) human += s.changes;
     for (const [h, s] of l) rows.push({ path, email_hash: h, ...s, others_changes: human - (isBot(h) ? 0 : s.changes) });
   }
-  return { commits: count, authors: [...authors.values()], rows };
+  return { commits: count, authors: [...authors.values()], rows, born: bornAt };
 }
 
 /** What the mining stage needs; the CLI's IndexContext fits as it is. */
@@ -330,7 +337,17 @@ export async function mine(ctx: MineContext): Promise<void> {
   const gitDir = (await git(ctx.root, ['rev-parse', '--absolute-git-dir'])).toString('utf8').replace(/\n$/, '');
   const log = gitStream(gitDir, [...LOG, snapshot.sha, '--'], [`mailmap.blob=${snapshot.sha}:.mailmap`, 'mailmap.file=']);
   const history = await mineHistory(log, ctx.salt, ctx.config.botPatterns, ctx.signal);
-  const kept = new Set(keptPaths(db, snapshot.id));
-  replaceAuthorship(db, snapshot.id, history.authors, history.rows.filter((r) => kept.has(r.path)));
-  Object.assign(ctx.stats, { commits: history.commits, authors: history.authors.length });
+  const kept = keptFiles(db, snapshot.id).map((f) => f.path);
+  const keep = new Set(kept);
+  replaceAuthorship(db, snapshot.id, history.authors, history.rows.filter((r) => keep.has(r.path)));
+  // FR-16 input: the commit that started the most kept files' lineages (a renamed file counts for its creation), the
+  // first on a tie in path order; analysis.ts warns when it is more than half the kept files.
+  const added = new Map<string, number>();
+  for (const path of kept) {
+    const sha = history.born.get(path);
+    if (sha) added.set(sha, (added.get(sha) ?? 0) + 1);
+  }
+  let largest: { sha: string; added: number; files: number } | undefined;
+  for (const [sha, n] of added) if (!largest || n > largest.added) largest = { sha, added: n, files: kept.length };
+  Object.assign(ctx.stats, { commits: history.commits, authors: history.authors.length, ...(largest && { largest_add: largest }) });
 }

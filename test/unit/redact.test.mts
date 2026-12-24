@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { gate, outbound, promptNonce, redact, wrap, wrapQuestion, type Excerpt, type Policy } from '../../src/core/redact.js';
+import { escapeMd, gate, outbound, promptNonce, redact, wrap, wrapQuestion, type Excerpt, type Policy } from '../../src/core/redact.js';
 import { spikeSecretSamples } from '../../src/core/spikes.js';
 
 const PLACEHOLDER = /\[REDACTED:[^\]]+\]/g;
@@ -12,10 +12,40 @@ describe('redact (SEC-03, 04 section 3.9.2)', () => {
     expect(r.text.match(PLACEHOLDER)).toContain(`[REDACTED:${s.rule}]`);
     expect(r.counts[s.rule]).toBeGreaterThan(0);
     expect(r.text.split('\n')).toHaveLength(s.value.split('\n').length); // line numbers never shift
-    // The preset redacts credentials, not identifiers: AWS access key IDs and GCP private_key_id stay (W1 measurement).
-    const survivors = secretRuns(s.value).filter((run) => r.text.includes(run));
-    expect(survivors.filter((run) => !/^AKIA[A-Z2-7]{16}$/.test(run) && !/^[0-9a-f]{40}$/.test(run))).toEqual([]);
+    expect(secretRuns(s.value).filter((run) => r.text.includes(run))).toEqual([]); // AWS key IDs too (D4)
     expect(secretRuns(s.value).filter((run) => JSON.stringify(r.counts).includes(run))).toEqual([]); // counts only
+  });
+
+  const aws = spikeSecretSamples().find((s) => s.family === 'AWS')!.value; // aws_access_key_id = AKIA...\naws_secret_access_key = ...
+  const gcp = spikeSecretSamples().find((s) => s.family === 'GCP')!.value; // service-account JSON
+
+  it('security: SEC-03 (D4) redacts AWS access key IDs, long-term (AKIA) and temporary (ASIA), which the preset keeps', async () => {
+    const keyId = /AKIA[A-Z2-7]{16}/.exec(aws)![0];
+    const r = await redact(aws, 'config/app.properties');
+    expect(r.text.split('\n')[0]).toBe('aws_access_key_id = [REDACTED:aws-access-key-id]');
+    expect(r.text).not.toContain(keyId);
+    expect(r.counts).toMatchObject({ 'aws-access-key-id': 1, '@secretlint/secretlint-rule-aws': 1 });
+    const temp = `ASIA${keyId.slice(4)}`;
+    expect(await redact(`key="${temp}" and ${keyId}`, null)).toEqual({
+      text: 'key="[REDACTED:aws-access-key-id]" and [REDACTED:aws-access-key-id]', counts: { 'aws-access-key-id': 2 },
+    });
+  });
+
+  it('security: SEC-03 (D4) redacts a JSON private_key_id value outside a .json file, where the GCP rule does not run', async () => {
+    const keyId = (JSON.parse(gcp) as { private_key_id: string }).private_key_id;
+    const r = await redact(`String sa = """\n${gcp}\n""";\n`, 'src/main/java/Config.java');
+    expect(r.text).toContain('"private_key_id": "[REDACTED:gcp-private-key-id]"');
+    expect(r.text).not.toContain(keyId);
+    expect(r.counts['gcp-private-key-id']).toBe(1);
+    expect((await redact(gcp, 'config/service-account.json')).counts).toEqual({ '@secretlint/secretlint-rule-gcp': 1 }); // one merged placeholder
+  });
+
+  it('security: SEC-03 (D4) leaves look-alikes of the two CHA rules unchanged', async () => {
+    const text = [
+      'region = ASIA_PACIFIC_SOUTH', 'AKIA prefix alone', 'akiaiosfodnn7example1', 'id=AKIAIOSFODNN7EXAMPLE1', 'XAKIAIOSFODNN7EXAMPLE',
+      'commit 9fceb02d0ae598e95dc970b74767f19372d61af8', '"private_key_id": ""', '"client_id": "123456789012345678901"',
+    ].join('\n');
+    expect(await redact(text, 'notes.txt')).toEqual({ text, counts: {} });
   });
 
   it('security: TC-78(a) replaces e-mail addresses with the e-mail placeholder and keeps the rest of the line', async () => {
@@ -65,6 +95,18 @@ describe('redact (SEC-03, 04 section 3.9.2)', () => {
     const r = await redact(`${'a'.repeat(100_000)} x ${'b.'.repeat(50_000)}`, null);
     expect(r.counts).toEqual({});
     expect(performance.now() - start).toBeLessThan(2_000); // the plain pattern takes over 10 s here (local check)
+  });
+});
+
+describe('escapeMd (SEC-05, D3, 04 section 3.10.7)', () => {
+  it('security: TC-82 keeps Markdown images, links and HTML literal', () => {
+    expect(escapeMd('![x](https://example.invalid/?d=1)')).toBe('\\!\\[x\\]\\(https://example.invalid/?d=1\\)');
+    expect(escapeMd('<script>alert(1)</script>')).toBe('\\<script\\>alert\\(1\\)\\</script\\>');
+    expect(escapeMd('a\\b `c` *d* _e_ # f | g')).toBe('a\\\\b \\`c\\` \\*d\\* \\_e\\_ \\# f \\| g');
+  });
+
+  it('leaves text without Markdown punctuation unchanged', () => {
+    expect(escapeMd('Returns the owner, or null. 42 lines: ok.')).toBe('Returns the owner, or null. 42 lines: ok.');
   });
 });
 

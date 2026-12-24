@@ -13,9 +13,10 @@ import {
 import { redact } from '../../src/core/redact.js';
 import { spikeSecretSamples } from '../../src/core/spikes.js';
 import { ftsSearch, getChunks, insertChunks, insertFiles, open, upsertSnapshot, type Database, type RepoRow } from '../../src/core/store.js';
+import { HEADS } from '../fixtures/heads.mjs';
 
 const CONTENT = resolve('.fixtures/content');
-const P = 'd2fface777a18aa4776d41fb090d10659db9b269'; // content HEAD (test/unit/fixtures.test.mts)
+const P = HEADS.content;
 const WASM = { runtimeWasm: resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), grammarDir: resolve('grammars') };
 const DEFAULTS = parseConfig({ generationModel: 'fixture-gen', embeddingModel: 'fixture-embed' });
 const OWNER = 'src/main/java/org/fixture/owner/OwnerController.java';
@@ -26,9 +27,8 @@ vi.mock('../../src/core/redact.js', async (importOriginal) => {
 });
 const show = (path: string) => execFileSync('git', ['-C', CONTENT, 'show', `${P}:${path}`], { encoding: 'utf8' });
 // Runs of 16+ key-like characters (as in redact.test): every random part of a planted value is at least that long, so
-// multi-line values are checked too. AWS access key IDs and GCP private_key_id are identifiers the preset keeps (W1).
-const leakedRuns = (value: string, text: string) => (value.match(/[A-Za-z0-9+/]{16,}/g) ?? [])
-  .filter((run) => text.includes(run) && !/^(AKIA[A-Z2-7]{16}|[0-9a-f]{40})$/.test(run));
+// multi-line values are checked too, AWS access key IDs and GCP private_key_id included (SEC-03 rules, D4).
+const leakedRuns = (value: string, text: string) => (value.match(/[A-Za-z0-9+/]{16,}/g) ?? []).filter((run) => text.includes(run));
 
 let dir: string;
 let db: Database;
@@ -124,6 +124,10 @@ describe('path skip rules, in 04 order (FR-02, SEC-03, DD-06)', () => {
     ['src/environment.ts', '100644', 10, null], ['docs/env.md', '100644', 10, null], ['a.pem.txt', '100644', 10, null], ['x.env', '100644', 10, null],
     ['big.txt', '100644', 1_000_001, 'too_large'], ['edge.txt', '100644', 1_000_000, null], ['vendor/x.js', '100644', 10, 'vendored'],
     ['web/app.min.js', '100644', 10, 'vendored'], ['.env', '120000', 5, 'not_regular'], ['vendor/.env', '100644', 2_000_000, 'secret_path'],
+    // Paths the validator and showBlob refuse (safeRelPath) are never indexed, so every sent chunk can be cited (FR-21).
+    ['src\\A.java', '100644', 10, 'unsafe_path'], ['C:tmp.py', '100644', 10, 'unsafe_path'], ['src/../A.java', '100644', 10, 'unsafe_path'],
+    // SEC-13: the .mailmap holds author names and e-mails; mining still applies it from the SHA (gitmine.ts).
+    ['.mailmap', '100644', 10, 'secret_path'], ['docs/.MailMap', '100644', 10, 'secret_path'], ['docs/mailmap.md', '100644', 10, null],
   ])('%j (mode %s, %s bytes) -> %s', (path, mode, size, reason) => {
     expect(pathSkip(entry(path, mode, size), DEFAULTS.vendorPatterns)).toBe(reason);
   });
@@ -271,7 +275,7 @@ describe('inventory of the content fixture (TC-03, FR-02, SEC-03)', () => {
     expect(all('SELECT DISTINCT path FROM chunks WHERE path IN (SELECT path FROM files WHERE skip_reason IS NOT NULL)')).toEqual([]);
     expect(all('SELECT id FROM chunks WHERE text LIKE ?', '%/etc/passwd%')).toEqual([]); // the symlink is never followed (TC-46)
     expect(ctx.stats).toMatchObject({
-      files: 15, outside_index_prefix: 0,
+      files: 23, outside_index_prefix: 0,
       files_skipped: { secret_path: 2, binary: 1, too_large: 1, not_regular: 1, long_lines: 1, vendored: 1 },
     });
   });
@@ -289,8 +293,10 @@ describe('inventory of the content fixture (TC-03, FR-02, SEC-03)', () => {
     expect(all('SELECT DISTINCT path FROM chunks WHERE repo_id = ? AND substr(path, 1, 14) <> ?', ctx.snapshot.id, 'src/main/java/')).toEqual([]);
     expect(all<{ n: number }>('SELECT count(*) AS n FROM chunks WHERE repo_id = ?', ctx.snapshot.id)[0]!.n).toBeGreaterThan(0);
     const outside = all<{ path: string }>('SELECT path FROM files WHERE repo_id = ? AND in_index_prefix = 0 ORDER BY path', ctx.snapshot.id);
-    expect(outside).toHaveLength(11); // every file outside src/main/java keeps its row
-    expect(ctx.stats.outside_index_prefix).toBe(4); // config/ (2), application.properties, users.py; skipped files not counted
+    expect(outside).toHaveLength(15); // every file outside src/main/java keeps its row
+    // config/ (2), application.properties, inject.properties, users.py, inject_doc.py, README.md, INJECT_NOTES.md;
+    // skipped files not counted
+    expect(ctx.stats.outside_index_prefix).toBe(8);
   });
 });
 

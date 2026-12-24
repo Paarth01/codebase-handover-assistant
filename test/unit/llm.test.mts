@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,9 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseConfig, type Config } from '../../src/core/config.js';
 import { cassetteKey, configure, embed, generateJson, limits, type LlmMode } from '../../src/core/llm.js';
 import { scanSecrets } from '../../src/core/redact.js';
+import { fakeKey, fileText } from './harness.mjs';
 
 // Fake model IDs and a fake key with a random suffix, so leak searches cannot match anything else (06 section 3.4).
-const KEY = `cha-test-key-${randomUUID()}`;
+const KEY = fakeKey();
 const CFG = parseConfig({ generationModel: 'gen-model-a', embeddingModel: 'embed-model-a', embeddingDimension: 4 });
 const SCHEMA = { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } };
 
@@ -293,12 +293,21 @@ describe('cassettes (FR-35, TC-131, 04 section 3.8.1)', () => {
 describe('committed cassettes (TC-87, SEC-10, SEC-17)', () => {
   const committed = ['test/cassettes', 'eval/cassettes'].filter((d) => existsSync(d))
     .flatMap((d) => readdirSync(d).filter((f) => f.endsWith('.json') || f.endsWith('.json.gz')).map((f) => join(d, f)));
+  // A Google API key in the format common secret scanners match (D23), but not inside a longer base64 run: embedding
+  // cassettes hold megabytes of base64, where the same 39 characters can occur by chance.
+  const GOOGLE_KEY = /(?<![\w+/-])AIza[\w-]{35}(?![\w+/-])/;
 
-  it.skipIf(committed.length === 0)('security: hold no API-key header, no test key and no secretlint finding', async () => {
+  it('the Google key pattern finds a key-shaped value but not the same characters inside base64', () => {
+    const fake = `AIza${'0'.repeat(35)}`; // built at run time, so no key-shaped literal sits in the source
+    expect(`{"key":"${fake}"}`).toMatch(GOOGLE_KEY);
+    expect(`"${'Q'.repeat(20)}${fake}${'Q'.repeat(20)}"`).not.toMatch(GOOGLE_KEY);
+  });
+
+  it.skipIf(committed.length === 0)('security: hold no API-key header, no test key, no Google key and no secretlint finding', async () => {
     for (const file of committed) {
-      const body = readFileSync(file);
-      const text = (file.endsWith('.gz') ? gunzipSync(body) : body).toString('utf8');
+      const text = fileText(file, 'utf8');
       expect(text, file).not.toMatch(/x-goog-api-key|cha-test-key-/i);
+      expect(text, file).not.toMatch(GOOGLE_KEY);
       expect(await scanSecrets(text, file), file).toEqual([]);
     }
   });

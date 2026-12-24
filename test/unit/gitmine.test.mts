@@ -9,6 +9,7 @@ import { parseConfig } from '../../src/core/config.js';
 import { mine, mineHistory, type MineContext } from '../../src/core/gitmine.js';
 import { inventory } from '../../src/core/ingest.js';
 import { open, upsertSnapshot, type Database, type NewSnapshot, type RepoRow } from '../../src/core/store.js';
+import { HEADS } from '../fixtures/heads.mjs';
 
 // Git spy (06 section 2): every process git.ts starts is recorded.
 vi.mock('node:child_process', async (importOriginal) => {
@@ -17,7 +18,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 });
 
 const HISTORY = resolve('.fixtures/history');
-const HEAD = 'af0eade17a4cfabd51b19075c25cc8045a2dda68';
+const HEAD = HEADS.history;
 const SALT = 'unit-test-salt'; // a fixed test value, as CHA_SALT is in CI (04 section 5.3)
 const hmac = (email: string, salt = SALT) => createHmac('sha256', salt).update(email).digest('hex');
 const day = (n: number) => Date.UTC(2026, 0, n, 9); // fixture commit n (06 section 3.1)
@@ -62,7 +63,6 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
     await mine(ctx);
     // [path, author, FA, DL, AC]: 06 section 3.2's table for F1-F6, plus the files DOA leaves out of scope.
     expect(shares().map((r) => [r.path, r.name, r.fa, r.dl, r.ac])).toEqual([
-      ['.mailmap', 'Avery Lane', 1, 1, 0],
       ['README.md', 'Avery Lane', 1, 1, 1],
       ['README.md', 'Casey Hart', 0, 1, 1],
       ['src/owner/OwnerDefaults.java', 'Avery Lane', 0, 1, 1], // AC 1, not 2: the bot's commit is not counted
@@ -79,18 +79,21 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
       ['src/vet/VetRepository.java', 'Asha Rae', 0, 1, 1],
       ['src/vet/VetSchedule.java', 'Avery Lane', 1, 1, 5],
       ['src/vet/VetSchedule.java', 'Blake Moss', 0, 5, 1],
-    ]); // vendor/lib/thirdparty.js is skipped as vendored, so it has no rows (FR-02: mining uses non-skipped files)
+    ]); // vendor/lib/thirdparty.js (vendored) and .mailmap (SEC-13) are skipped, so they have no rows (FR-02: mining uses non-skipped files)
     // The rename commit's numstat (3 added, 2 deleted) and the last change follow the lineage too.
     expect(shares().find((r) => r.path === 'src/owner/OwnerService.java' && r.name === 'Avery Lane'))
       .toMatchObject({ added: 11 + 1 + 3 + 1, deleted: 2, last: day(15) });
     expect(db.prepare('SELECT path, revisions FROM files ORDER BY path').all()).toEqual([
-      { path: '.mailmap', revisions: 1 }, { path: 'README.md', revisions: 2 },
+      { path: '.mailmap', revisions: 0 }, { path: 'README.md', revisions: 2 },
       { path: 'src/owner/OwnerDefaults.java', revisions: 2 }, { path: 'src/owner/OwnerMapper.java', revisions: 4 },
       { path: 'src/owner/OwnerService.java', revisions: 5 }, { path: 'src/owner/OwnerValidator.java', revisions: 6 },
       { path: 'src/vet/VetRepository.java', revisions: 2 }, { path: 'src/vet/VetSchedule.java', revisions: 6 },
       { path: 'vendor/lib/thirdparty.js', revisions: 0 },
     ]);
-    expect(ctx.stats).toEqual({ commits: 30, authors: 6 });
+    // FR-16 input: each kept file starts its own lineage in its own commit, so the first in path order wins the tie:
+    // README.md, born in commit 1. OwnerService.java counts for commit 3, where it was born as OwnerManager.java.
+    const commit = (n: number) => cp.execFileSync('git', ['-C', HISTORY, 'rev-list', '--reverse', HEAD], { encoding: 'utf8' }).split('\n')[n - 1];
+    expect(ctx.stats).toEqual({ commits: 30, authors: 6, largest_add: { sha: commit(1), added: 1, files: 7 } });
   });
 
   it('merges .mailmap identities, keeps near-identical names apart and orders authors by first commit (TC-17, FR-11)', async () => {
@@ -188,9 +191,10 @@ describe('git history mining on the history fixture (06 section 3.2)', () => {
         db = open(join(dir, 'merge.sqlite'), { create: true });
         const snapshot = upsertSnapshot(db, { ...SNAPSHOT, repo_root: repo, sha: g(1, 'Alice', 'rev-parse', 'HEAD').trim() });
         await inventory({ db, snapshot, root: repo, config: CONFIG, stats: {} });
-        const stats = {};
+        const stats: Record<string, unknown> = {};
         await mine({ ...ctx, db, snapshot, root: repo, stats });
-        return { rows: shares(snapshot.id).map((r) => [r.path, r.name, r.fa, r.dl, r.ac, r.added, r.deleted]), stats };
+        return { rows: shares(snapshot.id).map((r) => [r.path, r.name, r.fa, r.dl, r.ac, r.added, r.deleted]),
+          stats: { commits: stats.commits, authors: stats.authors } }; // largest_add is checked on the history fixture
       },
     };
   }
@@ -565,6 +569,8 @@ describe('git log parsing and lineage on canned output', () => {
     expect(row('t\tab\nc.txt', zoe)).toMatchObject({ created_file: 1, lines_added: 1 });
     expect(row('c.txt', me)).toMatchObject({ created_file: 1, changes: 1, lines_added: 1, lines_deleted: 1, others_changes: 0 });
     expect(h.rows.map((r) => r.path).sort()).toEqual(['a.txt', 'a.txt', 'a.txt', 'b.txt', 'b.txt', 'bin.dat', 'c.txt', 't\tab\nc.txt']);
+    // Lineage births (FR-16): the swap keeps commit 1; a rename from a path never seen starts a lineage in its commit.
+    expect(Object.fromEntries(h.born)).toEqual({ 'a.txt': sha(1), 'b.txt': sha(1), 'bin.dat': sha(1), 't\tab\nc.txt': sha(1), 'c.txt': sha(4) });
   });
 
   it('fails on truncated or malformed output without quoting a field', async () => {

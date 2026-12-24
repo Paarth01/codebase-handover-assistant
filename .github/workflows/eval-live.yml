@@ -1,9 +1,26 @@
-# Live evaluation (06 section 5.2; 04 section 8.9). Manual dispatch only: never on push or pull request.
-# Public question sets and repositories only; never records or commits cassettes.
-# The API key is given only to the steps that need it, never to npm ci or third-party actions.
+# Live evaluation (06 section 5.2; 04 section 8.9; spec-eval-ci 4.9). Manual dispatch only: never on push or pull request.
+# Only the development set (PetClinic) and the evaluation set (the evaluation repository) run here, both public (05
+# section 2.2); the contamination-control set (CHA-44), the peer sets and the benchmark subsets run locally only.
+# CHA_LLM_MODE is live, never record, so it never records or commits cassettes.
+# The API key is given only to the steps that need it, after the question set is checked, never to npm ci or third-party actions.
 name: eval-live
 on:
   workflow_dispatch:
+    inputs:
+      questions:
+        description: eval/questions/dev_v<N>.jsonl (PetClinic) or eval/questions/eval_v<N>.jsonl (the evaluation repository); never the control set
+        required: true
+        default: eval/questions/dev_v1.jsonl
+      generation_model:
+        description: CHA_GENERATION_MODEL (the model ID confirmed in CHA-07)
+        required: true
+      embedding_model:
+        description: CHA_EMBEDDING_MODEL
+        required: true
+      embedding_dimension:
+        description: CHA_EMBEDDING_DIMENSION
+        required: true
+        default: '768'
 permissions:
   contents: read
 
@@ -11,21 +28,72 @@ jobs:
   eval-live:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # Inputs reach the shell only through environment variables, never as ${{ }} inside run: (script injection).
     env:
       CHA_LLM_MODE: live
+      Q: ${{ inputs.questions }}
+      CHA_GENERATION_MODEL: ${{ inputs.generation_model }}
+      CHA_EMBEDDING_MODEL: ${{ inputs.embedding_model }}
+      CHA_EMBEDDING_DIMENSION: ${{ inputs.embedding_dimension }}
     steps:
-      - name: Require the API key secret
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: '[ -n "$GEMINI_API_KEY" ] || { echo "::error::Add the GEMINI_API_KEY repository secret first."; exit 1; }'
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24.24.0
           cache: npm
-      - run: npm ci --ignore-scripts
-      - run: npm run build -- --production
-      - name: Live evaluation (arrives at M2, CHA-33; fails with "not built yet" until then)
+      # Before the key and the clone. Every line must name the set of the file name and the same repository and commit,
+      # and the repository must be one 05 section 2.1 names for that set (narrow eval to the one CHA-34 picks).
+      # test/unit/questions.test.mts runs this script.
+      - name: Check the set may run hosted, and read its repository pin (C-15, SEC-01; 06 section 5.2)
+        id: pin
+        run: |
+          node -e '
+            const fs = require("fs");
+            const file = process.argv[1];
+            const HOSTED = {
+              dev: ["https://github.com/spring-projects/spring-petclinic"],
+              eval: ["https://github.com/openmrs/openmrs-core", "https://github.com/apache/ofbiz-framework"],
+            };
+            const set = /^eval\/questions\/(dev|eval)_v[1-9][0-9]*\.jsonl$/.exec(file)?.[1];
+            if (!set) throw new Error(`${file}: only eval/questions/dev_v<N>.jsonl and eval_v<N>.jsonl run on a hosted runner`);
+            const rows = fs.readFileSync(file, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+            if (rows.length === 0) throw new Error(`${file} holds no questions`);
+            const { repo_url: url, sha } = rows[0];
+            for (const r of rows) {
+              if (r.set !== set) throw new Error(`${r.id}: set ${r.set} is not ${set}`);
+              if (r.repo_url !== url || r.sha !== sha) throw new Error(`${r.id}: every line needs the same repo_url and sha`);
+            }
+            if (!HOSTED[set].includes(url)) throw new Error(`${url} is not a repository the ${set} set may run on hosted (05 section 2.1)`);
+            if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a full commit SHA: ${sha}`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `url=${url}\nsha=${sha}\n`);
+          ' "$Q"
+      - name: Require the API key secret
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: node dist/cli.js eval
+        run: '[ -n "$GEMINI_API_KEY" ] || { echo "::error::Add the GEMINI_API_KEY repository secret first."; exit 1; }'
+      - run: npm ci --ignore-scripts
+      - run: npm run build -- --production
+      # Full history: mining (FR-10) needs it.
+      - name: Clone the repository at the pinned commit
+        env:
+          URL: ${{ steps.pin.outputs.url }}
+          SHA: ${{ steps.pin.outputs.sha }}
+        run: git clone --quiet "$URL" "$RUNNER_TEMP/repo" && git -C "$RUNNER_TEMP/repo" cat-file -e "$SHA^{commit}"
+      - name: Index and evaluate (live)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SHA: ${{ steps.pin.outputs.sha }}
+        run: |
+          export CHA_SALT="$(openssl rand -hex 16)" # per run: no reusable salt is published with the artefact (author hashes)
+          node dist/cli.js index --repo "$RUNNER_TEMP/repo" --sha "$SHA" --visibility public --db "$RUNNER_TEMP/live.sqlite"
+          node dist/cli.js eval --db "$RUNNER_TEMP/live.sqlite" --questions "$Q" --out "$RUNNER_TEMP/live.json"
+      # The results file only: ids, enums, counts and times (SEC-08). The database (questions as typed, raw model responses,
+      # the redacted prompts) stays in the runner's temporary folder and is deleted with the runner when the job ends; for
+      # the qa_log rows, run the set locally (eval/questions/README.md).
+      - name: Upload the results file
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-live
+          path: ${{ runner.temp }}/live.json
+          if-no-files-found: ignore

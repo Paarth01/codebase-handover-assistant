@@ -4,7 +4,7 @@
 import { join, posix } from 'node:path';
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { Language, Parser, Query, type Node, type Tree } from 'web-tree-sitter';
-import { wildcardMatch, type Config } from './config';
+import { safeRelPath, wildcardMatch, type Config } from './config';
 import { blobReader, lsTree, type TreeEntry } from './git';
 import { redact } from './redact';
 import {
@@ -128,13 +128,16 @@ export function underPrefix(path: string, indexPrefix: string): boolean {
 const UNSAFE_PATH = /[\u0000-\u001f\u007f-\u009f"\ufffd]/;
 
 /**
- * The skip rules that need no content, in the order of 04 section 3.4.2. SEC-03's `.env*` and `*.pem` apply to every
- * path segment and ignore case, so a `.env/` folder and `KEY.PEM` are excluded too.
+ * The skip rules that need no content, in the order of 04 section 3.4.2. A path the validator cannot cite (a backslash,
+ * a drive prefix, a `.`, `..` or empty segment: safeRelPath) is unsafe too, so every chunk sent can be cited (FR-21).
+ * SEC-03's `.env*` and `*.pem` apply to every path segment and ignore case, so a `.env/` folder and `KEY.PEM` are excluded
+ * too; so is `.mailmap`, whose names and e-mails never go to a model (SEC-13; mining reads it from the SHA, not the index).
+ * ponytail: other files can hold names too (AUTHORS, `@author` tags), which SEC-13 leaves out of scope.
  */
 export function pathSkip(e: TreeEntry, vendorPatterns: string[]): SkipReason | null {
   if (e.type !== 'blob' || (e.mode !== '100644' && e.mode !== '100755')) return 'not_regular';
-  if (UNSAFE_PATH.test(e.path)) return 'unsafe_path';
-  if (e.path.toLowerCase().split('/').some((s) => s.startsWith('.env') || s.endsWith('.pem'))) return 'secret_path';
+  if (UNSAFE_PATH.test(e.path) || !safeRelPath(e.path)) return 'unsafe_path';
+  if (e.path.toLowerCase().split('/').some((s) => s.startsWith('.env') || s.endsWith('.pem') || s === '.mailmap')) return 'secret_path';
   if ((e.size ?? 0) > MAX_FILE_BYTES) return 'too_large';
   if (vendorPatterns.some((p) => wildcardMatch(p, e.path))) return 'vendored';
   return null;

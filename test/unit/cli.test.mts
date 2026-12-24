@@ -1,10 +1,16 @@
 import * as cp from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Ajv } from 'ajv';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { main } from '../../src/cli/cha.js';
-import { Db } from '../../src/core/store.js';
+import { analyse, RISK_REPORT_SCHEMA, type RiskReport } from '../../src/core/analysis.js';
+import { parseConfig, settingsFromEnv } from '../../src/core/config.js';
+import { mine } from '../../src/core/gitmine.js';
+import { inventory } from '../../src/core/ingest.js';
+import { Db, open, setStats, setStatus, upsertSnapshot } from '../../src/core/store.js';
+import { CONTENT_COMMIT_1, HEADS } from '../fixtures/heads.mjs';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:child_process')>();
@@ -13,7 +19,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 const gitCalls = () => vi.mocked(cp.execFile).mock.calls.length + vi.mocked(cp.spawn).mock.calls.length;
 
 const CONTENT = resolve('.fixtures/content');
-const CONTENT_HEAD = 'ecde2e6300c21b50e94d7a102231870ae5c7a1bf';
+const CONTENT_HEAD = CONTENT_COMMIT_1;
 // Replay from a folder with no cassettes: a valid run completes inventory, chunk and mine, then the embed stage stops
 // with cassette_miss before any request. Full runs to `ready` are in e2e.test.mts.
 const ENV = {
@@ -21,7 +27,8 @@ const ENV = {
   CHA_LLM_MODE: 'replay', CHA_CASSETTE_DIR: resolve('.fixtures', 'no-cassettes'),
 };
 const WASM = { runtimeWasm: resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), grammarDir: resolve('grammars') };
-const run = (argv: string[], env: Record<string, string>) => main(argv, env, WASM);
+const WEB_TREE_SITTER = (JSON.parse(readFileSync('package.json', 'utf8')) as { devDependencies: Record<string, string> }).devDependencies['web-tree-sitter'];
+const run =(argv: string[], env: Record<string, string>) => main(argv, env, WASM);
 
 let dir: string;
 let db: string;
@@ -65,9 +72,9 @@ describe('cha index: a valid run creates the snapshot row (FR-01, FR-08, CHA-12)
     expect(rows()).toEqual([expect.objectContaining({
       id: 1, repo_root: CONTENT, sha: CONTENT_HEAD, commit_time_ms: Date.UTC(2026, 0, 1, 9), visibility: 'public',
       embed_model: 'fixture-embed-model', embed_dim: 768, embed_prefix_version: 'none', module_root: '', index_prefix: '',
-      grammar_versions: '{"java":"0.23.5","python":"0.25.0"}', status: 'failed', error: 'cassette_miss',
-    })]);
-    expect(Object.keys((JSON.parse(rows()[0]!.stats as string) as { stage_ms: object }).stage_ms)).toEqual(['inventory', 'chunk', 'mine']);
+      grammar_versions: `{"web-tree-sitter":"${WEB_TREE_SITTER}","java":"0.23.5","python":"0.25.0"}`, status: 'failed', error: 'cassette_miss',
+    })]); // TC-93: the parser runtime and grammar versions are recorded in the index metadata
+    expect(Object.keys((JSON.parse(rows()[0]!.stats as string) as { stage_ms: object }).stage_ms)).toEqual(['inventory', 'chunk', 'mine', 'analysis']);
   });
 
   it('a re-run reuses the same row; a later --visibility that differs is refused (DD-17)', async () => {
@@ -96,7 +103,7 @@ describe('cha index: a valid run creates the snapshot row (FR-01, FR-08, CHA-12)
 
   it('refuses to index another repository into the same database file, adding no row (04 section 4)', async () => {
     await index();
-    expect(await run(['index', '--repo', resolve('.fixtures/history'), '--sha', 'af0eade17a4cfabd51b19075c25cc8045a2dda68',
+    expect(await run(['index', '--repo', resolve('.fixtures/history'), '--sha', HEADS.history,
       '--visibility', 'public', '--db', db, '--json'], ENV)).toBe(2);
     expect(JSON.parse(out)).toMatchObject({ error: { kind: 'invalid', code: 'repo_mismatch' } });
     expect(rows()).toEqual([expect.objectContaining({ repo_root: CONTENT })]);
@@ -204,12 +211,18 @@ describe('CLI contract (FR-32, 04 section 5.4)', () => {
   });
 
   it('commands not built yet exit 2; usage and help', async () => {
-    for (const command of ['risk', 'pack', 'recheck', 'eval', 'purge']) expect(await run([command], ENV)).toBe(2);
+    for (const command of ['pack', 'recheck']) expect(await run([command], ENV)).toBe(2);
     expect(err).toContain('not built yet');
     expect(await run([], ENV)).toBe(2);
     expect(await run(['frobnicate'], ENV)).toBe(2);
     expect(await run(['--help'], ENV)).toBe(0);
     expect(out).toContain('cha index --repo');
+    expect(out).toContain('cha risk --db');
+    expect(out).toContain('cha eval --db <file.sqlite> --questions <file.jsonl> [--run <n>] [--from-log <eval_run>]');
+    expect(out).toContain('cha purge --db <file.sqlite> --yes [--json]');
+    expect(out).toContain('Not built yet: pack, recheck and');
+    expect(out).toContain('cha ask "<question>" [--retrieve-only] --db <file.sqlite> [--snapshot <id>] [--repo <path>] [--json]');
+    expect(out).not.toContain('ask without --retrieve-only');
   });
 
   it('error output is one line on stderr, without control characters, and JSON on stdout with --json', async () => {
@@ -226,5 +239,205 @@ describe('CLI contract (FR-32, 04 section 5.4)', () => {
     expect(err).toContain('not indexed');
     expect(await run(['ask', '--retrieve-only', '--json', '--db', db, '--', 'q'], ENV)).toBe(2);
     expect(JSON.parse(out)).toMatchObject({ error: { kind: 'not_found', code: 'not_indexed' } });
+  });
+});
+
+describe('cha ask without --retrieve-only (CHA-27; FR-25, FR-32, SEC-06, D18)', () => {
+  const QUESTION = 'Where is an owner found by id?';
+  const gitArgs = () => vi.mocked(cp.execFile).mock.calls.map((c) => (c[1] as string[]).join(' '));
+  const qaRows = () => {
+    const d = new Db(db, { readOnly: true });
+    try { return d.prepare('SELECT mode, refused, refusal_reason, error FROM qa_log ORDER BY id').all(); } finally { d.close(); }
+  };
+  let fetches: number;
+
+  // A ready content snapshot at P from the inventory alone: 0 chunks, so an ask is refused no_context with no model call.
+  // stats.doa_files marks a snapshot indexed by Week 2 code, which has the analysis stage and skips .mailmap.
+  beforeEach(async () => {
+    const d = open(db, { create: true });
+    try {
+      const snapshot = upsertSnapshot(d, {
+        repo_root: CONTENT, sha: HEADS.content, commit_time_ms: Date.UTC(2026, 0, 2, 9), visibility: 'public',
+        embed_model: ENV.CHA_EMBEDDING_MODEL, embed_dim: 768, embed_prefix_version: 'none', grammar_versions: '{}', module_root: '', index_prefix: '',
+      });
+      await inventory({ db: d, snapshot, root: CONTENT, config: parseConfig(settingsFromEnv(ENV)), stats: {} });
+      setStats(d, snapshot.id, { doa_files: 0 }, []);
+      setStatus(d, snapshot.id, 'ready');
+    } finally {
+      d.close();
+    }
+    vi.mocked(cp.execFile).mockClear();
+    vi.mocked(cp.spawn).mockClear();
+    fetches = 0;
+    vi.stubGlobal('fetch', () => { fetches++; return Promise.reject(new Error('network')); });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('checks the snapshot commit in its clone with one git call, then refuses (exit 0) with one qa_log row', async () => {
+    expect(await run(['ask', QUESTION, '--db', db], ENV)).toBe(0);
+    expect(out).toBe(`Not found in the codebase at commit ${HEADS.content}.\n`);
+    expect(gitArgs()).toEqual([expect.stringContaining(`rev-parse --verify --quiet --end-of-options ${HEADS.content}^{commit}`)]);
+    expect([vi.mocked(cp.spawn).mock.calls.length, fetches]).toEqual([0, 0]);
+    expect(qaRows()).toEqual([{ mode: 'cha', refused: 1, refusal_reason: 'no_context', error: null }]);
+  });
+
+  it('refuses a snapshot indexed by Week 1 code (no stats.doa_files; it may hold .mailmap chunks) before any git process, model call or row; --retrieve-only still reads it', async () => {
+    const d = new Db(db);
+    try { d.prepare("UPDATE repos SET stats = '{}'").run(); } finally { d.close(); }
+    expect(await run(['ask', QUESTION, '--db', db, '--json'], ENV)).toBe(1);
+    expect(JSON.parse(out)).toMatchObject({ error: { kind: 'conflict', code: 'reindex_needed', message: expect.stringContaining('cha purge') as unknown } });
+    expect([gitCalls(), fetches, qaRows()]).toEqual([0, 0, []]);
+    out = '';
+    expect(await run(['ask', QUESTION, '--retrieve-only', '--db', db], ENV)).toBe(0);
+    expect(out).toContain('no chunks found');
+  });
+
+  it.each([
+    ['a clone without the snapshot commit', () => resolve('.fixtures/history'), 'sha_not_found'],
+    ['a folder outside any git work tree', () => dir, 'bad_repo'],
+  ])('--repo naming %s exits 2 before any model call or row', async (_, repo, code) => {
+    expect(await run(['ask', QUESTION, '--db', db, '--repo', repo(), '--json'], ENV)).toBe(2);
+    expect(JSON.parse(out)).toMatchObject({ error: { kind: 'invalid', code } });
+    expect([fetches, qaRows()]).toEqual([0, []]);
+  });
+
+  it('TC-68: a --db file that is not SQLite exits 1 before any git process or model call', async () => {
+    const junk = join(dir, 'junk.sqlite');
+    writeFileSync(junk, 'this is not a database '.repeat(50));
+    expect(await run(['ask', QUESTION, '--db', junk, '--json'], ENV)).toBe(1);
+    expect(JSON.parse(out)).toMatchObject({ error: { code: 'internal_error' } });
+    expect([gitCalls(), fetches]).toEqual([0, 0]);
+  });
+
+  it.each([
+    ['--repo a missing folder', ['--repo', join(CONTENT, 'nope')]],
+    ['--repo a file', ['--repo', resolve('package.json')]],
+    ['TC-107(a): --condition', ['--condition', 'fts_only']],
+  ])('%s is bad_argument before any git process', async (_, extra) => {
+    expect(await run(['ask', QUESTION, '--db', db, '--json', ...extra], ENV)).toBe(2);
+    expect(JSON.parse(out)).toMatchObject({ error: { code: 'bad_argument' } });
+    expect([gitCalls(), fetches, qaRows()]).toEqual([0, 0, []]);
+  });
+});
+
+describe('cha risk (CHA-24; FR-13, FR-17, FR-32; TC-21, TC-26, TC-68, TC-70)', () => {
+  const HISTORY = resolve('.fixtures/history');
+  const valid = new Ajv().compile(RISK_REPORT_SCHEMA);
+  const risk = (extra: string[], env: Record<string, string> = ENV) => run(['risk', '--db', db, ...extra], env);
+  const sql = (statement: string, ...params: string[]) => {
+    const d = new Db(db);
+    try { d.prepare(statement).run(...params); } finally { d.close(); }
+  };
+  let fetches: number;
+
+  // A ready history snapshot with module root src, from the stages before embedding (cha risk reads no vector), with
+  // the embedding settings ENV selects (DD-15). The git spy is cleared afterwards: cha risk itself must start no git.
+  beforeEach(async () => {
+    const d = open(db, { create: true });
+    try {
+      const snapshot = upsertSnapshot(d, {
+        repo_root: HISTORY, sha: HEADS.history, commit_time_ms: Date.UTC(2026, 0, 30, 9), visibility: 'public',
+        embed_model: ENV.CHA_EMBEDDING_MODEL, embed_dim: 768, embed_prefix_version: 'none', grammar_versions: '{}', module_root: 'src', index_prefix: '',
+      });
+      const ctx = { db: d, snapshot, root: HISTORY, salt: ENV.CHA_SALT, config: parseConfig({ ...settingsFromEnv(ENV), moduleRoot: 'src' }),
+        stats: {} as Record<string, unknown>, warnings: [] as object[] };
+      await inventory(ctx);
+      await mine(ctx);
+      analyse(ctx);
+      setStats(d, snapshot.id, ctx.stats, ctx.warnings);
+      setStatus(d, snapshot.id, 'ready');
+    } finally {
+      d.close();
+    }
+    vi.mocked(cp.execFile).mockClear();
+    vi.mocked(cp.spawn).mockClear();
+    fetches = 0;
+    vi.stubGlobal('fetch', () => { fetches++; return Promise.reject(new Error('network')); });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('TC-21: --module owner --json gives 3 knowledge islands (75%) and 1 no clear author (25%), with no git, request or notice', async () => {
+    expect(await risk(['--module', 'owner', '--json'])).toBe(0);
+    const r = JSON.parse(out) as RiskReport;
+    expect(r.module).toBe('owner');
+    expect(r.modules).toEqual([expect.objectContaining({ module: 'owner', files: 4, knowledge_islands: 3, islands_pct: 75, no_clear_author: 1, no_clear_author_pct: 25 })]);
+    expect(r.files.map((f) => f.path)).toEqual(['src/owner/OwnerDefaults.java', 'src/owner/OwnerMapper.java', 'src/owner/OwnerService.java', 'src/owner/OwnerValidator.java']);
+    expect(r.truck_factor).toEqual({ value: null, status: 'inconclusive', authors_to_consult: [] }); // thin history (FR-16)
+    expect(valid(r)).toBe(true);
+    expect(out.split('\n')).toEqual([expect.stringMatching(/^\{.*\}$/), '']); // one JSON line
+    expect([gitCalls(), fetches, err]).toEqual([0, 0, '']);
+  });
+
+  it('TC-26: --json validates against the schema and lists every module and non-skipped file exactly once', async () => {
+    expect(await risk(['--json'])).toBe(0);
+    const r = JSON.parse(out) as RiskReport;
+    expect(valid(r), JSON.stringify(valid.errors)).toBe(true);
+    const d = new Db(db, { readOnly: true });
+    try {
+      const kept = d.prepare('SELECT path, module FROM files WHERE skip_reason IS NULL ORDER BY path').all() as { path: string; module: string }[];
+      expect(r.files.map((f) => f.path)).toEqual(kept.map((k) => k.path));
+      expect(r.modules.map((m) => m.module).sort()).toEqual([...new Set(kept.map((k) => k.module))].sort());
+    } finally {
+      d.close();
+    }
+    expect(r.files.filter((f) => f.main_author).every((f) => typeof f.main_author_inactive === 'boolean')).toBe(true);
+    expect(r.files.every((f) => f.hotspot_rank === 'not computed')).toBe(true); // unbuilt metric (CHA-37, M4)
+    expect(r.excluded_identities).toEqual(['dependabot[bot]']); // TC-18
+  });
+
+  it('prints Markdown by default', async () => {
+    expect(await risk([])).toBe(0);
+    expect(out).toContain('# Knowledge risk');
+    expect(out).toContain('| owner | 4 | 3 (75%) | 0 | 1 (25%) | inconclusive |');
+    expect(out).toContain('| src/vet/VetRepository.java | vet | 1 | Asha Rao | 2026-01-11 | yes | no | not computed |');
+    expect(out).toContain('Excluded identities (bots): dependabot\\[bot\\]');
+    expect([gitCalls(), fetches, err]).toEqual([0, 0, '']);
+  });
+
+  it('escapes DEL and C1 control characters in JSON and strips them from Markdown (D3, SEC-05)', async () => {
+    sql('UPDATE authors SET display_name = ? WHERE display_name = ?', 'Avery\u009b[31mLane\u007f', 'Avery Lane');
+    expect(await risk(['--json'])).toBe(0);
+    expect(out).not.toMatch(/[\u007f-\u009f]/);
+    expect(out).toContain('Avery\\u009b[31mLane\\u007f');
+    expect((JSON.parse(out) as RiskReport).files.find((f) => f.path === 'src/owner/OwnerService.java')!.main_author!.display_name)
+      .toBe('Avery\u009b[31mLane\u007f');
+    out = '';
+    expect(await risk([])).toBe(0);
+    expect(out).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/);
+    expect(out).toContain('| Avery\\[31mLane |');
+  });
+
+  it.each([
+    ['an unknown option', ['--frobnicate'], 'bad_argument'],
+    ['a positional argument', ['owner'], 'bad_argument'],
+    ['an empty --module', ['--module', ''], 'bad_argument'],
+    ['--snapshot 0', ['--snapshot', '0'], 'bad_argument'],
+    ['--snapshot abc', ['--snapshot', 'abc'], 'bad_argument'],
+    ['an absent --snapshot', ['--snapshot', '99'], 'unknown_snapshot'],
+    ['an unknown module (SEC-06)', ['--module', 'nope'], 'unknown_module'],
+  ])('%s exits 2 (TC-70)', async (_, extra, code) => {
+    expect(await risk([...extra, '--json'])).toBe(2);
+    expect(JSON.parse(out)).toMatchObject({ error: { code } });
+    expect(gitCalls()).toBe(0);
+  });
+
+  it('settings and database errors exit 2 or 1 as 04 section 5.4 says (TC-68)', async () => {
+    const code = async (argv: string[], env: Record<string, string> = ENV) => {
+      out = '';
+      const exit = await run([...argv, '--json'], env);
+      return [exit, (JSON.parse(out) as { error: { code: string } }).error.code];
+    };
+    expect(await code(['risk'])).toEqual([2, 'bad_argument']); // no --db
+    expect(await code(['risk', '--db', db], { ...ENV, CHA_GENERATION_MODEL: '' })).toEqual([2, 'bad_setting']);
+    expect(await code(['risk', '--db', join(dir, 'missing.sqlite')])).toEqual([2, 'not_indexed']);
+    new Db(join(dir, 'empty.sqlite')).close(); // SQLite, user_version 0
+    expect(await code(['risk', '--db', join(dir, 'empty.sqlite')])).toEqual([2, 'not_indexed']);
+    writeFileSync(join(dir, 'junk.sqlite'), 'this is not a database '.repeat(50));
+    expect(await code(['risk', '--db', join(dir, 'junk.sqlite')])).toEqual([1, 'internal_error']);
+    expect(await code(['risk', '--db', db], { ...ENV, CHA_EMBEDDING_MODEL: 'another-model' })).toEqual([1, 'reindex_needed']);
+    sql("UPDATE repos SET status = 'failed', error = 'cassette_miss'");
+    expect(await code(['risk', '--db', db])).toEqual([1, 'not_ready']);
+    expect(await code(['risk', '--db', db, '--snapshot', '1'])).toEqual([1, 'not_ready']);
+    expect([gitCalls(), fetches]).toEqual([0, 0]);
   });
 });

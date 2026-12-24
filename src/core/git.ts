@@ -2,7 +2,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
-import { ChaError, isFullSha } from './config';
+import { ChaError, isFullSha, safeRelPath } from './config';
 
 export class GitError extends Error {
   constructor(message: string, readonly exitCode: number | null) {
@@ -196,6 +196,17 @@ export async function resolveCommit(root: string, rev: string): Promise<string> 
 
 function requireSha(sha: string): void {
   if (!isFullSha(sha)) throw new ChaError('invalid', 'bad_sha', 'Expected a full hexadecimal commit SHA.');
+}
+
+/**
+ * One file's bytes at a commit, `git show <sha>:<path>` (ADR-009): the validator's re-read (FR-22), later the
+ * open-citation check (FR-42) and recheck (FR-31). No `--` is needed: the object name starts with the validated hex SHA.
+ * The path must be a safe relative repository path (callers check it first; this guard keeps `../` and `:./` forms out).
+ */
+export async function showBlob(root: string, sha: string, path: string): Promise<Buffer> {
+  requireSha(sha);
+  if (!safeRelPath(path)) throw new Error(`Unreadable object name for ${JSON.stringify(path)}`);
+  return await git(root, ['show', `${sha}:${path}`]);
 }
 
 /** Committer time of the commit, in milliseconds (repos.commit_time_ms). */
