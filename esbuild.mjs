@@ -1,5 +1,6 @@
 // esbuild.mjs (04 section 8.2)
 import * as esbuild from 'esbuild';
+import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const production = process.argv.includes('--production');
@@ -9,6 +10,13 @@ const common = {
   // createRequire(import.meta.url) breaks inside a CJS bundle. Force the CommonJS build instead.
   alias: { 'web-tree-sitter': './node_modules/web-tree-sitter/web-tree-sitter.cjs' },
 };
+// The peer-study tools record the commit they were built from in every session file (design F11); "-dirty" when eval/ or
+// src/ had uncommitted changes. Not part of the VSIX (package.json `files` never lists dist/study_*.js).
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+let toolsCommit = 'unknown';
+try {
+  toolsCommit = `${git('rev-parse', 'HEAD')}${git('status', '--porcelain', '--', 'eval', 'src') ? '-dirty' : ''}`;
+} catch { /* no git: "unknown" */ }
 const [extension] = await Promise.all([
   esbuild.build({ ...common, entryPoints: ['src/extension/extension.ts'], outfile: 'dist/extension.js',
                   format: 'cjs', platform: 'node', external: ['vscode', 'node:sqlite'], metafile: true }),
@@ -16,6 +24,10 @@ const [extension] = await Promise.all([
                   format: 'cjs', platform: 'node', external: ['node:sqlite'] }),
   esbuild.build({ ...common, entryPoints: ['src/webview/ask.ts'], outfile: 'media/ask.js',
                   format: 'iife', platform: 'browser' }),
+  // 07 CHA-45a/45b: separate Node programs, never imported by src/ (SEC-05, FR-36). Each entry is its own bundle; the shared
+  // eval/study_protocol.ts has no entry point, so no bundle runs another tool's main.
+  esbuild.build({ ...common, entryPoints: ['eval/study_chat.ts', 'eval/study_session.ts', 'eval/study_analysis.ts'], outdir: 'dist',
+                  format: 'cjs', platform: 'node', external: ['node:sqlite'], define: { CHA_TOOLS_COMMIT: JSON.stringify(toolsCommit) } }),
 ]);
 mkdirSync('dist', { recursive: true });
 copyFileSync('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'dist/web-tree-sitter.wasm');

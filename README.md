@@ -23,7 +23,8 @@ Scope: public open-source Java (first) and Python repositories, one repository a
 
 ## Status
 
-- **Week 3 built ahead of schedule (24 December 2026): extension v1 and the evaluation code** (07 DL-32, DL-33), on branch `week-3`, pending the student's review and commit. CHA: Index Repository, the Ask view with verified citations that open in the editor, the Knowledge Risk tree, the status bar, the API key commands with SecretStorage, the truck factor, the `no_retrieval` baseline and blind grading sheets. They pass on the generated fixtures with synthetic recorded responses and no API key (1019 unit tests; extension suites of 31 and 35 tests in VS Code 1.151.1). Until CHA-82 adds the data-egress notice (W4), the extension runs only with `CHA_LLM_MODE=replay`. Not done, because they need the student: the evaluation module, questions and freeze, run 1, grading, the truck-factor comparison with the reference tool, and the manual accessibility pass; Switch Provider and Purge are still stubs.
+- **Week 4 built ahead of schedule (24 December 2026): the rest of extension v1 and the peer-study tools' code** (07 DL-34, DL-35), on branch `week-4`, pending the student's review and commit. The data-egress notice and the cloud block (the extension now runs live, record and replay), Switch Provider, Index progress with Cancel, Purge Index, CLI parity tests, VSIX packaging and an installed-VSIX smoke test in CI, an extension end-to-end test, the vector benchmark, and the study chat, timer and analysis tools. They pass on the generated fixtures with no API key (1123 unit tests; extension suites of 40, 65 and 12 tests in VS Code 1.151.1), except TC-125's responsiveness check, which still fails in some runs on the development laptop (07 R-26). Not done, because they need the student: the M3 gate and that check's fix, the first CI run on GitHub, the manual checks (installing the VSIX, Restricted Mode, keyboard and high contrast), a live run with a key, an idle benchmark re-run, confirming the proposed defaults (07 DL-34), and the study materials, pilot and tags.
+- **Week 3 built ahead of schedule (24 December 2026): extension v1 and the evaluation code** (07 DL-32, DL-33), on branch `week-3`, merged in PR #89. CHA: Index Repository, the Ask view with verified citations that open in the editor, the Knowledge Risk tree, the status bar, the API key commands with SecretStorage, the truck factor, the `no_retrieval` baseline and blind grading sheets. They pass on the generated fixtures with synthetic recorded responses and no API key (1019 unit tests; extension suites of 31 and 35 tests in VS Code 1.151.1). Until CHA-82 added the data-egress notice (Week 4), the extension ran only with `CHA_LLM_MODE=replay`. Not done, because they need the student: the evaluation module, questions and freeze, run 1, grading, the truck-factor comparison with the reference tool, and the manual accessibility pass. Switch Provider and Purge were stubs until Week 4.
 - **Weeks 1 and 2 built ahead of schedule (22–23 December 2026), CLI only.** Indexing, retrieval and git mining (07 DL-28, DL-29) and the M2 cut: `cha risk`, `cha ask` with verified citations and refusals, `cha eval`, `cha purge` and their security tests (07 DL-30, DL-31). They pass on the generated fixtures with no API key. Not done, because they need the student's key or PetClinic: real cassettes, the PetClinic SHA and the 30 development questions, the first live numbers and the M2 demo. Packs and recheck are still a plan.
 - **Week 0 scaffold built (22 December 2026).** The manifest, build, lint, CI workflows, fixture builder v0, the three W0 spikes and the extension smoke test exist and pass locally: lint, typecheck, 7 unit tests and 5 extension tests in VS Code 1.151.1. All three spikes passed, two of them after small fixes (07 DL-23 to DL-26). Not done, because they are the student's: the interviews, the model checks with an API key (CHA-07), the PetClinic SHA and development questions (CHA-09), and GitHub milestones and issues.
 - **The pivot.** On 22 December 2026 the student chose an all-in-one TypeScript extension, plus a headless Node CLI over the same core, over the recommended thin client (a TypeScript extension over the v1 Python backend). The extension becomes the main interface after the M2 CLI cut (07 DL-13; 04 ADR-011). 07 section 4.2 estimates its cost at about 39 h of new extension and spike issues.
@@ -92,10 +93,10 @@ docs/                     00 (earlier report) and 01–07 (this planning set)
 package.json              extension manifest: commands; activity-bar container "CHA" with the Ask webview view and the
                           Knowledge Risk and Open Questions tree views; settings; untrustedWorkspaces {supported: false};
                           no "*" activation; no telemetry; exact pins and npm scripts
-esbuild.mjs               entries: extension (cjs, node, vscode external), cli (node), webview (browser)
+esbuild.mjs               entries: extension (cjs, node, vscode external), cli (node), webview (browser), study tools (node)
 tsconfig.json             strict
 eslint.config.mjs         typescript-eslint recommendedTypeChecked; no 'vscode' import under src/core/
-.vscodeignore, .vscode-test.mjs, .vscode/launch.json (F5)
+.vscode-test.mjs, .vscode/launch.json (F5); no .vscodeignore: package.json "files" lists what ships (test/vsix-files.txt)
 src/core/                 all domain logic, zero 'vscode' imports (config.ts holds validated settings, 04 section 3.1)
   store.ts                node:sqlite; one DB file per repository; FTS5 (BM25); Float32 BLOB embeddings with model, dims, prefix
   git.ts                  git CLI via execFile/spawn with argument arrays, no shell, '--' before paths
@@ -112,9 +113,11 @@ src/webview/ask.ts        webview script source, bundled to media/
 src/cli/cha.ts            headless CLI (node:util parseArgs): index | ask | risk | pack | recheck | eval | purge
 media/                    webview script and CSS
 grammars/                 vendored tree-sitter-java 0.23.5 and tree-sitter-python 0.25.0 .wasm
-eval/                     questions/*.jsonl, run_eval.ts, rubric.md, cassettes/, judge.ts, study_chat.ts
+eval/                     questions/*.jsonl, run_eval.ts, rubric.md, cassettes/, judge.ts, study_chat.ts, study_session.ts,
+                          study_analysis.ts, study_protocol.ts, study/ (data/ and private/ are git-ignored)
 test/                     unit/ (Vitest), extension/ (Mocha via @vscode/test-cli), fixtures/ (fixture-repository builder)
-.github/workflows/        ci.yml (lint, typecheck, unit, extension under xvfb-run, eval replay, VSIX artifact; no secrets)
+.github/workflows/        ci.yml (lint, typecheck, unit, extension under xvfb-run with the VSIX package, check, artifact and
+                          installed smoke, eval replay; no secrets)
                           eval-live.yml (manual dispatch with the API key secret)
 ```
 
@@ -124,16 +127,25 @@ Clone into a folder whose path has **no spaces** and is **not cloud-synced**: VS
 
 ```bash
 npm ci                        # exact pins from the committed lockfile
-npm run build                 # dist/extension.js, dist/cli.js, media/ask.js, dist/web-tree-sitter.wasm
+npm run build                 # dist/extension.js, dist/cli.js, media/ask.js, dist/web-tree-sitter.wasm, dist/study_*.js
 node test/fixtures/build.mts  # deterministic fixture repositories in .fixtures/
 npm run lint && npm run typecheck
 npm run test:unit             # Vitest: repository rules, fixture HEADs, Node-side spikes
-npm run test:ext              # downloads VS Code 1.151.1 once, records synthetic cassettes, then the history and content suites
+npm run test:ext              # downloads VS Code 1.151.1 once, records synthetic cassettes, then the history, content and multi suites
 node dist/cli.js spike        # the three W0 spikes from the CLI bundle
 npm run package               # production build, then cha-0.0.1.vsix (16 files; allowlist in package.json "files")
+unzip -Z1 cha-0.0.1.vsix | LC_ALL=C sort | diff test/vsix-files.txt -  # CI's content check (TQ-22): exactly these files ship
+CHA_VSIX=$PWD/cha-0.0.1.vsix npm run test:ext  # the suites above, then installs the VSIX in the test VS Code and smoke-tests it
+CHA_BENCH=1 npx vitest run test/unit/retrieval.test.mts --reporter=default --silent=false  # vector ceiling benchmark (TC-134 b), prints a table
 ```
 
-Press **F5** to open the Extension Development Host on `.fixtures/history`: the CHA icon shows the Ask view, the Knowledge Risk tree and the Open Questions placeholder. Index Repository and the API key commands work; Switch Provider and Purge Index are stubs. Until CHA-82 (W4), Index and Ask run only with `CHA_LLM_MODE=replay` in the Extension Development Host's environment and recorded responses in `CHA_CASSETTE_DIR` (an absolute folder; default `<globalStorageUri>/cassettes`); otherwise they stop with an error asking for `CHA_LLM_MODE=replay` (code `not_built`). `.vscode/launch.json` sets neither yet.
+CI's extension job packages the VSIX after its tests, from the production bundle they ran against (vsce without a rebuild, no `--target`). It checks the listing against `test/vsix-files.txt` and that `extension.vsixmanifest` names no `TargetPlatform`, writes the size (next to the previous run's) and the SHA-256 to the job summary, uploads the `cha-vsix` artifact (a zip holding `cha-0.0.1.vsix`), then installs that file and runs its smoke test. A study or release VSIX comes only from the push run on `main` for the tagged commit, never from a pull_request run, which builds GitHub's merge commit. Record the SHA-256 of the downloaded file: the zip is not byte-reproducible.
+
+The benchmark is not run in CI. It builds a synthetic 50,000 × 768 database in the temporary folder (about 150 MiB, removed afterwards); `CHA_BENCH_DB=<file.sqlite>` measures that database's newest ready snapshot instead, read-only, and prints only counts and timings. `--reporter=default --silent=false` keeps the table visible. Without them, the table did not print when a coding agent ran Vitest.
+
+Press **F5** to open the Extension Development Host on `.fixtures/history`: the CHA icon shows the Ask view, the Knowledge Risk tree and the Open Questions placeholder. Index Repository (with a progress notification and Cancel), Switch Provider, Purge Index and the API key commands work. Purge Index deletes the repository's index after a modal that names the repository and the database file and lists every path it removes (SEC-09); the Gemini API key and the author-hash salt stay. `.vscode/launch.json` sets no `CHA_LLM_MODE`, so the Extension Development Host runs live: the first Index or Ask of a repository shows the data-egress notice (accepted once per repository's index), then needs a key set with CHA: Set Gemini API Key (the host's `GEMINI_API_KEY` is never read), unless `cha.blockCloudProviders` refuses every cloud call first. `CHA_LLM_MODE=replay` with recorded responses in `CHA_CASSETTE_DIR` (an absolute folder; default `<globalStorageUri>/cassettes`) needs no key and shows no notice. `CHA_LLM_MODE=record` is a developer mode: it writes the redacted request text (chunks and questions) to the cassette folder, which Purge Index does not delete; delete it by hand.
+
+**Peer-study tools** (05 sections 5–6; 07 CHA-45a, CHA-45b). `npm run build` also bundles `dist/study_chat.js` (the LN chat), `dist/study_session.js` (the session timer) and `dist/study_analysis.js` (`assign`, `sheet`, `sample`, `kappa`, `asks`, `analyse`); run them with `node <cha>/dist/study_<tool>.js --help`. They are never packaged in the VSIX. The chat refuses `CHA_LLM_MODE=record`, runs live in sessions, and prints the data-egress notice to standard error before its first call. Session files, sheets and keys go to `eval/study/data/` and peer sets to `eval/study/private/`, both git-ignored; only the text-free `analyse --out` JSON may be committed. Their defaults are proposed, for the student to confirm (07 DL-34).
 
 ## Quickstart (planned: works from M1 to M3)
 
@@ -144,8 +156,8 @@ git clone -c core.autocrlf=false <this-repo-url> cha && cd cha
 npm ci                                    # exact pins from the committed lockfile
 npm run build                             # dist/extension.js, dist/cli.js, media/ask.js
 # Development: press F5 in VS Code to open the Extension Development Host, then open and trust a folder.
-# Or package and install the extension:
-npx @vscode/vsce package                  # produces cha-<version>.vsix
+# Or package and install the extension (or take cha-<version>.vsix from the cha-vsix artifact of a ci.yml push run):
+npm run package                           # production build, then cha-<version>.vsix
 code --install-extension cha-<version>.vsix
 ```
 
@@ -232,11 +244,35 @@ Pins as read on 22 December 2026 and used in 04 section 8.7. They are re-verifie
 
 Deliberately not used: the Chat Participant API, which the VS Code docs mark as deprecated ([Chat Participant API guide](https://code.visualstudio.com/api/extension-guides/ai/chat)); `vscode.lm` in the core; sql.js (no FTS5 in its default build, local test); better-sqlite3, sqlite-vec and LanceDB, because native modules need platform-specific VSIX packages ([Publishing Extensions](https://code.visualstudio.com/api/working-with-extensions/publishing-extension)); isomorphic-git and the VS Code Git API as the data source; MSW and Polly.js; telemetry packages; an ORM, an agent framework and a vector database (04 section 8.7, ADR-012 to ADR-020).
 
-**Known ceilings.** CHA is a single-user local tool that opens no listening port (SEC-08). The validator proves that a cited quote exists in the cited lines, not that it supports the claim. Brute-force vectors are supported up to about 50,000 chunks at 768 dimensions (proposed, NFR-18); one benchmark on one laptop measured about 150 MiB and about 0.1 s per query (local test, indicative only). Synchronous SQLite and WASM parsing share the extension-host thread, so indexing yields between batches (ADR-022). VS Code for the Web is unsupported, and remote hosts and macOS are not verified. See 04 section 11 for the rest, each with an upgrade path.
+**Known ceilings.** CHA is a single-user local tool that opens no listening port (SEC-08). The validator proves that a cited quote exists in the cited lines, not that it supports the claim. Brute-force vectors are supported up to about 50,000 chunks at 768 dimensions, 38.4 million stored floats (proposed, NFR-18); above that, indexing warns and still completes. The measured memory and query time are under Results, Tested ceilings. Synchronous SQLite and WASM parsing share the extension-host thread, so indexing yields between batches and writes the index in SQLite's WAL mode (ADR-022); on the development laptop some steps still exceed NFR-17's 200 ms (07 R-26, open). Purge Index sees only this window's index and Ask: another window or a `cha` process holding the file is not detected, and on Windows the delete then fails and asks you to run it again. VS Code for the Web is unsupported, and remote hosts and macOS are not verified. See 04 section 11 for the rest, each with an upgrade path.
 
 ## Results
 
 None yet. At M5 this section will summarise `eval/report.md`: every 05 target marked Met, Missed or Not run, with n, and every requirement cut by 07's ladder listed as a stated miss. Any failure is stated in the first line (05 section 9.3). The tested ceilings are recorded here too: indexing time (NFR-02) and the vector benchmark (NFR-18, CHA-87).
+
+### Tested ceilings
+
+- **Vector benchmark (NFR-18, 06 TC-134 b, CHA-87).** Latest run on 24 Dec 2026, on the development
+  laptop (Windows 11, Intel Core i5-1135G7 with 4 cores and 8 threads, 16 GB) under Node 22.23.1 (Vitest's Node, not the
+  extension host's 24.22.3), with `loadVectors` reading in keyset pages (07 DL-35). Input: a synthetic database of
+  50,000 × 768 vectors (38,400,000 floats, exactly the ceiling) and 100 random top-20 query vectors. **Another agent's
+  builds and tests were running on the same machine** (29 node processes; CPU load not captured), so the timings are noisy
+  upper bounds. Pending a re-run on an idle machine at the M3 gate:
+  - **Memory: Met.** One load holds 146.7 MiB after a forced GC (target ≤ 200 MiB); the matrix itself is 146.5 MiB. A load
+    allocates about 225 MiB before garbage collection.
+  - **Scan time: Missed.** p50 / p95 / max were 162.8 / 225.9 / 299.8 ms (target p95 ≤ 200 ms).
+  - **Loading the vectors.** With no vector cache, `loadVectors` reads the vectors from SQLite on every Ask. Its median /
+    max over 5 loads was 688.4 / 789.5 ms, under the 1 s rule for adding a cache (Week 3 E6). Two runs earlier that day,
+    before keyset paging and also on a busy machine (CPU load 26% before and 51% after the later one), gave medians of
+    1,609.5 and 1,813.6 ms. The cache decision is the student's after the idle re-run.
+  - **Longest synchronous step: Missed.** The longest step during the loads was 309.6 ms against NFR-17's 200 ms: one
+    5,000-row page, with its per-row copy and garbage collection. This is the event-loop delay maximum, which reads up to
+    one timer tick (about 16 ms on Windows) above the real step.
+  - **Evaluation module (05 metric 17): not measured yet.** The student measures it after `eval-v1-frozen` with
+    `CHA_BENCH_DB=<file.sqlite>`. That run times random query vectors, not the evaluation questions.
+- **Indexing responsiveness (NFR-17, 06 TC-125).** On the generated 5,000-file fixture, on the same laptop: Cancel took
+  effect in 73–332 ms (target ≤ 2 s) and the re-run matched the CLI's counts. The 200 ms stall bound failed in 2 of 7 runs
+  at the last check (324 and 326 ms), after WAL cut the failures from 6 of 8 runs. The fix is open (07 R-26).
 
 ## AI assistance
 

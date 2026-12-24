@@ -2,9 +2,10 @@
 // its database path, the settings, the model start, the Output channel and the error text. Core is imported lazily inside
 // the functions, so activation loads none of it (NFR-16).
 import { existsSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import * as vscode from 'vscode';
 import type { ChaError, Config } from '../core/config';
+import type { LlmMode } from '../core/llm';
 import { API_KEY, indexState, plain, repoKey, type Status } from './state';
 
 let ext: vscode.ExtensionContext | undefined;
@@ -81,7 +82,7 @@ function blockSetting(c = vscode.workspace.getConfiguration('cha')): unknown {
 /**
  * Raw settings for parseConfig, read at each command (04 section 3.13.7). DD-16: provider and tier from user settings only,
  * so a workspace cannot declare the paid tier; unset falls through to parseConfig's defaults, which equal the manifest's.
- * ponytail: CHA-82 verifies the DD-16 mechanism (04 section 8.8); this is the W3 reader it replaces or keeps.
+ * Checked in a real multi-root window by the `multi` test configuration (CHA-82, 04 section 8.8).
  */
 export function readSettings(): Record<string, unknown> {
   const c = vscode.workspace.getConfiguration('cha');
@@ -143,20 +144,41 @@ export async function readStatus(): Promise<Status> {
 }
 
 /**
- * E3: until CHA-82 builds the egress notice and the block UI, only replay runs; checked before any prompt, file or snapshot
- * read. The cassette folder is CHA_CASSETTE_DIR, which must be absolute here (the host's working folder is not CHA's), or
+ * 04 section 3.8.1: the model mode (CHA_LLM_MODE; unset is live) and the cassette folder, checked before any prompt, file or
+ * snapshot read. Live and record are gated by the block, the egress notice and the SecretStorage key (CHA-82; E3 ended). The
+ * cassette folder is CHA_CASSETTE_DIR, which must be absolute here (the host's working folder is not CHA's), or
  * <globalStorageUri>/cassettes (never a working-folder path).
+ * ponytail: record mode (a developer and test mode, env only) writes redacted prompts to the cassette folder, which Purge does
+ * not delete (design F2; README); refusing record outside Development and Test extensionMode is the upgrade path.
  */
-export async function modelMode(): Promise<{ mode: 'replay'; dir: string }> {
+export async function modelMode(): Promise<{ mode: LlmMode; dir: string }> {
   const { ChaError, llmModeFromEnv } = await import('../core/config.js');
   const { mode } = llmModeFromEnv(process.env);
-  if (mode !== 'replay') { // CHA-82 deletes this guard
-    throw new ChaError('invalid', 'not_built',
-      'CHA runs only from recorded responses until the data-egress notice is built (CHA-82): set CHA_LLM_MODE=replay.');
-  }
   const dir = process.env.CHA_CASSETTE_DIR || join(context().globalStorageUri.fsPath, 'cassettes');
   if (!isAbsolute(dir)) throw new ChaError('invalid', 'bad_setting', 'CHA_CASSETTE_DIR must be an absolute folder for the extension (04 section 3.8.1).');
   return { mode, dir };
+}
+
+/**
+ * SEC-16c (04 section 3.13.7): the modal before a repository's first cloud call. It names the provider, what is sent and the
+ * data terms (the button opens them and asks again). Returns whether calls may go ahead; the caller records an acceptance.
+ * Replay sends nothing, so callers do not ask then. Callers read cloudBlocked() again after it (SEC-16a), so a block switched
+ * on while it is open refuses; one switched on later aborts the running command (extension.ts stopCloudRuns).
+ */
+export async function acceptEgress(config: Config, root: string): Promise<boolean> {
+  const { egressNotice, GEMINI_TERMS } = await import('../core/redact.js');
+  const [send, terms] = ['Send to Gemini', 'Open Data Terms'];
+  for (;;) {
+    const pick = await vscode.window.showWarningMessage(`CHA: send code from ${plain(basename(root))} to the Gemini API?`, {
+      modal: true,
+      detail: `${egressNotice(config.geminiTier)}\nData terms: ${GEMINI_TERMS}\nAsked once per repository; purging its index asks again.`,
+    }, send, terms);
+    if (pick !== terms) {
+      log(`event=notice action=${pick === send ? 'accept' : 'decline'}`);
+      return pick === send;
+    }
+    await vscode.env.openExternal(vscode.Uri.parse(GEMINI_TERMS));
+  }
 }
 
 /**
@@ -171,8 +193,11 @@ export async function modelMode(): Promise<{ mode: 'replay'; dir: string }> {
  * ponytail: per-call configuration in llm.ts is the upgrade path, which would let every pair run side by side.
  */
 export async function prepareModel(config: Config): Promise<(index?: boolean) => () => void> {
-  const [{ configure }, { ChaError }, { mode, dir }] = await Promise.all([import('../core/llm.js'), import('../core/config.js'), modelMode()]);
+  const [{ configure, requireKey }, { ChaError }, { mode, dir }] = await Promise.all([import('../core/llm.js'), import('../core/config.js'), modelMode()]);
   const key = await context().secrets.get(API_KEY);
+  // R1: configure() clears llm.ts before its checks, and a running index or Ask reads it; its one refusal possible here (no key
+  // in live or record; parseConfig refused ollama) comes first, so a refused start never touches it.
+  requireKey(mode, key);
   return (index) => {
     if (index && askConflict(config)) throw new ChaError('conflict', 'ask_running', ASK_RUNNING);
     if (!index && runConfig && differs(runConfig, config, EMBEDDING)) {

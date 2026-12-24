@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseConfig, type Config } from '../../src/core/config.js';
-import { cassetteKey, configure, embed, generateJson, limits, type LlmMode } from '../../src/core/llm.js';
+import { cassetteKey, configure, embed, generateJson, limits, requireKey, type LlmMode } from '../../src/core/llm.js';
 import { scanSecrets } from '../../src/core/redact.js';
 import { fakeKey, fileText } from './harness.mjs';
 
@@ -80,6 +80,17 @@ describe('configure (NFR-07, SEC-02 not-built error, SEC-17)', () => {
 
   it('needs no key in replay mode', () => {
     expect(() => use('replay', undefined)).not.toThrow();
+  });
+
+  it('requireKey: the check configure makes, on its own, so the extension refuses before configure clears llm.ts (R1, 4.4.6)', async () => {
+    use('replay', undefined);
+    for (const mode of ['live', 'record'] as const) {
+      for (const key of [undefined, '']) expect(() => requireKey(mode, key)).toThrow(expect.objectContaining({ kind: 'policy', code: 'no_api_key' }));
+      expect(() => requireKey(mode, KEY)).not.toThrow();
+    }
+    expect(() => requireKey('replay', undefined)).not.toThrow();
+    // A refusal changes nothing: the replay configuration is still there (a cassette miss, not "configure() must be called").
+    await expect(generateJson('p', SCHEMA)).rejects.toMatchObject({ code: 'cassette_miss' });
   });
 });
 

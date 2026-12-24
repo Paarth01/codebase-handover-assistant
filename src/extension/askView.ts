@@ -5,7 +5,7 @@
 import { readFile } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import type { Database } from '../core/store';
-import { currentRepo, log, modelMode, readSettings, report, startModel, userMessage } from './host';
+import { acceptEgress, cloudBlocked, currentRepo, log, modelMode, readSettings, report, startModel, userMessage } from './host';
 import type { ToWebview } from './protocol';
 import { indexSentence, plain, type Status } from './state';
 
@@ -26,11 +26,15 @@ let latest: ToWebview | undefined; // the newest pending, answer or error, re-po
 // FR-42: refs resolve in the database of the newest answer shown, as a qa_log id is local to one database. Kept in
 // workspaceState, so the answer the view restores after a reload (A9) still opens.
 const ANSWER_DB = 'cha.answerDb';
+const PURGED = 'cha.purgedNotice'; // set while a purge's notice waits for the view's next `ready` (forgetDatabase)
+const PURGED_NOTICE: ToWebview = { type: 'error', requestId: 'purged',
+  message: 'The index this answer came from was purged, so its citations no longer open. Index the repository again to ask.' };
 let memento: vscode.Memento | undefined;
 // The newest answer and the database it replaced: a cancel of it that arrives after it (the view then drops it and keeps
 // the answer before) puts that database back.
 let answered: { requestId: string; db: string | undefined } | undefined;
 let inflight: { requestId: string; controller: AbortController } | undefined;
+let openDbs = 0; // Asks holding their database open, from store.open to their finally (past a result or a cancel)
 const readyWaiters: (() => void)[] = [];
 let snapshotWaiter: ((s: ViewSnapshot) => void) | undefined;
 let refreshStatus = (): Promise<void> => Promise.resolve(); // the status bar's refresh, which posts the state (postStatus)
@@ -114,6 +118,10 @@ async function handle(raw: unknown): Promise<string | undefined> {
     case 'ready':
       live = true;
       await refreshStatus(); // the state, through the status bar's queue, so the last read wins in both (S13)
+      if (memento?.get(PURGED)) { // a purge while the view was not live, maybe before a window reload (forgetDatabase)
+        latest ??= PURGED_NOTICE;
+        await memento.update(PURGED, undefined);
+      }
       if (latest) await post(latest);
       for (const resolve of readyWaiters.splice(0)) resolve();
       return undefined;
@@ -150,10 +158,39 @@ export async function postStatus(s: Status): Promise<void> {
   await post({ type: 'state', index: indexSentence(s.index), provider: s.provider === 'ollama' ? 'local' : 'cloud', cloudBlocked: s.blocked });
 }
 
-/** deactivate() (04 section 3.13.1, A8): a running Ask stops waiting on the model; its result, if any, is dropped. */
-export function abortAsk(): void {
-  inflight?.controller.abort();
+/** CHA-84: whether an Ask holds its database open (E6), so CHA: Purge Index must wait (design F6, Q9). */
+export const askHoldsDb = (): boolean => openDbs > 0;
+
+/**
+ * CHA-84 (04 section 3.13.4; the Citations bullet of the Week 3 notes): a purged database's qa_log ids name nothing, and a
+ * re-index restarts them, so no ref may resolve there again. Clears cha.answerDb when it names `dbFile`, drops the earlier
+ * binding a late cancel would restore when that is `dbFile`, and replaces the shown answer (and the webview's saved copy,
+ * which only an `error` clears) with a notice, posted now if the view is live and kept as the latest result, which the next
+ * `ready` re-posts, if it is hidden (design F6, Q11). A view that is not live also gets the PURGED marker in workspaceState,
+ * so its next `ready` posts the notice after a window reload too (latest is in memory only).
+ * ponytail: only this window's binding is cleared; a file deleted outside CHA, or purged from another window, leaves a stale
+ * binding until the next answer (upgrade path: check the snapshot's created_at in openRef).
+ */
+export async function forgetDatabase(dbFile: string): Promise<void> {
+  if (answered?.db === dbFile) answered = { ...answered, db: undefined };
+  if (memento?.get<string>(ANSWER_DB) !== dbFile) return;
+  await memento.update(ANSWER_DB, undefined);
+  answered = undefined;
+  if (!live) await memento.update(PURGED, true);
+  await show(PURGED_NOTICE);
+}
+
+/**
+ * deactivate() (04 section 3.13.1, A8) and a block switched on mid-Ask (SEC-16a): a running Ask stops waiting on the model and
+ * sends nothing more; its result, if any, is dropped. With a notice, the view shows it as the Ask's error. Returns whether one ran.
+ */
+export function abortAsk(notice?: string): boolean {
+  if (!inflight) return false;
+  const { requestId, controller } = inflight;
+  controller.abort();
   inflight = undefined;
+  if (notice) void show({ type: 'error', requestId, message: notice });
+  return true;
 }
 
 /**
@@ -173,15 +210,23 @@ async function ask(requestId: string, question: string): Promise<void> {
     const [config, store, redact, git, answer, { toAnswerView }] = await Promise.all([import('../core/config.js'),
       import('../core/store.js'), import('../core/redact.js'), import('../core/git.js'), import('../core/answer.js'), import('./protocol.js')]);
     config.checkQuestion(question);
+    const cfg = config.parseConfig(readSettings()); // a settings error, before any git process (TC-123)
     const repo = await currentRepo();
-    const cfg = config.parseConfig(readSettings());
-    await modelMode(); // E3: replay only until CHA-82, refused before any snapshot is read
+    const { mode } = await modelMode(); // a bad CHA_LLM_MODE or cassette folder, before any snapshot is read
     db = store.open(repo.dbFile, { create: false });
+    openDbs++;
     const snapshot = store.pickSnapshot(db, cfg); // DD-15
     store.requireAnalysed(snapshot);
-    // noticeAccepted: safe only while startModel refuses every mode but replay (E3); CHA-82 reads repos.cloud_notice_at.
-    const policy = redact.policyFor(cfg, snapshot.visibility, true);
-    redact.gate(policy); // before the qa_log row (D17)
+    // SEC-16a (the block read again after the awaits above) and SEC-01, before the notice
+    redact.gate(redact.policyFor({ ...cfg, blockCloud: cloudBlocked() }, snapshot.visibility));
+    const notice = mode !== 'replay' && store.noticeAcceptedAt(db) === null; // SEC-16c: replay sends nothing
+    if (controller.signal.aborted) return; // a Cancel or a newer Ask meanwhile: no modal (the finally closes the database)
+    const accepted = !notice || await acceptEgress(cfg, snapshot.repo_root);
+    // SEC-16a: the block read again after the modal, so one switched on while it was open refuses here; one switched on later
+    // aborts this Ask through the settings listener (extension.ts, abortAsk).
+    const policy = redact.policyFor({ ...cfg, blockCloud: cloudBlocked() }, snapshot.visibility, accepted);
+    redact.gate(policy); // before the qa_log row (D17): a declined notice writes none
+    if (notice) store.acceptNotice(db); // remembered for this repository's database (SEC-16c)
     await git.resolveCommit(snapshot.repo_root, snapshot.sha); // D18: the validator reads the cited lines at the SHA
     release = await startModel(cfg); // last (A3): a refused Ask never changes llm.ts, which a running index reads (R1)
     const t0 = performance.now();
@@ -199,7 +244,10 @@ async function ask(requestId: string, question: string): Promise<void> {
     await show({ type: 'error', requestId, message });
   } finally {
     release?.(); // R1: from here on an index may configure llm.ts with other settings
-    db?.close();
+    if (db) {
+      db.close();
+      openDbs--;
+    }
   }
 }
 

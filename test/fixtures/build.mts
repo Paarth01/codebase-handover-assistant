@@ -346,6 +346,26 @@ function finishRepoConfig(dir: string, git: Git): void {
   for (const [key, value] of config) git(['config', '--local', key, value]);
 }
 
+/**
+ * 06 section 3.1 `large` (TC-125, NFR-17): 5,000 one-line Java files, 100 in each of 50 top-level folders (m00..m49), in one
+ * commit written by `git fast-import`, so no work-tree file is written (CHA reads the object store only, FR-01). Each file is
+ * one method chunk. Deterministic: fixed content, author and date. Built by the extension tests' recorder only, never by
+ * the Vitest setup or a direct run (fixture-builder.test.mts pins those to HEADS).
+ */
+export function buildLarge(): string {
+  const [name, email] = ROBIN;
+  const when = '1767258000 +0000'; // 2026-01-01T09:00:00Z, the date of the other fixtures' first commit
+  const message = 'fixture commit 1: 5,000 generated files (TC-125)\n';
+  const lines = ['commit refs/heads/main', `author ${name} <${email}> ${when}`, `committer ${name} <${email}> ${when}`,
+    `data ${Buffer.byteLength(message)}`, message];
+  for (let i = 0; i < 5_000; i++) {
+    const n = String(i).padStart(4, '0');
+    const text = `public class C${n} { int v${n}() { return ${i}; } }\n`;
+    lines.push(`M 100644 inline m${n.slice(0, 2)}/C${n}.java`, `data ${Buffer.byteLength(text)}`, text);
+  }
+  return makeRepo(join(FIXTURES_DIR, 'large'), [], {}, (git) => { git(['fast-import', '--quiet', '--date-format=raw'], {}, lines.join('\n')); });
+}
+
 export function buildAll(): Record<string, string> {
   mkdirSync(FIXTURES_DIR, { recursive: true });
   // Commit 1 is unchanged from CHA-08 v0, so its SHA stays valid for tests that pin it; commit 2 is P.

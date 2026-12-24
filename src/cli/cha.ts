@@ -15,7 +15,7 @@ import { ask, retrieveOnly, type AskResult } from '../core/answer';
 import { repoRoot, resolveCommit } from '../core/git';
 import { indexSnapshot, type WasmPaths } from '../core/ingest';
 import { configure } from '../core/llm';
-import { escapeMd, gate, policyFor } from '../core/redact';
+import { egressNotice, escapeMd, gate, GEMINI_TERMS, policyFor } from '../core/redact';
 import type { Fused } from '../core/retrieval';
 import { runSpikes } from '../core/spikes';
 import {
@@ -90,10 +90,7 @@ function startModel(config: Config, env: NodeJS.ProcessEnv): void {
   const { mode, cassetteDir } = llmModeFromEnv(env);
   configure(config, env.GEMINI_API_KEY, mode, cassetteDir);
   if (mode !== 'live') process.stderr.write(`cha: CHA_LLM_MODE=${mode}, cassettes in ${resolve(cassetteDir)}\n`);
-  if (mode !== 'replay') {
-    process.stderr.write(`cha: notice: redacted chunk text and questions are sent to the Gemini API (declared tier ${config.geminiTier}). `
-      + 'Data terms: https://aistudio.google.com/docs/terms\n');
-  }
+  if (mode !== 'replay') process.stderr.write(`cha: notice: ${egressNotice(config.geminiTier)} Data terms: ${GEMINI_TERMS}\n`);
 }
 
 async function indexCommand(args: string[], env: NodeJS.ProcessEnv, wasm: WasmPaths): Promise<RepoRow> {

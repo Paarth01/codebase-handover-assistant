@@ -594,7 +594,7 @@ describe('cha eval on the content fixture, recorded then replayed (TC-96, TC-93,
     expect(r2!.run.metrics_sha256).toBe(r0!.run.metrics_sha256);
     expect(r2!.metrics).toEqual(r1!.metrics);
     expect(r0!.run.mode).toBe('record');
-    expect(rec.err).toContain('notice: redacted chunk text and questions are sent to the Gemini API');
+    expect(rec.err).toContain('notice: Redacted chunk text and questions are sent to the Gemini API');
   });
 
   it('TC-94 (NFR-10): with the results file deleted, --from-log rebuilds identical metrics and timing with no model configuration or call', async () => {

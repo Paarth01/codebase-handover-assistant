@@ -1,16 +1,18 @@
 // src/extension/host.ts, the scaffolding the commands share (04 sections 3.13.1, 3.13.7 and 5.4; Week 3 E3, E8). The tsc
 // build of host.ts runs here against a stand-in context, in the content workspace, with the real vscode API.
 import * as assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import { ChaError, parseConfig } from '../../../src/core/config';
 import { repoRoot } from '../../../src/core/git';
+import { generateJson } from '../../../src/core/llm';
 import { open, upsertSnapshot } from '../../../src/core/store';
-import { currentRepo, initHost, readSettings, report, startModel, userMessage } from '../../../src/extension/host';
+import { currentRepo, initHost, modelMode, readSettings, report, startModel, userMessage } from '../../../src/extension/host';
 import { repoKey } from '../../../src/extension/state';
-import { expected, fetchAttempts, freshSuite, stub } from '../helpers';
+import { expected, fetchAttempts, freshSuite, stub, withEnv } from '../helpers';
 
 describe('host.ts: repository, settings, model start and messages (E3, E8)', () => {
   freshSuite();
@@ -19,16 +21,6 @@ describe('host.ts: repository, settings, model start and messages (E3, E8)', () 
     globalStorageUri: vscode.Uri.file(storage), subscriptions: [], secrets: { get: () => Promise.resolve(undefined) },
   } as unknown as vscode.ExtensionContext));
   after(() => rmSync(storage, { recursive: true, force: true }));
-
-  /** Runs fn with CHA_* variables changed in this process, then puts them back. */
-  async function withEnv(vars: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
-    const old = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
-    const set = (v: Record<string, string | undefined>) => {
-      for (const [k, x] of Object.entries(v)) if (x === undefined) delete process.env[k]; else process.env[k] = x;
-    };
-    set(vars);
-    try { await fn(); } finally { set(old); }
-  }
 
   it('currentRepo: the one folder, keyed on repoRoot()\'s path, under global storage; no file is created (A5-A7)', async () => {
     const root = await repoRoot(vscode.workspace.workspaceFolders![0]!.uri.fsPath);
@@ -46,14 +38,28 @@ describe('host.ts: repository, settings, model start and messages (E3, E8)', () 
     assert.deepEqual([readSettings()['gemini.tier'], readSettings().blockCloudProviders], ['paid', true]);
   });
 
-  it('startModel: replay only (E3), with an absolute cassette folder (04 section 3.8.1); no request', async () => {
+  it('modelMode and startModel: replay, record and live (E3 ended), with the key from SecretStorage only; no request', async () => {
     const config = parseConfig(readSettings());
     (await startModel(config))(); // replay with the recorder's folder, as the host was started; released at once
-    await withEnv({ CHA_CASSETTE_DIR: undefined }, async () => (await startModel(config))()); // <globalStorageUri>/cassettes
-    for (const mode of ['live', 'record']) {
-      await withEnv({ CHA_LLM_MODE: mode }, () => assert.rejects(startModel(config), { code: 'not_built', message: /CHA_LLM_MODE=replay/ }));
+    const cassettes = join(vscode.Uri.file(storage).fsPath, 'cassettes'); // fsPath: lower-case drive
+    assert.deepEqual(await withEnv({ CHA_CASSETTE_DIR: undefined }, modelMode), { mode: 'replay', dir: cassettes });
+    for (const mode of ['live', 'record']) { // the stand-in context's SecretStorage is empty; the host variable is never read
+      await withEnv({ CHA_LLM_MODE: mode, GEMINI_API_KEY: `cha-test-key-${randomUUID()}` }, () => assert.rejects(startModel(config), { code: 'no_api_key' }));
     }
+    await withEnv({ CHA_LLM_MODE: 'REPLAY' }, () => assert.rejects(startModel(config), { code: 'bad_setting', message: /CHA_LLM_MODE/ }));
     await withEnv({ CHA_CASSETTE_DIR: 'eval/cassettes' }, () => assert.rejects(startModel(config), { code: 'bad_setting' }));
+    assert.deepEqual(fetchAttempts(), []);
+  });
+
+  it('R1 (4.4.6): a start refused for a missing key leaves llm.ts as the running command configured it', async () => {
+    const config = parseConfig(readSettings());
+    const dir = join(storage, `r1-${randomUUID()}`); // absolute, and no cassette in it
+    const miss = (e: ChaError) => e.code === 'cassette_miss' && e.message.includes(dir);
+    await withEnv({ CHA_CASSETTE_DIR: dir }, async () => (await startModel(config))()); // replay, as a running index configured it
+    // Positive control: this test's llm.ts is the module host.ts configured (one instance, design F3), or the next check means nothing.
+    await assert.rejects(generateJson('p', {}), miss);
+    await withEnv({ CHA_LLM_MODE: 'record', CHA_CASSETTE_DIR: dir }, () => assert.rejects(startModel(config), { code: 'no_api_key' }));
+    await assert.rejects(generateJson('p', {}), miss); // still configured: not "configure() must be called"
     assert.deepEqual(fetchAttempts(), []);
   });
 

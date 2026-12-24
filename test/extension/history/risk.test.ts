@@ -5,10 +5,10 @@ import * as assert from 'node:assert/strict';
 import { existsSync, renameSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import * as vscode from 'vscode';
-import type { RiskNode, RiskReport } from '../../../src/core/analysis';
-import { expected, freshSuite, indexHistory, logCount as logCountOf, logged, logText, messages, sql, workspaceDb } from '../helpers';
+import { riskTree, type RiskNode, type RiskReport } from '../../../src/core/analysis';
+import { EXT, expected, freshSuite, indexHistory, logCount as logCountOf, logged, logText, messages, parityRows, sql, workspaceDb } from '../helpers';
 
-interface Expected { heads: { history: string }; cli: { history: { risk: { owner: RiskReport } } } }
+interface Expected { heads: { history: string }; cli: { history: { risk: { owner: RiskReport; all: RiskReport } } } }
 
 const OWNER_SERVICE = 'src/owner/OwnerService.java';
 const walk = (nodes: RiskNode[]): RiskNode[] => nodes.flatMap((n) => [n, ...walk(n.children ?? [])]);
@@ -61,6 +61,12 @@ describe('Knowledge Risk tree in the history workspace (CHA-77; FR-43, SEC-12)',
     const file = owner.children![2]!;
     assert.deepEqual(item(file).command, { command: 'cha.openFile', title: 'Open File', arguments: [OWNER_SERVICE] });
     assert.deepEqual(walk(tree).filter((n) => item(n).command !== undefined).map((n) => n.kind), Array<string>(7).fill('file'));
+  });
+
+  it('TC-124: Index ↔ cha index on authorship data (every table), and the whole tree is the CLI\'s cha risk --json report\'s (FR-50)', async () => {
+    assert.deepEqual(parityRows(dbFile), parityRows(join(EXT, 'cli-history.sqlite'))); // timestamps and author hashes excluded
+    const plain = (x: unknown) => JSON.parse(JSON.stringify(x)) as unknown; // the report as JSON, as the CLI printed it
+    assert.deepEqual(plain(await roots()), plain(riskTree(exp.cli.history.risk.all)));
   });
 
   it('TC-114, TC-88, TC-89 (tree): no person node, no per-person figure, no "@" or fixture e-mail in any label, description or tooltip', async () => {

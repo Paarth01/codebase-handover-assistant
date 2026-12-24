@@ -7,7 +7,7 @@ import { rmSync } from 'node:fs';
 import * as vscode from 'vscode';
 import { Db } from '../../../src/core/store';
 import { API_KEY, STATUS_MENU } from '../../../src/extension/state';
-import { expected, freshSuite, indexHistory, messages, sql, stub, workspaceDb } from '../helpers';
+import { expected, freshSuite, holdGit, indexHistory, messages, sql, stub, workspaceDb } from '../helpers';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -48,7 +48,16 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     await api().askView.ready();
     const seen = new Set<string>();
     let done = false;
+    // Held at mining's first git call (after listing and chunking reported progress), so the run is certainly still going
+    // when the second index comes: on a fast runner the history fixture otherwise indexes before it (PR #90 CI).
+    const gate = holdGit((args) => args.includes('--absolute-git-dir'));
     const run = indexHistory().finally(() => { done = true; });
+    try {
+      await gate.reached();
+    } catch (e) {
+      gate.release();
+      throw e;
+    }
     const watch = (async () => {
       while (!done) {
         seen.add(api().status.text);
@@ -64,13 +73,18 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     assert.equal(api().risk.view()?.message, 'Indexing… the tree refreshes when it finishes.');
     // R1: a second index, here after a change of the embedding model, is refused before it touches the running index's
     // model configuration; otherwise the running index's embedding stage asks for the other model and misses its cassette.
-    await update('embeddingModel', 'cha-test-other-embedding');
-    const second = await messages(() => vscode.commands.executeCommand('cha.index'));
-    // R1, the Ask half: an Ask with the other embedding model stops at the snapshot pick, before startModel, which would
-    // refuse it too; had it configured llm.ts, the running index's embedding stage would miss its cassette and `await run`
-    // would fail. The Index half (an Ask in flight) is content/index-ask.test.ts's R1 test.
-    assert.equal(await api().askView.receive({ type: 'ask', requestId: 'r-during-index', question: 'Who owns the owner module?' }), undefined);
-    await update('embeddingModel', undefined);
+    let second: Awaited<ReturnType<typeof messages>>;
+    try {
+      await update('embeddingModel', 'cha-test-other-embedding');
+      second = await messages(() => vscode.commands.executeCommand('cha.index'));
+      // R1, the Ask half: an Ask with the other embedding model stops at the snapshot pick, before startModel, which would
+      // refuse it too; had it configured llm.ts, the running index's embedding stage would miss its cassette and `await run`
+      // would fail. The Index half (an Ask in flight) is content/index-ask.test.ts's R1 test.
+      assert.equal(await api().askView.receive({ type: 'ask', requestId: 'r-during-index', question: 'Who owns the owner module?' }), undefined);
+    } finally {
+      await update('embeddingModel', undefined);
+      gate.release();
+    }
     assert.deepEqual(second.warning, ['An index is already running in this window: wait for it to end.']);
     await run; // fails on any warning or error of the first index
     await watch;
@@ -109,21 +123,29 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     assert.equal(await text(), `CHA: ready @${short} · cloud`);
   });
 
-  it('a database CHA cannot read: failed with the reason, not the re-index advice (F4); one another writer locks: indexing (R2)', async () => {
+  it('a database CHA cannot read: failed with the reason, not the re-index advice (F4); another writer locks a rollback-journal file only: indexing (R2)', async () => {
     sql(dbFile, (db) => db.exec('PRAGMA user_version = 99'), true);
     try {
       assert.equal(await text(), 'CHA: failed · cloud');
-      assert.match(tooltip(), /^The index database could not be read \(schema_mismatch\): Purge and re-index\n/);
+      // Q12 (Week 4 design F6): purgePlan refuses another schema version (SEC-09), so the advice is to delete it by hand.
+      assert.ok(tooltip().startsWith(`The index database could not be read (schema_mismatch): Database ${dbFile} has schema version 99, not 1: `
+        + 'another CHA version wrote it, and purge refuses it. Delete the file by hand, then index again.\n'), tooltip());
     } finally {
       sql(dbFile, (db) => db.exec('PRAGMA user_version = 1'), true);
     }
     const writer = new Db(dbFile);
     writer.exec('BEGIN EXCLUSIVE'); // as an index in another window holds it while it commits
     try {
+      assert.equal(await text(), `CHA: ready @${short} · cloud`); // Index writes WAL (store.ts open): readers never wait for a writer
+    } finally {
+      writer.exec('ROLLBACK');
+    }
+    writer.exec('PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE'); // a file indexed before WAL: a rollback journal locks readers out
+    try {
       assert.equal(await text(), 'CHA: indexing · cloud'); // after the 5 s busy timeout
       assert.match(tooltip(), /^Indexing incomplete: interrupted, or running in another window\./);
     } finally {
-      writer.exec('ROLLBACK');
+      writer.exec('ROLLBACK; PRAGMA journal_mode = WAL');
       writer.close();
     }
     assert.equal(await text(), `CHA: ready @${short} · cloud`);

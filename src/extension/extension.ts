@@ -1,15 +1,12 @@
 import * as vscode from 'vscode';
 import { existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import type { RepoRow, Visibility } from '../core/store';
-import { abortAsk, askViewApi, postStatus, registerAskView, type AskViewApi } from './askView';
-import { ASK_RUNNING, askConflict, currentRepo, indexingPct, initHost, log, modelMode, pickedFolder, prepareModel, readSettings, readStatus,
-  report, setIndexing, userMessage } from './host';
+import { abortAsk, askHoldsDb, askViewApi, forgetDatabase, postStatus, registerAskView, type AskViewApi } from './askView';
+import { acceptEgress, ASK_RUNNING, askConflict, cloudBlocked, currentRepo, indexingPct, initHost, log, modelMode, pickedFolder, prepareModel,
+  readSettings, readStatus, report, setIndexing, userMessage } from './host';
 import { refreshRisk, registerRiskView, riskViewApi, type RiskViewApi } from './riskView';
-import { API_KEY, getOrCreateSalt, keyFromInput, STATUS_MENU, statusText, statusTooltip } from './state';
-
-// Must-feature commands as W0 stubs (07 CHA-71). Should-feature commands are contributed when built (07 section 11.2).
-const STUB_COMMANDS = ['cha.provider.switch', 'cha.purge'];
+import { API_KEY, getOrCreateSalt, keyFromInput, plain, progressMessage, STATUS_MENU, statusText, statusTooltip } from './state';
 
 const emptyTree: vscode.TreeDataProvider<vscode.TreeItem> = {
   getChildren: () => [],
@@ -25,10 +22,13 @@ export interface TestApi {
   status: vscode.StatusBarItem;
   refreshStatus(): Promise<void>;
   secrets: vscode.SecretStorage;
+  workspaceState: vscode.Memento; // the Ask view's answer binding and purge marker (askView.ts)
 }
 
 let status: vscode.StatusBarItem | undefined;
 let statusQueue = Promise.resolve();
+// CHA-83: this window's index run (one at a time), so deactivate() can abort it and wait for its row to be written.
+let indexRun: { abort: AbortController; done: Promise<unknown> } | undefined;
 
 /**
  * FR-45 (E9): reads the state and renders the status bar item and the Ask view's state line from that one read (S13). Calls
@@ -66,8 +66,9 @@ async function pickVisibility(): Promise<Visibility | undefined> {
  * CHA-92, CHA: Index Repository (FR-01, FR-50; 04 sections 3.4.1 and 3.13.2): HEAD of the repository, resolved to its full
  * SHA, indexed by the same core call as `cha index`. Every check and prompt comes before the salt and the database file;
  * a ready snapshot comes back unchanged and any other resumes (FR-08). Returns the snapshot row (tests, CHA-84).
- * While it runs, the status bar shows the stage-level percentage and no view reads the database (T18, E9).
- * ponytail: no progress notification or Cancel yet (CHA-83 adds them and passes a signal to indexSnapshot).
+ * CHA-83 (UC-01 steps 8 and 8a, NFR-17): a progress notification shows the stage and the batch-level percentage, which the
+ * status bar shows too, and its Cancel aborts the run at the next batch boundary (failed, cancelled; nothing else is shown).
+ * While it runs no view reads the database (T18, E9).
  */
 async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRow | undefined> {
   let started = false;
@@ -79,17 +80,20 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     // neither the picked folder nor llm.ts's configuration under the running one (R1), and again below, after the awaits.
     const running = () => new ChaError('conflict', 'index_running', 'An index is already running in this window: wait for it to end.');
     if (indexingPct() !== undefined) throw running();
+    const config = parseConfig(readSettings()); // a settings error asks nothing and starts no git process (TC-123)
     const repo = await currentRepo({ pick: true });
-    const config = parseConfig(readSettings());
     // R1: before the visibility prompt; startModel checks again, synchronously with the run's state below.
     if (askConflict(config)) throw new ChaError('conflict', 'ask_running', ASK_RUNNING);
-    await modelMode(); // E3: replay only until CHA-82, refused before the visibility prompt
+    const { mode } = await modelMode(); // a bad CHA_LLM_MODE or cassette folder, before any prompt
     const sha = await resolveCommit(repo.root, 'HEAD'); // FR-01: content is read at this SHA, never the work tree
     let visibility: Visibility | undefined;
-    if (existsSync(repo.dbFile)) {
+    let noticeAt: number | null = null;
+    const hadDb = existsSync(repo.dbFile); // read without the lock: indexSnapshot checks it again under it (expectDb)
+    if (hadDb) {
       const db = store.open(repo.dbFile, { create: false });
       try {
         visibility = store.listSnapshots(db)[0]?.visibility; // DD-17: the first declaration binds every later snapshot
+        noticeAt = store.noticeAcceptedAt(db);
       } finally {
         db.close();
       }
@@ -99,23 +103,54 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
       void vscode.window.showInformationMessage('Indexing cancelled: no visibility was declared.');
       return undefined;
     }
-    // noticeAccepted: safe only while startModel refuses every mode but replay (E3); CHA-82 reads repos.cloud_notice_at.
-    const policy = policyFor(config, visibility, true);
-    gate(policy); // SEC-01 before the salt and any file; indexSnapshot checks again
-    const startModel = await prepareModel(config); // every await of the model start, the key read after the prompt
+    // SEC-16a (the block read again after the prompts above) and SEC-01 first, so a refused index shows no notice
+    gate(policyFor({ ...config, blockCloud: cloudBlocked() }, visibility));
+    const notice = mode !== 'replay' && noticeAt === null; // SEC-16c: replay sends nothing
+    const accepted = !notice || await acceptEgress(config, repo.root);
+    // Declined: notice_not_accepted, before the key, the salt, any file or request; the block read again first (SEC-16a), so
+    // one switched on while the modal was open refuses here, before the key read, whichever button was chosen.
+    gate(policyFor({ ...config, blockCloud: cloudBlocked() }, visibility, accepted));
+    const acceptedAt = Date.now();
+    const startModel = await prepareModel(config); // every await of the model start, the key read after every prompt
+    // SEC-16a: the block read again after every prompt and await, so one switched on meanwhile refuses here; from the run's
+    // start below, the settings listener (stopCloudRuns) aborts it instead. indexSnapshot checks again.
+    const policy = policyFor({ ...config, blockCloud: cloudBlocked() }, visibility, accepted);
+    gate(policy);
     if (indexingPct() !== undefined) throw running(); // nothing awaits between these checks and the set
     startModel(true); // R1: refused (ask_running) before any progress shows, else reserves the run and configures llm.ts
     started = true;
     setIndexing(0);
     void refreshStatus();
     refreshRisk();
-    const salt = await getOrCreateSalt(context.secrets);
-    mkdirSync(context.globalStorageUri.fsPath, { recursive: true });
-    const wasm = { runtimeWasm: join(context.extensionPath, 'dist', 'web-tree-sitter.wasm'), grammarDir: join(context.extensionPath, 'grammars') };
-    const snapshot = await indexSnapshot({ repo: repo.root, sha, visibility, dbFile: repo.dbFile, config, salt, wasm }, policy, (_stage, pct) => {
-      setIndexing(pct);
-      void refreshStatus();
-    });
+    // Registered at once, so deactivate() or the block aborts the run, and waits for it, from the salt read on (A8).
+    const abort = new AbortController();
+    const indexing = (async () => {
+      const salt = await getOrCreateSalt(context.secrets);
+      if (abort.signal.aborted) throw new ChaError('cancelled', 'cancelled', 'Indexing was cancelled.'); // no notification, no git
+      mkdirSync(context.globalStorageUri.fsPath, { recursive: true });
+      const wasm = { runtimeWasm: join(context.extensionPath, 'dist', 'web-tree-sitter.wasm'), grammarDir: join(context.extensionPath, 'grammars') };
+      // SEC-16c (CHA-82 D2-A): an accepted notice is recorded on the snapshot row before the first embedding call.
+      const req = { repo: repo.root, sha, visibility, dbFile: repo.dbFile, config, salt, wasm, expectDb: hadDb, ...(notice && { noticeAt: acceptedAt }) };
+      // After startModel(true), so no prompt sits inside the notification. The title is the short SHA only, never repository text.
+      return vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `CHA: Indexing ${sha.slice(0, 7)}`, cancellable: true },
+        async (progress, token) => {
+          const stop = token.onCancellationRequested(() => abort.abort()); // 04 section 3.13.2: the token drives an AbortController
+          let shown = 0;
+          try {
+            return await indexSnapshot(req, policy, (stage, pct) => {
+              setIndexing(pct);
+              void refreshStatus();
+              progress.report({ message: progressMessage(stage, pct), increment: pct - shown });
+              shown = pct;
+            }, abort.signal);
+          } finally {
+            stop.dispose();
+          }
+        });
+    })();
+    indexRun = { abort, done: indexing.then(() => undefined, () => undefined) };
+    const snapshot = await indexing;
     log(`event=index snapshot=${snapshot.id} status=${snapshot.status} sha=${sha.slice(0, 7)}`);
     void vscode.window.showInformationMessage(`CHA: indexed ${sha.slice(0, 7)} (snapshot ${snapshot.id}).`);
     return snapshot;
@@ -123,11 +158,104 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     report(e);
     return undefined;
   } finally {
-    if (started) setIndexing(undefined);
+    if (started) { // only the call that reserved the run: a refused second Index keeps the running one's handle (deactivate)
+      indexRun = undefined;
+      setIndexing(undefined);
+    }
     if (started || pickedFolder() !== picked) {
       await refreshStatus(); // the Ask view's state line too
       refreshRisk();
     }
+  }
+}
+
+/**
+ * CHA-84, CHA: Purge Index (SEC-09, UC-10; 04 section 4.5): the same store.purgePlan and store.purge as `cha purge` (FR-50).
+ * The plan is checked before the modal, so a missing or foreign file is reported without asking, and every planned path
+ * must lie under CHA's storage folder. One modal names the repository and the database file, with the full paths in its
+ * detail; nothing is deleted unless it is confirmed. Refused while this window indexes or an Ask holds the database open,
+ * the only commands that keep it open across an await (E6); checked again after the modal, and nothing awaits between that
+ * check and the delete. The key and the author-hash salt stay (E11). Returns the removed paths (tests).
+ * An index in another window or a CLI holds <db>.lock, so purgePlan and purge refuse it too (index_running; store.ts).
+ * ponytail: another window's open Ask takes no lock and is not detected (04 section 11): on Windows the delete fails with
+ * purge_incomplete (run it again).
+ */
+async function purgeIndex(context: vscode.ExtensionContext): Promise<string[] | undefined> {
+  try {
+    const [{ ChaError }, store] = await Promise.all([import('../core/config.js'), import('../core/store.js')]);
+    const busy = () => {
+      if (indexingPct() !== undefined) throw new ChaError('conflict', 'index_running', 'An index is running in this window: cancel it or let it end, then purge.');
+      if (askHoldsDb()) throw new ChaError('conflict', 'ask_running', 'An Ask is running in this window: let it end, then purge.');
+    };
+    busy();
+    const repo = await currentRepo({ pick: true }); // several folders: which repository to purge
+    const plan = store.purgePlan(repo.dbFile); // not_indexed, not_cha_database, a busy file: before any question
+    const storage = context.globalStorageUri.fsPath; // 04 section 4.5: every path lies under CHA's storage folder
+    if (!plan.every((p) => { const r = relative(storage, p); return r !== '' && !isAbsolute(r) && r.split(sep)[0] !== '..'; })) {
+      throw new Error('A purge path lies outside CHA\'s storage folder.');
+    }
+    const choice = await vscode.window.showWarningMessage(
+      `Purge CHA's index of ${plain(repo.root)}? Database file: ${plain(basename(repo.dbFile))}`,
+      { modal: true, detail: `Deletes:\n${plan.map(plain).join('\n')}\nThe Gemini API key and the author-hash salt stay.` },
+      'Purge');
+    if (choice !== 'Purge') {
+      log('event=purge result=dismissed');
+      return undefined;
+    }
+    busy(); // an index or Ask may have started while the modal was open
+    const removed = store.purge(repo.dbFile); // synchronous: nothing else runs before it ends
+    log(`event=purge removed=${removed.length}`);
+    await forgetDatabase(repo.dbFile);
+    void vscode.window.showInformationMessage(`CHA: purged the index of ${plain(repo.root)}. ${store.PROVIDER_COPIES_NOTICE}`);
+    return removed;
+  } catch (e) {
+    report(e);
+    return undefined;
+  } finally {
+    await refreshStatus(); // the status bar and the Ask view's state line: not indexed (UC-10 step 3); also after a new folder pick
+    refreshRisk();
+  }
+}
+
+/**
+ * CHA-82, CHA: Switch Provider (UC-09; 04 section 3.13.6): cha.provider at user level (DD-16). Gemini also asks the model IDs
+ * and the dimension, pre-filled with the current values and validated together before anything is written (SEC-06). Gemini is
+ * not offered while cloud providers are blocked (SEC-16a); ollama writes the provider only while SEC-02 is not built (D6).
+ * ponytail: writes at user level; a workspace value of a model setting still wins in that workspace (get() merges levels).
+ */
+async function switchProvider(): Promise<void> {
+  try {
+    const blocked = cloudBlocked();
+    const pick = await vscode.window.showQuickPick([
+      ...(blocked ? [] : [{ label: 'gemini', description: 'cloud' }]),
+      { label: 'ollama', description: 'local: not built in this version (SEC-02)' },
+    ], {
+      title: 'CHA: Switch Provider', ignoreFocusOut: true,
+      placeHolder: blocked ? 'Cloud providers are blocked for this workspace (cha.blockCloudProviders): Gemini cannot be selected.' : 'Model provider',
+    });
+    if (!pick) return;
+    const cha = vscode.workspace.getConfiguration('cha');
+    const user = vscode.ConfigurationTarget.Global;
+    if (pick.label === 'ollama') {
+      await cha.update('provider', 'ollama', user);
+      log('event=provider action=switch provider=ollama');
+      void vscode.window.showInformationMessage('cha.provider is ollama, which is not built in this version (SEC-02): CHA stops with a settings error until you switch back to Gemini.');
+      return;
+    }
+    const values: Record<string, unknown> = { provider: 'gemini' };
+    for (const [key, prompt] of [['generationModel', 'Gemini generation model ID'], ['embeddingModel', 'Gemini embedding model ID (a change needs a re-index)'],
+      ['embeddingDimension', 'Embedding dimension, 1 to 1536 (a change needs a re-index)']] as const) {
+      const v = (await vscode.window.showInputBox({ title: 'CHA: Switch Provider', prompt, value: String(cha.get(key) ?? ''), ignoreFocusOut: true }))?.trim();
+      if (v === undefined) return;
+      values[key] = key === 'embeddingDimension' && /^\d{1,9}$/.test(v) ? Number(v) : v; // digits only, as the CLI reads it; else parseConfig refuses
+    }
+    const { parseConfig } = await import('../core/config.js');
+    parseConfig({ ...readSettings(), ...values }); // throws bad_setting naming the setting: nothing is written
+    for (const [key, value] of Object.entries(values)) await cha.update(key, value, user);
+    log('event=provider action=switch provider=gemini');
+    void vscode.window.showInformationMessage('Provider: Gemini. If the embedding model or dimension changed, run CHA: Index Repository again.');
+  } catch (e) {
+    report(e);
   }
 }
 
@@ -153,21 +281,35 @@ async function clearApiKey(secrets: vscode.SecretStorage): Promise<void> {
   void vscode.window.showInformationMessage('Gemini API key cleared.');
 }
 
+const BLOCKED_RUN = 'Cloud providers are now blocked for this workspace (cha.blockCloudProviders): CHA stopped its running Index or Ask '
+  + 'and sends nothing more. A request already sent cannot be recalled.';
+
+/**
+ * SEC-16a on running commands: the block switched on while this window indexes or asks aborts both, so no further embedding
+ * batch or model request is sent, and says why (a warning, and the Ask's error in the view). The index ends failed (cancelled)
+ * and resumes on a re-run once the block is off (FR-08).
+ * ponytail: a request already sent cannot be recalled; the abort only stops waiting for its answer.
+ */
+function stopCloudRuns(): void {
+  const index = indexRun !== undefined && !indexRun.abort.signal.aborted;
+  indexRun?.abort.abort();
+  const ask = abortAsk(BLOCKED_RUN);
+  if (!index && !ask) return;
+  log(`event=block action=abort index=${index} ask=${ask}`);
+  void vscode.window.showWarningMessage(BLOCKED_RUN);
+}
+
 /** Registers only; opens no database and loads no grammar or secret scanner (NFR-16). */
 export function activate(context: vscode.ExtensionContext): TestApi | undefined {
   initHost(context);
-  for (const id of STUB_COMMANDS) {
-    context.subscriptions.push(
-      vscode.commands.registerCommand(id, () =>
-        vscode.window.showInformationMessage(`${id} is not built yet (Week 0 scaffold).`)),
-    );
-  }
-  status = vscode.window.createStatusBarItem('cha.status', vscode.StatusBarAlignment.Left);
+  status =vscode.window.createStatusBarItem('cha.status', vscode.StatusBarAlignment.Left);
   status.name = 'CHA';
   status.command = 'cha.statusMenu';
   context.subscriptions.push(
     status,
     vscode.commands.registerCommand('cha.index', () => indexRepository(context)),
+    vscode.commands.registerCommand('cha.purge', () => purgeIndex(context)),
+    vscode.commands.registerCommand('cha.provider.switch', switchProvider),
     vscode.commands.registerCommand('cha.apiKey.set', () => setApiKey(context.secrets)),
     vscode.commands.registerCommand('cha.apiKey.clear', () => clearApiKey(context.secrets)),
     vscode.commands.registerCommand('cha.statusMenu', async () => { // FR-45: the status bar item's click (internal)
@@ -179,6 +321,7 @@ export function activate(context: vscode.ExtensionContext): TestApi | undefined 
     vscode.window.registerTreeDataProvider('cha.questions', emptyTree),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('cha')) return;
+      if (cloudBlocked()) stopCloudRuns();
       void refreshStatus();
       refreshRisk();
     }),
@@ -205,15 +348,21 @@ export function activate(context: vscode.ExtensionContext): TestApi | undefined 
   setTimeout(() => void refreshStatus(), 0);
   // Test accessor: only in Test mode, so the shipped extension exposes nothing extra (04 section 3.13.1).
   return context.extensionMode === vscode.ExtensionMode.Test
-    ? { globalStorageUri: context.globalStorageUri, logUri: context.logUri, askView: askViewApi, risk: riskViewApi, status, refreshStatus, secrets: context.secrets }
+    ? {
+      globalStorageUri: context.globalStorageUri, logUri: context.logUri, askView: askViewApi, risk: riskViewApi, status, refreshStatus,
+      secrets: context.secrets, workspaceState: context.workspaceState,
+    }
     : undefined;
 }
 
 /**
- * 04 section 3.13.1 (A8): aborts a running Ask. Each command closes its own database (E6), so no connection is left open here.
- * ponytail: a running index is not aborted until CHA-83 passes indexSnapshot a signal; the host process ends with it, and the
- * row left `indexing` resumes on the next index (FR-08).
+ * 04 section 3.13.1 (A8): aborts a running Ask and this window's index, and returns the index's settling (within NFR-17's
+ * 2 s), so its row ends `failed (cancelled)` and its database closes. Each command closes its own database (E6).
+ * ponytail: whether VS Code waits for the returned promise is not in the typings (unverified); if it does not, the row stays
+ * `indexing` and resumes on the next index (FR-08).
  */
-export function deactivate(): void {
+export function deactivate(): Promise<unknown> | undefined {
   abortAsk();
+  indexRun?.abort.abort();
+  return indexRun?.done;
 }
