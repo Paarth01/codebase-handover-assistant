@@ -1,0 +1,292 @@
+// The Ask view (FR-41, FR-42; 04 sections 3.13.3, 3.13.4 and 5.2; Week 3 E7): the one webview (ADR-013), its message
+// handler, the latest result it re-posts on `ready`, and opening a citation from a stored answer. Every webview message is
+// validated against a closed schema before anything happens (SEC-06); every repository or model string goes to the
+// webview as data and is rendered as text there (SEC-15). Core and the protocol module load on the first message (NFR-16).
+import { readFile } from 'node:fs/promises';
+import * as vscode from 'vscode';
+import type { Database } from '../core/store';
+import { currentRepo, log, modelMode, readSettings, report, startModel, userMessage } from './host';
+import type { ToWebview } from './protocol';
+import { indexSentence, plain, type Status } from './state';
+
+/** The webview's reply to `requestSnapshot` (test accessor only, W10). */
+export interface ViewSnapshot { text: string; tagCounts: Record<string, number>; tabindexes: number[] }
+
+/** Test-mode handles (04 section 3.13.1; E8). `receive` is the webview's own path, validation included (W9). */
+export interface AskViewApi {
+  receive(msg: unknown): Promise<string | undefined>;
+  ready(): Promise<void>;
+  snapshot(): Promise<ViewSnapshot>;
+  webview(): { html: string; options: vscode.WebviewOptions; cspSource: string } | undefined;
+}
+
+let current: vscode.WebviewView | undefined;
+let live = false; // the current view's script has posted `ready` since it last loaded (the accessor's ready())
+let latest: ToWebview | undefined; // the newest pending, answer or error, re-posted on `ready` (A9)
+// FR-42: refs resolve in the database of the newest answer shown, as a qa_log id is local to one database. Kept in
+// workspaceState, so the answer the view restores after a reload (A9) still opens.
+const ANSWER_DB = 'cha.answerDb';
+let memento: vscode.Memento | undefined;
+// The newest answer and the database it replaced: a cancel of it that arrives after it (the view then drops it and keeps
+// the answer before) puts that database back.
+let answered: { requestId: string; db: string | undefined } | undefined;
+let inflight: { requestId: string; controller: AbortController } | undefined;
+const readyWaiters: (() => void)[] = [];
+let snapshotWaiter: ((s: ViewSnapshot) => void) | undefined;
+let refreshStatus = (): Promise<void> => Promise.resolve(); // the status bar's refresh, which posts the state (postStatus)
+
+/** 04 section 3.13.3: built from constants only; the CSP is the first element of head (W1, W4, TC-112). */
+function html(w: vscode.Webview, media: vscode.Uri): string {
+  const css = w.asWebviewUri(vscode.Uri.joinPath(media, 'ask.css'));
+  const js = w.asWebviewUri(vscode.Uri.joinPath(media, 'ask.js'));
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${w.cspSource}; style-src ${w.cspSource};">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${css.toString()}">
+<script defer src="${js.toString()}"></script>
+<title>CHA Ask</title>
+</head>
+<body>
+<form id="ask-form">
+<label for="question">Question about this repository</label>
+<input id="question" type="text" maxlength="2000" autocomplete="off" required>
+<button type="submit">Ask</button>
+<button type="button" id="cancel" disabled>Cancel</button>
+</form>
+<p id="index-state"></p>
+<p id="status" role="status" aria-live="polite"></p>
+<p id="error" role="alert"></p>
+<section id="result" aria-label="Answer"></section>
+</body>
+</html>`;
+}
+
+/**
+ * Registered by activate() with the status bar's refresh; resolving the view sets its options before its HTML (W3) and keeps
+ * no context when hidden.
+ */
+export function registerAskView(context: vscode.ExtensionContext, refresh: () => Promise<void>): vscode.Disposable {
+  refreshStatus = refresh;
+  memento = context.workspaceState;
+  const media = vscode.Uri.joinPath(context.extensionUri, 'media');
+  return vscode.window.registerWebviewViewProvider('cha.ask', {
+    resolveWebviewView(view) {
+      view.webview.options = { enableScripts: true, enableCommandUris: false, localResourceRoots: [media] };
+      view.webview.html = html(view.webview, media);
+      view.webview.onDidReceiveMessage((m: unknown) => void handle(m));
+      // A hidden webview loses its document and drops posts; it reloads and posts `ready` when shown again.
+      view.onDidChangeVisibility(() => { if (!view.visible) live = false; });
+      view.onDidDispose(() => {
+        if (current !== view) return;
+        current = undefined;
+        live = false;
+      });
+      current = view;
+      live = false;
+    },
+  });
+}
+
+/** Posts to the resolved view. A hidden webview drops it (index.d.ts: "only delivered if live"); `ready` re-posts (A9). */
+async function post(m: ToWebview): Promise<void> {
+  if (current) await current.webview.postMessage(m);
+}
+
+/** Keeps a pending, answer or error as the latest result, then posts it. */
+async function show(m: ToWebview): Promise<void> {
+  latest = m;
+  await post(m);
+}
+
+/** Every message, from the webview or the test accessor (W9). Returns the reject reason, if any. */
+async function handle(raw: unknown): Promise<string | undefined> {
+  const { validate } = await import('./protocol.js');
+  const v = validate(raw);
+  if (!v.ok) {
+    log(`event=webview_reject type=${v.type} reason=${v.reason}`);
+    return v.reason;
+  }
+  const m = v.msg;
+  switch (m.type) {
+    case 'ready':
+      live = true;
+      await refreshStatus(); // the state, through the status bar's queue, so the last read wins in both (S13)
+      if (latest) await post(latest);
+      for (const resolve of readyWaiters.splice(0)) resolve();
+      return undefined;
+    case 'ask':
+      await ask(m.requestId, m.question);
+      return undefined;
+    case 'cancel':
+      if (inflight?.requestId === m.requestId) {
+        inflight.controller.abort();
+        inflight = undefined;
+        latest = undefined; // a re-post on ready must not bring the cancelled request back
+        log('event=ask_cancel');
+      } else if (answered?.requestId === m.requestId) { // already answered: the view drops it, so the binding and latest go too
+        void memento?.update(ANSWER_DB, answered.db);
+        answered = undefined;
+        latest = undefined;
+        log('event=ask_cancel');
+      }
+      return undefined;
+    case 'open':
+      return openRef(m.ref);
+    case 'snapshot':
+      snapshotWaiter?.({ text: m.text, tagCounts: m.tagCounts, tabindexes: m.tabindexes });
+      snapshotWaiter = undefined;
+      return undefined;
+  }
+}
+
+/**
+ * FR-45, S13: the state line from the status bar's own read. Every status refresh calls it, in the refresh queue's order, so
+ * the view follows the bar through an index (start, each stage, end) and every settings, secret or folder change.
+ */
+export async function postStatus(s: Status): Promise<void> {
+  await post({ type: 'state', index: indexSentence(s.index), provider: s.provider === 'ollama' ? 'local' : 'cloud', cloudBlocked: s.blocked });
+}
+
+/** deactivate() (04 section 3.13.1, A8): a running Ask stops waiting on the model; its result, if any, is dropped. */
+export function abortAsk(): void {
+  inflight?.controller.abort();
+  inflight = undefined;
+}
+
+/**
+ * FR-41 (04 section 3.10.1, A3): the CLI's checks in its order, every one before ask() writes its qa_log row, then ask()
+ * itself, the same core call as `cha ask` (FR-50). One request at a time: a new ask aborts the pending one, and a result
+ * that is no longer the current request is dropped (A7). A cancelled request shows nothing; any other error shows its
+ * message and no answer (A8).
+ */
+async function ask(requestId: string, question: string): Promise<void> {
+  inflight?.controller.abort();
+  const controller = new AbortController();
+  inflight = { requestId, controller };
+  await show({ type: 'pending', requestId });
+  let db: Database | undefined;
+  let release: (() => void) | undefined;
+  try {
+    const [config, store, redact, git, answer, { toAnswerView }] = await Promise.all([import('../core/config.js'),
+      import('../core/store.js'), import('../core/redact.js'), import('../core/git.js'), import('../core/answer.js'), import('./protocol.js')]);
+    config.checkQuestion(question);
+    const repo = await currentRepo();
+    const cfg = config.parseConfig(readSettings());
+    await modelMode(); // E3: replay only until CHA-82, refused before any snapshot is read
+    db = store.open(repo.dbFile, { create: false });
+    const snapshot = store.pickSnapshot(db, cfg); // DD-15
+    store.requireAnalysed(snapshot);
+    // noticeAccepted: safe only while startModel refuses every mode but replay (E3); CHA-82 reads repos.cloud_notice_at.
+    const policy = redact.policyFor(cfg, snapshot.visibility, true);
+    redact.gate(policy); // before the qa_log row (D17)
+    await git.resolveCommit(snapshot.repo_root, snapshot.sha); // D18: the validator reads the cited lines at the SHA
+    release = await startModel(cfg); // last (A3): a refused Ask never changes llm.ts, which a running index reads (R1)
+    const t0 = performance.now();
+    const r = await answer.ask(db, snapshot, question, { config: cfg, policy, root: snapshot.repo_root, signal: controller.signal });
+    log(`event=ask qa_id=${r.qa_id} refused=${r.refused} total_ms=${Math.round(performance.now() - t0)}`);
+    if (inflight?.requestId !== requestId) return;
+    inflight = undefined;
+    answered = { requestId, db: memento?.get<string>(ANSWER_DB) };
+    void memento?.update(ANSWER_DB, repo.dbFile); // the value is set at once; no await before show() sets latest
+    await show({ type: 'answer', requestId, view: toAnswerView(r) });
+  } catch (e) {
+    const message = userMessage(e); // logs kind and code; empty for cancelled
+    if (!message || inflight?.requestId !== requestId) return;
+    inflight = undefined;
+    await show({ type: 'error', requestId, message });
+  } finally {
+    release?.(); // R1: from here on an index may configure llm.ts with other settings
+    db?.close();
+  }
+}
+
+const parse = (s: string): unknown => {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * FR-42 (04 section 3.13.4): the ref, then the stored row in the database of the answer shown (never that of a repository
+ * picked since, whose ids name other rows), then the path: safe, indexed at the snapshot and inside the work tree through
+ * any link (K9). Only then is the working-tree file opened, with the cited lines selected. A failed check opens nothing
+ * and logs its reason, never the path. The webview never names a path.
+ * Returns the reject reason, if any.
+ */
+async function openRef(ref: string): Promise<string | undefined> {
+  const reject = (reason: string) => {
+    log(`event=webview_reject type=open reason=${reason}`);
+    return reason;
+  };
+  let db: Database | undefined;
+  try {
+    const [{ citationTarget, parseRef, workingTreePath }, store, { safeRelPath }] = await Promise.all([import('./protocol.js'),
+      import('../core/store.js'), import('../core/config.js')]);
+    const r = parseRef(ref);
+    const dbFile = memento?.get<string>(ANSWER_DB);
+    if (!r || !dbFile) return reject('unknown_ref');
+    db = store.open(dbFile, { create: false });
+    const row = store.shownAnswer(db, r.qaId);
+    const t = row && citationTarget(parse(row.output), parse(row.validation), r);
+    if (!row || !t) return reject('unknown_ref');
+    if (!safeRelPath(t.path)) return reject('unsafe_path');
+    const snap = store.getSnapshot(db, row.repo_id);
+    if (store.indexedLineCount(db, snap.id, t.path) === undefined) return reject('untracked_path'); // every citation and lead is indexed
+    db.close();
+    db = undefined;
+    const w = workingTreePath(snap.repo_root, t.path);
+    if ('reject' in w) return reject(w.reject);
+    if ('missing' in w) {
+      log('event=open result=missing');
+      void vscode.window.showErrorMessage(`${plain(t.path)} is not in the working tree. It was cited at commit ${snap.sha}.`);
+      return undefined;
+    }
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(w.abs));
+    const lines = t.start === undefined || t.end === undefined ? undefined : { start: t.start, end: t.end };
+    await vscode.window.showTextDocument(doc, { preview: true, ...(lines && { selection: new vscode.Range(lines.start - 1, 0, lines.end, 0) }) });
+    // 04 section 3.13.4 step 4 (K7): the stored quote, looked for in the lines shown, redacted as at indexing: the editor's
+    // unsaved text, else the file (a clean TextDocument can be a stale copy of a file changed on disk).
+    // ponytail: unsaved text is re-encoded as UTF-8; a file VS Code decodes otherwise than CHA (latin1) may show false drift.
+    if (lines && t.quoteNorm !== undefined) {
+      const { redactedLines, findQuote } = await import('../core/validator.js');
+      const bytes = doc.isDirty ? Buffer.from(doc.getText(), 'utf8') : await readFile(w.abs);
+      const now = (await redactedLines(bytes, t.path)).slice(lines.start - 1, lines.end);
+      if (findQuote(now, t.quoteNorm).length === 0) {
+        log(`event=open ref=${ref} result=drift`);
+        void vscode.window.showWarningMessage(`These lines differ from commit ${snap.sha.slice(0, 7)}, where the citation was verified.`);
+        return undefined;
+      }
+    }
+    log(`event=open ref=${ref} result=opened`);
+    return undefined;
+  } catch (e) {
+    report(e);
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
+/** Rejects after `ms` unless `p` settles first. */
+function within<T>(ms: number, what: string, p: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`The Ask view sent no ${what} within ${ms / 1000} s.`)), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
+export const askViewApi: AskViewApi = {
+  receive: handle,
+  ready: () => (live ? Promise.resolve() : within(10_000, 'ready', new Promise<void>((resolve) => { readyWaiters.push(resolve); }))),
+  snapshot: () => within(10_000, 'snapshot', new Promise<ViewSnapshot>((resolve) => {
+    snapshotWaiter = resolve;
+    void post({ type: 'requestSnapshot' });
+  })),
+  webview: () => current && { html: current.webview.html, options: current.webview.options, cspSource: current.webview.cspSource },
+};

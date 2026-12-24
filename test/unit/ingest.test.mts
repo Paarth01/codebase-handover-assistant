@@ -275,7 +275,7 @@ describe('inventory of the content fixture (TC-03, FR-02, SEC-03)', () => {
     expect(all('SELECT DISTINCT path FROM chunks WHERE path IN (SELECT path FROM files WHERE skip_reason IS NOT NULL)')).toEqual([]);
     expect(all('SELECT id FROM chunks WHERE text LIKE ?', '%/etc/passwd%')).toEqual([]); // the symlink is never followed (TC-46)
     expect(ctx.stats).toMatchObject({
-      files: 23, outside_index_prefix: 0,
+      files: 24, outside_index_prefix: 0,
       files_skipped: { secret_path: 2, binary: 1, too_large: 1, not_regular: 1, long_lines: 1, vendored: 1 },
     });
   });

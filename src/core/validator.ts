@@ -135,7 +135,7 @@ export function snapshotSource(db: Database, snapshot: RepoRow, root = snapshot.
     try {
       bytes = await showBlob(root, snapshot.sha, p);
     } catch (e) {
-      // git exits 128 for an object it cannot find: the clone lacks the commit (spec-validator G7). A timeout stays a GitError.
+      // git exits 128 for an object it cannot find: the clone lacks the commit (04 section 5.4). A timeout stays a GitError.
       if (e instanceof GitError && e.exitCode === 128) {
         throw new ChaError('invalid', 'sha_not_found', `Commit ${snapshot.sha} is not readable in ${root}: pass --repo with a clone that has it.`);
       }

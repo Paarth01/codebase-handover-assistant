@@ -6,7 +6,7 @@ import { generateJson } from './llm';
 import { outbound, promptNonce, redact, wrap, wrapQuestion, type Excerpt, type Policy } from './redact';
 import { search, type Fused } from './retrieval';
 import { insertQaLog, type Database, type QaLogRow, type RepoRow, type StoredChunk } from './store';
-import { checkClaim, MAX_SPAN, MIN_QUOTE, snapshotSource, type Citation } from './validator';
+import { checkClaim, MAX_SPAN, MIN_QUOTE, snapshotSource, type Citation, type Context, type Source } from './validator';
 
 // 04 section 8.6 (proposed). The quote cap (400) is the validator's (D12).
 const MAX_CLAIM_TEXT = 500;
@@ -50,7 +50,7 @@ export const NOTICE = 'Citations are verified to exist at this commit, not to su
 export const refusalMessage = (sha: string) => `Not found in the codebase at commit ${sha}.`;
 
 interface RawAnswer { not_found: boolean; claims: unknown[]; unanswered_aspects: string[] }
-interface RawClaim { text: string; citations: Citation[] }
+export interface RawClaim { text: string; citations: Citation[] }
 
 // Two levels (04 section 3.10.2): the top level with claims loosened to objects (a failure retries), then each claim on
 // its own (a failure drops that claim as schema_invalid).
@@ -59,7 +59,19 @@ const { claims: claimsSchema } = ANSWER_SCHEMA.properties;
 const topLevelOk = ajv.compile<RawAnswer>({
   ...ANSWER_SCHEMA, properties: { ...ANSWER_SCHEMA.properties, claims: { ...claimsSchema, items: { type: 'object' } } },
 });
-const claimOk = ajv.compile<RawClaim>(claimsSchema.items);
+const claimSchemaOk = ajv.compile<RawClaim>(claimsSchema.items);
+/** A claim that passes the schema, with non-blank text of at most 500 characters; any other is schema_invalid. */
+const claimOk = (c: unknown): c is RawClaim => claimSchemaOk(c) && c.text.trim() !== '' && c.text.length <= MAX_CLAIM_TEXT;
+
+/**
+ * One raw model response as the grading sheet shows it (FR-37): whether it said not_found, and its claims that pass the
+ * schema, citations as given. Undefined when the response is not JSON for the schema's top level.
+ */
+export function rawClaims(raw: string): { notFound: boolean; claims: RawClaim[] } | undefined {
+  let data: unknown;
+  try { data = JSON.parse(raw); } catch { return undefined; }
+  return topLevelOk(data) ? { notFound: data.not_found, claims: data.claims.filter(claimOk) } : undefined;
+}
 
 export type RefusalReason = 'no_context' | 'model_output_invalid' | 'model_not_found' | 'no_valid_claims';
 
@@ -104,6 +116,30 @@ function render(sha: string, question: string, excerpts: Excerpt[]): string {
 }
 
 /**
+ * The no_retrieval prompt (04 section 3.10.3, CHA-43, Q1): no excerpt section, and rule 1 says to answer from what the
+ * model already knows. It names the repository by the question file's repo_url, never repo_root (a local path).
+ */
+function renderNoRetrieval(sha: string, question: string, repoUrl: string | null): string {
+  const nonce = promptNonce(sha, question, []);
+  return [
+    `You answer questions about one code repository${repoUrl === null ? '' : ` (${repoUrl})`} at commit ${sha}.`,
+    'Rules:',
+    '1. No repository excerpts are given. Answer only from what you already know about this repository at this commit.',
+    '2. Every claim needs 1-3 citations. Each citation gives the file path from the repository root and the smallest',
+    `   line range at this commit that contains the quote, at most ${MAX_SPAN} lines. The quote is copied verbatim from those`,
+    `   lines: contiguous, at least ${MIN_QUOTE} non-whitespace characters, with no ellipsis.`,
+    '3. If you do not know the answer, set not_found to true and return no claims.',
+    '4. List any part of the question you cannot answer in unanswered_aspects.',
+    '5. Output only JSON that matches the schema.',
+    '',
+    wrapQuestion(question, nonce),
+  ].join('\n');
+}
+
+/** NFR-03: whether `prompt`, plus RETRY_NOTE, is over `maxInputTokens` at CHARS_PER_TOKEN characters a token. */
+const overBudget = (prompt: string, maxInputTokens: number) => Math.ceil((prompt + RETRY_NOTE).length / CHARS_PER_TOKEN) > maxInputTokens;
+
+/**
  * NFR-03: the longest RRF-order prefix of `chunks` whose prompt, plus RETRY_NOTE, is within the budget. The nonce covers
  * the sent ranges only (DD-14), so each candidate prefix is rendered in full (at most 8). A chunk after the first one
  * that does not fit is dropped even if it would fit: dropped means lowest-ranked.
@@ -117,7 +153,7 @@ export function buildPrompt<T extends Excerpt>(sha: string, question: string, ch
   let k = 0;
   for (; k < chunks.length; k++) {
     const next = render(sha, question, chunks.slice(0, k + 1));
-    if (Math.ceil((next + RETRY_NOTE).length / CHARS_PER_TOKEN) > maxInputTokens) break;
+    if (overBudget(next, maxInputTokens)) break;
     prompt = next;
   }
   return { prompt, sent: chunks.slice(0, k), dropped: chunks.slice(k) };
@@ -128,10 +164,11 @@ const since = (t: number) => Math.round(performance.now() - t);
 
 function newRow(snapshot: RepoRow, question: string, opts: LogOptions, mode: QaLogRow['mode']): QaLogRow {
   return {
-    repo_id: snapshot.id, created_at: Date.now(), mode, eval_run: opts.evalRun ?? null, repetition: opts.repetition ?? 1,
+    repo_id: snapshot.id, created_at: Date.now(), mode, condition: mode === 'no_retrieval' ? 'no_retrieval' : 'cha',
+    eval_run: opts.evalRun ?? null, repetition: opts.repetition ?? 1,
     question, retrieved: [], sent_chunk_ids: [], dropped_chunk_ids: [], prompt: null, redactions: {}, raw_responses: [],
     validation: [], output: null, refused: 0, refusal_reason: null, error: null, provider: opts.config.provider,
-    gen_model: mode === 'cha' ? opts.config.generationModel : null, embed_model: snapshot.embed_model,
+    gen_model: mode === 'retrieve_only' ? null : opts.config.generationModel, embed_model: snapshot.embed_model,
     tokens_in: null, tokens_out: null, latency_ms: {},
   };
 }
@@ -150,18 +187,72 @@ function logError(db: Database, row: QaLogRow, t0: number, e: unknown): unknown 
 
 /**
  * FR-18 into the row: chunk IDs and ranks, and the query's redaction counts (SEC-10, D19). The counts and the time are
- * recorded also when the query embedding fails, as the later stages are.
+ * recorded also when the query embedding fails, as the later stages are. The row keeps every fused chunk within the top 8
+ * of the fused, full-text or vector list, so hit@8 can be scored per list (CHA-43); the fused top 8 come back.
  */
 async function retrieve(db: Database, snapshot: RepoRow, question: string, opts: LogOptions, row: QaLogRow): Promise<Fused<StoredChunk>[]> {
   const t = performance.now();
-  let hits: Fused<StoredChunk>[];
+  let found: Awaited<ReturnType<typeof search>>;
   try {
-    ({ hits } = await search(db, snapshot, question, opts.policy, opts.signal, (c) => addCounts(row.redactions, c)));
+    found = await search(db, snapshot, question, opts.policy, opts.signal, (c) => addCounts(row.redactions, c));
   } finally {
     row.latency_ms.retrieve = since(t);
   }
-  row.retrieved = hits.map((h) => ({ chunkId: h.id, path: h.path, start: h.start_line, end: h.end_line, ftsRank: h.ftsRank, vecRank: h.vecRank, score: h.score }));
-  return hits;
+  const top = (rank: number | null) => rank !== null && rank <= found.hits.length;
+  row.retrieved = found.ranked.filter((h, i) => i < found.hits.length || top(h.ftsRank) || top(h.vecRank))
+    .map((h) => ({ chunkId: h.id, path: h.path, start: h.start_line, end: h.end_line, ftsRank: h.ftsRank, vecRank: h.vecRank, score: h.score }));
+  return found.hits;
+}
+
+/**
+ * Generation with one retry on a top-level schema failure (04 section 3.10.5), into the row: each raw response, summed
+ * tokens and the generate time, also when a call throws. Undefined when both attempts fail the top level.
+ */
+async function generate(prompt: string, signal: AbortSignal | undefined, row: QaLogRow): Promise<RawAnswer | undefined> {
+  const t = performance.now();
+  const call = async (p: string) => {
+    const r = await generateJson(p, ANSWER_SCHEMA, signal);
+    row.raw_responses.push({ raw: r.raw, tokensIn: r.tokensIn, tokensOut: r.tokensOut, attempts: r.attempts });
+    if (r.tokensIn !== undefined) row.tokens_in = (row.tokens_in ?? 0) + r.tokensIn;
+    if (r.tokensOut !== undefined) row.tokens_out = (row.tokens_out ?? 0) + r.tokensOut;
+    return r.data;
+  };
+  try {
+    let data = await call(prompt);
+    if (!topLevelOk(data)) data = await call(prompt + RETRY_NOTE);
+    return topLevelOk(data) ? data : undefined;
+  } finally {
+    row.latency_ms.generate = since(t);
+  }
+}
+
+interface Checked { text: string; ok: boolean; reasons: string[]; citations: Citation[] }
+
+/**
+ * Every claim validated and logged (04 section 3.10.6), also when not_found is set. `context`: the chunks sent (D10), or
+ * null for no_retrieval, which skips FR-23.
+ */
+async function validate(claims: unknown[], src: Source, context: Context, row: QaLogRow): Promise<Checked[]> {
+  const t = performance.now();
+  const checked: Checked[] = [];
+  try {
+    for (const [i, c] of claims.entries()) {
+      if (!claimOk(c)) {
+        const text = (c as { text?: unknown }).text;
+        row.validation.push({ claim: i, ok: false, reason: 'schema_invalid', citations: [] });
+        checked.push({ text: typeof text === 'string' ? text.slice(0, MAX_CLAIM_TEXT) : '', ok: false, reasons: ['schema_invalid'], citations: [] });
+        continue;
+      }
+      const r = await checkClaim(c.citations, src, context);
+      const citations = r.citations as Citation[]; // claimOk checked their shape
+      row.validation.push({ claim: i, ok: r.ok, citations: citations.map((x, k) => ({ path: x.path, start: x.start_line, end: x.end_line, ...r.verdicts[k] })) });
+      const reasons = r.verdicts.filter((v) => v.reason !== 'ok').map((v) => (v.detail ? `${v.reason} (${v.detail})` : v.reason));
+      checked.push({ text: c.text, ok: r.ok, reasons: [...new Set(reasons)], citations });
+    }
+  } finally {
+    row.latency_ms.validate = since(t);
+  }
+  return checked;
 }
 
 /** `cha ask --retrieve-only` (D16): the ranked chunks, logged as a retrieve_only row with no generation fields. */
@@ -201,6 +292,42 @@ export async function ask(db: Database, snapshot: RepoRow, question: string, opt
   return { qa_id: insertQaLog(db, row), ...result };
 }
 
+/**
+ * FR-36 condition no_retrieval, for `cha eval` only (CHA-43, E13): the redacted question with the repository's URL and SHA,
+ * no retrieval and no excerpts; the same schema and retry; FR-21 and FR-22 checks, not FR-23. One qa_log row with mode and
+ * condition no_retrieval and output NULL: raw claims are no verified answer (SEC-05), so the grading sheet reads them back
+ * from raw_responses. Refusals as ask() records them, never no_context; errors are recorded, then rethrown.
+ */
+export async function askNoRetrieval(db: Database, snapshot: RepoRow, question: string,
+    opts: LogOptions & { root?: string; repoUrl?: string | null }): Promise<{ qa_id: number; refused: boolean }> {
+  checkQuestion(question);
+  const t0 = performance.now();
+  const row = newRow(snapshot, question, opts, 'no_retrieval');
+  try {
+    const { text: q, counts: qCounts } = await redact(question, null); // SEC-03, as in answer()
+    const { texts: [safe = ''], counts } = await outbound([renderNoRetrieval(snapshot.sha, q, opts.repoUrl ?? null)], opts.policy);
+    // NFR-03 on the prompt as sent; with no excerpts to drop, only the question can be cut, so nothing is sent (D14).
+    if (overBudget(safe, opts.config.maxInputTokens)) {
+      throw new ChaError('invalid', 'question_too_long', `The no_retrieval prompt is over CHA_MAX_INPUT_TOKENS (${opts.config.maxInputTokens}); shorten the question.`);
+    }
+    row.prompt = safe;
+    addCounts(row.redactions, qCounts);
+    addCounts(row.redactions, counts);
+    const data = await generate(safe, opts.signal, row);
+    let reason: RefusalReason | null = 'model_output_invalid';
+    if (data) {
+      const checked = await validate(data.claims, snapshotSource(db, snapshot, opts.root), null, row);
+      reason = data.not_found ? 'model_not_found' : checked.some((c) => c.ok) ? null : 'no_valid_claims';
+    }
+    row.refused = reason === null ? 0 : 1;
+    row.refusal_reason = reason;
+  } catch (e) {
+    throw logError(db, row, t0, e);
+  }
+  row.latency_ms.total = since(t0);
+  return { qa_id: insertQaLog(db, row), refused: row.refused === 1 };
+}
+
 async function answer(db: Database, snapshot: RepoRow, question: string, opts: AskOptions, row: QaLogRow): Promise<Omit<AskResult, 'qa_id'>> {
   const hits = await retrieve(db, snapshot, question, opts, row);
   const view = { id: snapshot.id, sha: snapshot.sha };
@@ -223,45 +350,11 @@ async function answer(db: Database, snapshot: RepoRow, question: string, opts: A
   addCounts(row.redactions, qCounts); // the question's copy in the prompt, which outbound() no longer matches
   addCounts(row.redactions, counts);
 
-  // A stage that throws keeps its time, so error rows hold every stage reached (spec-answer 4.4; 05 metric 14).
-  let t = performance.now();
-  const generate = async (p: string) => {
-    const r = await generateJson(p, ANSWER_SCHEMA, opts.signal);
-    row.raw_responses.push({ raw: r.raw, tokensIn: r.tokensIn, tokensOut: r.tokensOut, attempts: r.attempts });
-    if (r.tokensIn !== undefined) row.tokens_in = (row.tokens_in ?? 0) + r.tokensIn;
-    if (r.tokensOut !== undefined) row.tokens_out = (row.tokens_out ?? 0) + r.tokensOut;
-    return r.data;
-  };
-  let data: unknown;
-  try {
-    data = await generate(safe);
-    if (!topLevelOk(data)) data = await generate(safe + RETRY_NOTE); // one retry (04 section 3.10.5)
-  } finally {
-    row.latency_ms.generate = since(t);
-  }
-  if (!topLevelOk(data)) return refuse('model_output_invalid'); // no raw model text is shown (SEC-05)
-
-  // Every claim is validated and logged, also when not_found is set (04 section 3.10.6); context = the chunks sent (D10).
-  t = performance.now();
-  const checked: { text: string; ok: boolean; reasons: string[]; citations: Citation[] }[] = [];
+  // A stage that throws keeps its time, so error rows hold every stage reached (04 Week 2 notes; 05 metric 14).
+  const data = await generate(safe, opts.signal, row);
+  if (!data) return refuse('model_output_invalid'); // no raw model text is shown (SEC-05)
   const src = snapshotSource(db, snapshot, opts.root);
-  try {
-    for (const [i, c] of data.claims.entries()) {
-      if (!claimOk(c) || c.text.trim() === '' || c.text.length > MAX_CLAIM_TEXT) {
-        const text = (c as { text?: unknown }).text;
-        row.validation.push({ claim: i, ok: false, reason: 'schema_invalid', citations: [] });
-        checked.push({ text: typeof text === 'string' ? text.slice(0, MAX_CLAIM_TEXT) : '', ok: false, reasons: ['schema_invalid'], citations: [] });
-        continue;
-      }
-      const r = await checkClaim(c.citations, src, sent);
-      const citations = r.citations as Citation[]; // claimOk checked their shape
-      row.validation.push({ claim: i, ok: r.ok, citations: citations.map((x, k) => ({ path: x.path, start: x.start_line, end: x.end_line, ...r.verdicts[k] })) });
-      const reasons = r.verdicts.filter((v) => v.reason !== 'ok').map((v) => (v.detail ? `${v.reason} (${v.detail})` : v.reason));
-      checked.push({ text: c.text, ok: r.ok, reasons: [...new Set(reasons)], citations });
-    }
-  } finally {
-    row.latency_ms.validate = since(t);
-  }
+  const checked = await validate(data.claims, src, sent, row);
   if (data.not_found) return refuse('model_not_found'); // its claims are logged above, never shown
   if (!checked.some((c) => c.ok)) return refuse('no_valid_claims');
 

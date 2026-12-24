@@ -218,7 +218,9 @@ describe('CLI contract (FR-32, 04 section 5.4)', () => {
     expect(await run(['--help'], ENV)).toBe(0);
     expect(out).toContain('cha index --repo');
     expect(out).toContain('cha risk --db');
-    expect(out).toContain('cha eval --db <file.sqlite> --questions <file.jsonl> [--run <n>] [--from-log <eval_run>]');
+    expect(out).toContain('cha eval --db <file.sqlite> --questions <file.jsonl> [--run <n>] [--from-log <eval_run>] [--condition cha|no_retrieval]');
+    expect(out).toContain('cha eval --db <file.sqlite> --questions <file.jsonl> --export-sheet <sheet.csv> --key <key.csv>');
+    expect(out).toContain('cha eval --questions <file.jsonl> --import-grades <sheet.csv> --key <key.csv> [--out <file.json>] [--json]');
     expect(out).toContain('cha purge --db <file.sqlite> --yes [--json]');
     expect(out).toContain('Not built yet: pack, recheck and');
     expect(out).toContain('cha ask "<question>" [--retrieve-only] --db <file.sqlite> [--snapshot <id>] [--repo <path>] [--json]');
@@ -313,6 +315,7 @@ describe('cha ask without --retrieve-only (CHA-27; FR-25, FR-32, SEC-06, D18)', 
     ['--repo a missing folder', ['--repo', join(CONTENT, 'nope')]],
     ['--repo a file', ['--repo', resolve('package.json')]],
     ['TC-107(a): --condition', ['--condition', 'fts_only']],
+    ['TC-107(a): --condition no_retrieval (only cha eval takes it, FR-36)', ['--condition', 'no_retrieval']],
   ])('%s is bad_argument before any git process', async (_, extra) => {
     expect(await run(['ask', QUESTION, '--db', db, '--json', ...extra], ENV)).toBe(2);
     expect(JSON.parse(out)).toMatchObject({ error: { code: 'bad_argument' } });
@@ -383,6 +386,19 @@ describe('cha risk (CHA-24; FR-13, FR-17, FR-32; TC-21, TC-26, TC-68, TC-70)', (
     expect(r.files.filter((f) => f.main_author).every((f) => typeof f.main_author_inactive === 'boolean')).toBe(true);
     expect(r.files.every((f) => f.hotspot_rank === 'not computed')).toBe(true); // unbuilt metric (CHA-37, M4)
     expect(r.excluded_identities).toEqual(['dependabot[bot]']); // TC-18
+  });
+
+  it('TC-22, TC-26: with the thin-history check bypassed, the truck factor is computed, people by name, and validates', async () => {
+    sql("UPDATE repos SET warnings = json_remove(warnings, '$[0]')"); // thin_history is the first warning
+    expect(await risk(['--json'])).toBe(0);
+    const r = JSON.parse(out) as RiskReport;
+    expect(r.truck_factor).toEqual({ value: 2, status: 'computed', authors_to_consult: ['Avery Lane', 'Casey Hart'] });
+    expect(r.modules.map((m) => [m.module, m.truck_factor.value])).toEqual([['owner', 1], ['vet', 3], ['(root)', null]]);
+    expect(valid(r), JSON.stringify(valid.errors)).toBe(true);
+    out = '';
+    expect(await risk([])).toBe(0);
+    expect(out).toContain('Truck factor (repository): 2. People to consult: Avery Lane, Casey Hart.');
+    expect([gitCalls(), fetches, err]).toEqual([0, 0, '']);
   });
 
   it('prints Markdown by default', async () => {

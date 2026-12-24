@@ -7,13 +7,15 @@ import { join, resolve } from 'node:path';
 import { Ajv } from 'ajv';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  analyse, confidenceWarnings, doa, fileAuthors, isDoaAuthor, RISK_REPORT_SCHEMA, riskMarkdown, riskReport, withinOneEdit, type RiskReport,
+  analyse, confidenceWarnings, doa, fileAuthors, isDoaAuthor, moduleOrder, RISK_REPORT_SCHEMA, riskMarkdown, riskReport, riskTree, truckFactor,
+  withinOneEdit, type ModuleRisk, type RiskNode, type RiskReport, type RiskWarning,
 } from '../../src/core/analysis.js';
 import { parseConfig } from '../../src/core/config.js';
 import { mine } from '../../src/core/gitmine.js';
 import { inventory } from '../../src/core/ingest.js';
-import { getSnapshot, open, setStats, setStatus, upsertSnapshot, type Database } from '../../src/core/store.js';
+import { getSnapshot, open, setStats, setStatus, upsertSnapshot, type Database, type RepoRow } from '../../src/core/store.js';
 import { HEADS } from '../fixtures/heads.mjs';
+import { cha } from './harness.mjs';
 
 const HISTORY = resolve('.fixtures/history');
 const CONTENT = resolve('.fixtures/content');
@@ -69,6 +71,10 @@ async function indexed(root = HISTORY, sha = HEADS.history, { moduleRoot = 'src'
   setStatus(into, snapshot.id, 'ready');
   return { ctx, snapshot: getSnapshot(into, snapshot.id) };
 }
+
+/** The snapshot with thin_history dropped from its warnings: 06 TC-22's "thin-history check bypassed" (the fixture has 30 commits). */
+const thick = (s: RepoRow): RepoRow =>
+  ({ ...s, warnings: JSON.stringify((JSON.parse(s.warnings) as RiskWarning[]).filter((w) => w.code !== 'thin_history')) });
 
 type Stored = { path: string; name: string; is_bot: number; doa: number | null; norm: number | null; author: number };
 const stored = (id: number) => db.prepare(`SELECT f.path, a.display_name AS name, a.is_bot, fa.doa, fa.doa_norm AS norm,
@@ -158,14 +164,42 @@ describe('confidence warnings (CHA-23, FR-16)', () => {
     const content = open(join(dir, 'content.sqlite'), { create: true });
     try {
       const p = await indexed(CONTENT, HEADS.content, { moduleRoot: '', into: content });
-      // P adds 15 of the 16 non-skipped files at the SHA (OwnerController.java came in commit 1).
+      // P adds 16 of the 17 non-skipped files at the SHA (OwnerController.java came in commit 1).
       expect(JSON.parse(p.snapshot.warnings)).toEqual([
         { code: 'thin_history', commits: 2, authors: 1 },
-        { code: 'imported_history', sha: HEADS.content, added: 15, files: 16 },
+        { code: 'imported_history', sha: HEADS.content, added: 16, files: 17 },
       ]);
     } finally {
       content.close();
     }
+  });
+});
+
+describe('truck factor (CHA-35, FR-14, E12; TC-22)', () => {
+  const sets = (o: Record<number, number[]>) => new Map(Object.entries(o).map(([a, fs]) => [Number(a), new Set(fs)]));
+
+  it("TC-22: the greedy algorithm on 06 section 3.2's DOA authors gives repository 2, owner 1, vet 3", () => {
+    // Author IDs in history order: Avery Lane 1, Casey Hart 2, dependabot 3, Blake Moss 4, Asha Rao 5; files F1-F6 as 1-6.
+    expect(truckFactor(sets({ 1: [1, 2, 4], 2: [3], 4: [2], 5: [6] }), 6)).toEqual({ tf: 2, removed: [1, 2] }); // 5 >= 3, 3 >= 3, 2 < 3
+    expect(truckFactor(sets({ 1: [1, 4], 2: [3] }), 4)).toEqual({ tf: 1, removed: [1] }); // owner: F1, F3, F4, F5
+    expect(truckFactor(sets({ 1: [2], 4: [2], 5: [6] }), 2)).toEqual({ tf: 3, removed: [1, 4, 5] }); // vet: F2, F6
+  });
+
+  it('TC-22: no DOA author is 0; a tie in authored files removes the lower ID first; exactly half covered removes one more', () => {
+    expect(truckFactor(new Map(), 3)).toEqual({ tf: 0, removed: [] });
+    expect(truckFactor(sets({ 7: [1], 3: [2] }), 4)).toEqual({ tf: 1, removed: [3] });
+    const half = sets({ 1: [1, 2, 3], 2: [4, 5] });
+    expect(truckFactor(half, 10)).toEqual({ tf: 1, removed: [1] }); // 5 of 10 is not fewer than 50%
+    expect(truckFactor(half, 11)).toEqual({ tf: 0, removed: [] }); // 5 of 11 is
+  });
+
+  it('modules: islands share first, then a computed truck factor ascending, then the rest, then name (FR-43)', () => {
+    const m = (module: string, islands: number | null, value: number | null): ModuleRisk => ({
+      module, files: 1, knowledge_islands: 0, islands_pct: islands, inactive_islands: 0, no_clear_author: 0, no_clear_author_pct: 0,
+      truck_factor: value === null ? { value, status: 'inconclusive', authors_to_consult: [] } : { value, status: 'computed', authors_to_consult: [] },
+    });
+    const list = [m('a', 50, null), m('f', 50, 3), m('c', 50, 1), m('d', 80, 9), m('e', null, null), m('b', 50, 3)];
+    expect(list.sort(moduleOrder).map((x) => x.module)).toEqual(['d', 'c', 'b', 'f', 'a', 'e']);
   });
 });
 
@@ -215,6 +249,40 @@ describe('risk report (CHA-24, FR-13, FR-17)', () => {
     expect(() => riskReport(db, snapshot, 'Owner')).toThrow(expect.objectContaining({ code: 'unknown_module' })); // exact name
   });
 
+  it('TC-22: with the thin-history check bypassed: repository 2, owner 1, vet 3, people by name; (root) not computed', async () => {
+    const { snapshot } = await indexed();
+    const r = riskReport(db, thick(snapshot));
+    expect(r.truck_factor).toEqual({ value: 2, status: 'computed', authors_to_consult: ['Avery Lane', 'Casey Hart'] });
+    expect(r.modules.map((m) => [m.module, m.truck_factor])).toEqual([
+      ['owner', { value: 1, status: 'computed', authors_to_consult: ['Avery Lane'] }],
+      // Removed in the order Avery Lane, Blake Moss, Asha Rao; shown by name, so the list ranks nobody (SEC-12).
+      ['vet', { value: 3, status: 'computed', authors_to_consult: ['Asha Rao', 'Avery Lane', 'Blake Moss'] }],
+      ['(root)', { value: null, status: 'not computed', authors_to_consult: [] }],
+    ]);
+    expect(valid(r), JSON.stringify(valid.errors)).toBe(true);
+    expect(riskReport(db, thick(snapshot), 'vet').truck_factor).toEqual(r.truck_factor); // the top level stays repository-level
+    const md = riskMarkdown(r);
+    expect(md).toContain('Truck factor (repository): 2. People to consult: Avery Lane, Casey Hart.');
+    expect(md).toContain('| vet | 2 | 1 (50%) | 0 | 0 (0%) | 3 |');
+    expect(md).toContain('| \\(root\\) | 0 | 0 (n/a) | 0 | 0 (n/a) | not computed |');
+    expect(riskMarkdown({ ...r, truck_factor: { value: 0, status: 'computed', authors_to_consult: [] } }))
+      .toContain('Truck factor (repository): 0. People to consult: none.');
+  });
+
+  it('TC-26: the schema takes a computed truck factor only with an integer value, any other only with null and no people', async () => {
+    const { snapshot } = await indexed();
+    const r = riskReport(db, thick(snapshot));
+    const withTf = (truck_factor: unknown) => ({ ...r, truck_factor });
+    expect([
+      { value: 0, status: 'computed', authors_to_consult: [] }, { value: null, status: 'not computed', authors_to_consult: [] },
+    ].map((t) => valid(withTf(t)))).toEqual([true, true]);
+    expect([
+      { value: null, status: 'computed', authors_to_consult: [] }, { value: 1.5, status: 'computed', authors_to_consult: [] },
+      { value: 2, status: 'inconclusive', authors_to_consult: [] }, { value: null, status: 'not computed', authors_to_consult: ['Avery Lane'] },
+      { value: 1, status: 'computed', authors_to_consult: ['a@b.invalid'] },
+    ].map((t) => valid(withTf(t)))).toEqual([false, false, false, false, false]);
+  });
+
   it('refuses a snapshot that is not ready (FR-08)', async () => {
     const { snapshot } = await indexed();
     for (const status of ['indexing', 'failed'] as const) {
@@ -258,31 +326,39 @@ describe('risk report (CHA-24, FR-13, FR-17)', () => {
     const prefixed = await indexed(HISTORY, HEADS.history, { indexPrefix: 'src/owner' });
     expect(prefixed.snapshot.id).not.toBe(snapshot.id);
     expect({ ...riskReport(db, prefixed.snapshot), snapshot_id: snapshot.id }).toEqual(riskReport(db, snapshot));
+    // The computed truck factor too (FR-14 over every kept source file, inside the prefix or not).
+    expect({ ...riskReport(db, thick(prefixed.snapshot)), snapshot_id: snapshot.id }).toEqual(riskReport(db, thick(snapshot)));
   });
 
-  it('TC-88 (SEC-12): names appear only in contact fields, in the JSON and the Markdown; no object takes extra fields', async () => {
+  it('TC-88 (SEC-12): names appear only in contact fields, in the JSON and the Markdown, also with a computed truck factor; no object takes extra fields', async () => {
     const { snapshot } = await indexed();
     const names = (db.prepare('SELECT display_name FROM authors').all() as { display_name: string }[]).map((r) => r.display_name);
     expect(names).toHaveLength(6);
-    const r = riskReport(db, snapshot);
     const contact = [/^files\.\d+\.main_author\.display_name$/, /^(modules\.\d+\.)?truck_factor\.authors_to_consult\.\d+$/,
       /^excluded_identities\.\d+$/, /^warnings\.\d+\.names\.\d+$/];
-    const strings: [string, string][] = [];
-    const walk = (v: unknown, path: string): void => {
-      if (typeof v === 'string') strings.push([path, v]);
-      else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, path ? `${path}.${k}` : k);
-    };
-    walk(JSON.parse(JSON.stringify(r)), '');
-    const named = strings.filter(([, s]) => names.some((n) => s.includes(n)));
-    expect(named.length).toBeGreaterThan(0);
-    expect(named.filter(([p]) => !contact.some((c) => c.test(p)))).toEqual([]);
-    // Markdown: a name only in the alias warning, the excluded-identities line or the Files table's contact column.
-    const md = riskMarkdown(r);
-    for (const line of md.split('\n').filter((l) => names.some((n) => l.includes(n.replace(/[[\]]/g, '\\$&'))))) {
-      if (/^- Possible unmerged aliases: |^Excluded identities \(bots\): /.test(line)) continue;
-      const cells = line.split(/(?<!\\)\|/).map((c) => c.trim());
-      expect(cells.filter((c, i) => i !== 4 && names.some((n) => c.includes(n))), line).toEqual([]);
-      expect(names).toContain(cells[4]);
+    for (const r of [riskReport(db, snapshot), riskReport(db, thick(snapshot))]) { // M2's thin report and CHA-35's computed one
+      const strings: [string, string][] = [];
+      const walk = (v: unknown, path: string): void => {
+        if (typeof v === 'string') strings.push([path, v]);
+        else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, path ? `${path}.${k}` : k);
+      };
+      walk(JSON.parse(JSON.stringify(r)), '');
+      const named = strings.filter(([, s]) => names.some((n) => s.includes(n)));
+      expect(named.length).toBeGreaterThan(0);
+      expect(named.filter(([p]) => !contact.some((c) => c.test(p)))).toEqual([]);
+      // Markdown: a name only in the alias warning, the excluded-identities line, after "People to consult:" or in the
+      // Files table's contact column.
+      const md = riskMarkdown(r);
+      for (const line of md.split('\n').filter((l) => names.some((n) => l.includes(n.replace(/[[\]]/g, '\\$&'))))) {
+        if (/^- Possible unmerged aliases: |^Excluded identities \(bots\): /.test(line)) continue;
+        if (line.startsWith('Truck factor (repository): ')) {
+          expect(line).toMatch(/^Truck factor \(repository\): \d+\. People to consult: [^.]+\.$/);
+          continue;
+        }
+        const cells = line.split(/(?<!\\)\|/).map((c) => c.trim());
+        expect(cells.filter((c, i) => i !== 4 && names.some((n) => c.includes(n))), line).toEqual([]);
+        expect(names).toContain(cells[4]);
+      }
     }
     // Every object in the schema is closed, so no per-person score, rank, count or DOA can be added to an output.
     const open: string[] = [];
@@ -348,5 +424,103 @@ describe('risk report (CHA-24, FR-13, FR-17)', () => {
     const row = text.split('\n').find((l) => l.startsWith('| src/vet/'))!;
     expect(row.split(/(?<!\\)\|/)).toHaveLength(10); // 8 cells between 9 bars
     expect(row).toContain('src/vet/a\\|b\\_\\*c\\*.java');
+  });
+});
+
+describe('Knowledge Risk tree (CHA-77; FR-43, SEC-12; TC-114, TC-88 and TC-58 tree parts)', () => {
+  // cha risk --json on the indexed() snapshot: the embedding key it was stored with selects it (DD-15).
+  const CLI = { CHA_GENERATION_MODEL: 'g', CHA_EMBEDDING_MODEL: 'm', CHA_EMBEDDING_DIMENSION: '4' };
+  const cliRisk = async () => {
+    const run = await cha(['risk', '--db', join(dir, 'history.sqlite'), '--json'], CLI);
+    expect([run.code, run.err]).toEqual([0, '']);
+    return JSON.parse(run.out) as RiskReport;
+  };
+  const walk = (nodes: RiskNode[]): RiskNode[] => nodes.flatMap((n) => [n, ...walk(n.children ?? [])]);
+  const texts = (n: RiskNode) => [n.label, n.description, n.tooltip].filter((s): s is string => s !== undefined);
+
+  it('TC-114 (unit part): renders cha risk --json for history; owner at 75% with 3 island and 1 no-clear-author file nodes', async () => {
+    await indexed();
+    const r = await cliRisk();
+    const tree = riskTree(r);
+    expect(tree.map((n) => [n.kind, n.label])).toEqual([['repository', 'Repository'], ['warnings', 'Warnings'], ['module', 'owner'],
+      ['module', 'vet'], ['module', '(root)'], ['excluded', 'Excluded identities (bots)']]);
+    expect(tree[0]!.description).toBe(`truck factor inconclusive · commit ${HEADS.history.slice(0, 7)}`);
+    expect(tree[0]!.tooltip).toContain('Truck factor: inconclusive (thin history)');
+    expect(tree[0]!.tooltip).not.toContain('People to consult'); // only for a computed truck factor
+    const [owner, vet, root] = tree.slice(2, 5) as [RiskNode, RiskNode, RiskNode];
+    expect([owner.description, vet.description, root.description]).toEqual(['75% islands (3 of 4) · truck factor inconclusive',
+      '50% islands (1 of 2) · truck factor inconclusive', 'no source files · truck factor inconclusive']);
+    expect([owner.data, vet.data, root.data]).toEqual(r.modules); // the report's own objects, in its order
+    expect(owner.children!.map((f) => f.data)).toEqual(r.files.filter((f) => f.module === 'owner'));
+    expect(owner.children!.map((f) => [f.label, f.path, f.description])).toEqual([
+      ['OwnerDefaults.java', 'src/owner/OwnerDefaults.java', 'no clear author · 0 DOA authors · hotspot not computed'],
+      ['OwnerMapper.java', 'src/owner/OwnerMapper.java', 'island · 1 DOA author · main Avery Lane, last active 2026-01-26, active · hotspot not computed'],
+      ['OwnerService.java', 'src/owner/OwnerService.java', 'island · 1 DOA author · main Avery Lane, last active 2026-01-26, active · hotspot not computed'],
+      ['OwnerValidator.java', 'src/owner/OwnerValidator.java', 'island · 1 DOA author · main Casey Hart, last active 2026-01-30, active · hotspot not computed'],
+    ]);
+    expect(vet.children!.map((f) => f.description)).toEqual(['island · 1 DOA author · main Asha Rao, last active 2026-01-11, active · hotspot not computed',
+      '2 DOA authors · main Avery Lane, last active 2026-01-26, active · hotspot not computed']);
+    expect(root.children!.map((f) => [f.label, f.description])).toEqual([['README.md', 'not source (no DOA) · hotspot not computed']]);
+    expect(owner.children![2]!.tooltip!.split('\n')).toEqual(['src/owner/OwnerService.java', 'Module: owner', 'DOA authors: 1', 'Knowledge island: yes',
+      'Main author (contact): Avery Lane, last active 2026-01-26',
+      'Main author inactive (last commit more than 180 days before the snapshot commit): no', 'Hotspot rank: not computed']);
+    expect(tree[1]!.description).toBe('2');
+    expect(tree[1]!.children!.map((w) => w.label)).toEqual([ // plain text: no Markdown backslashes
+      'Thin history: 30 commits, 5 non-bot authors (below 100 or 5): truck factor is inconclusive.',
+      "Possible unmerged aliases: Asha Rao / Asha Rae. Map them in the repository's .mailmap.",
+    ]);
+    expect(tree[5]!.description).toBe('dependabot[bot]');
+    expect(walk(tree).flatMap((n) => n.path ?? [])).toEqual(['src/owner/OwnerDefaults.java', 'src/owner/OwnerMapper.java', 'src/owner/OwnerService.java',
+      'src/owner/OwnerValidator.java', 'src/vet/VetRepository.java', 'src/vet/VetSchedule.java', 'README.md']); // every file once
+  });
+
+  it('TC-88 and TC-89 (tree part): names only in contact positions, no person node, no "@"; TC-58: no completion or sign-off', async () => {
+    const { snapshot } = await indexed();
+    const names = (db.prepare('SELECT display_name FROM authors').all() as { display_name: string }[]).map((r) => r.display_name);
+    for (const r of [await cliRisk(), riskReport(db, thick(snapshot))]) { // M2's thin report and CHA-35's computed one
+      const nodes = walk(riskTree(r));
+      expect(new Set(nodes.map((n) => n.kind))).toEqual(new Set(['repository', 'warnings', 'warning', 'module', 'file', 'excluded']));
+      expect(nodes.filter((n) => names.includes(n.label))).toEqual([]); // no node is a person
+      for (const n of nodes) {
+        const named = (s: string) => names.some((name) => s.includes(name));
+        expect(texts(n).filter((s) => s.includes('@'))).toEqual([]);
+        expect(texts(n).filter((s) => /complete|sign.?off/i.test(s))).toEqual([]);
+        expect(Object.keys(n).filter((k) => /complete|sign.?off|score|rank|commits/i.test(k))).toEqual([]);
+        if (n.kind === 'file' || n.kind === 'excluded') continue; // main author (contact) and the bot identities
+        if (n.kind === 'warning') {
+          expect(!named(n.label) || n.label.startsWith('Possible unmerged aliases: '), n.label).toBe(true);
+          continue;
+        }
+        expect(named(n.label) || named(n.description ?? ''), `${n.kind} ${n.label}`).toBe(false);
+        expect((n.tooltip ?? '').split('\n').filter((l) => named(l) && !l.startsWith('People to consult: ')), n.label).toEqual([]);
+      }
+    }
+  });
+
+  it('a computed truck factor shows its value, with the people to consult in the tooltip only; the tree never re-sorts modules', async () => {
+    const { snapshot } = await indexed();
+    const r = riskReport(db, thick(snapshot)); // repository 2 (Avery Lane, Casey Hart), owner 1, vet 3
+    const tree = riskTree(r);
+    expect(tree[0]!.description).toBe(`truck factor 2 · commit ${HEADS.history.slice(0, 7)}`);
+    expect(tree[0]!.tooltip!.split('\n').slice(1, 3)).toEqual(['Truck factor: 2', 'People to consult: Avery Lane, Casey Hart']);
+    expect(tree.slice(2, 5).map((m) => m.description)).toEqual(['75% islands (3 of 4) · truck factor 1', '50% islands (1 of 2) · truck factor 3',
+      'no source files · truck factor not computed']);
+    expect(tree[4]!.tooltip).not.toContain('People to consult');
+    expect(riskTree({ ...r, truck_factor: { value: 0, status: 'computed', authors_to_consult: [] } })[0]!.tooltip).toContain('People to consult: none');
+    const reversed = riskTree({ ...r, modules: [...r.modules].reverse() });
+    expect(reversed.slice(2, 5).map((m) => m.label)).toEqual(['(root)', 'vet', 'owner']);
+    const quiet = riskTree({ ...r, warnings: [], excluded_identities: [] });
+    expect([quiet[1]!.description, quiet[1]!.children, quiet[5]!.description]).toEqual(['none', [], 'none']);
+  });
+
+  it('inactive main authors and names with Markdown characters are shown as plain text', async () => {
+    const { snapshot } = await indexed();
+    const r = riskReport(db, { ...snapshot, commit_time_ms: day(11) + 181 * DAY }); // Asha Rao inactive (04 section 3.6.3)
+    const vet = riskTree(r).find((n) => n.label === 'vet')!;
+    expect(vet.children![0]!.description).toBe('island · 1 DOA author · main Asha Rao, last active 2026-01-11, inactive · hotspot not computed');
+    expect(vet.tooltip).toContain('Inactive knowledge islands: 1');
+    const odd = riskTree({ ...r, warnings: [{ code: 'possible_alias', names: ['a_b*', '[c]'] }], excluded_identities: ['x[bot]', 'y[bot]'] });
+    expect(odd[1]!.children![0]!.label).toBe("Possible unmerged aliases: a_b* / [c]. Map them in the repository's .mailmap.");
+    expect(odd.at(-1)!.description).toBe('x[bot], y[bot]');
   });
 });

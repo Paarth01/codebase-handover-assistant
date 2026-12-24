@@ -22,6 +22,7 @@
     "media/activity.svg",
     "media/icon.png",
     "media/ask.js",
+    "media/ask.css",
     "grammars/*.wasm",
     "grammars/LICENSE-*",
     "LICENSE"
@@ -33,6 +34,95 @@
     }
   },
   "contributes": {
+    "configuration": {
+      "title": "CHA",
+      "properties": {
+        "cha.provider": {
+          "type": "string",
+          "enum": ["gemini", "ollama"],
+          "default": "gemini",
+          "description": "Model provider: gemini (cloud) or ollama (local, not built in this version). Read from user settings only. No CHA setting holds a secret: the API key is stored with CHA: Set Gemini API Key.",
+          "tags": ["usesOnlineServices"]
+        },
+        "cha.gemini.tier": {
+          "type": "string",
+          "enum": ["unpaid", "paid"],
+          "default": "unpaid",
+          "description": "Your Gemini API tier, as you declare it. A private repository needs paid. Read from user settings only.",
+          "tags": ["usesOnlineServices"]
+        },
+        "cha.generationModel": {
+          "type": "string",
+          "minLength": 1,
+          "default": "gemini-3.8-flash",
+          "description": "Gemini model that writes answers. The default is a candidate model ID still to be confirmed (TQ-09, CHA-07).",
+          "tags": ["usesOnlineServices"]
+        },
+        "cha.embeddingModel": {
+          "type": "string",
+          "minLength": 1,
+          "default": "gemini-embedding-2",
+          "description": "Gemini model that embeds code and questions. Changing it needs a re-index. The default is a candidate model ID still to be confirmed (TQ-09, CHA-07).",
+          "tags": ["usesOnlineServices"]
+        },
+        "cha.embeddingDimension": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1536,
+          "default": 768,
+          "description": "Length of each embedding vector. Changing it needs a re-index.",
+          "tags": ["usesOnlineServices"]
+        },
+        "cha.judgeModel": {
+          "type": "string",
+          "default": "",
+          "description": "Gemini model that grades answers in evaluations; it must differ from the generation model. Empty: no judge.",
+          "tags": ["usesOnlineServices"]
+        },
+        "cha.ollama.baseUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "description": "Ollama address: an http URL on 127.0.0.1, localhost or [::1] only. Not used in this version."
+        },
+        "cha.blockCloudProviders": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Block cloud model providers. True in user, workspace or folder settings blocks."
+        },
+        "cha.moduleRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Repository folder whose subfolders are the modules of the knowledge-risk report, for example src. Empty: the top-level folders."
+        },
+        "cha.indexPrefix": {
+          "type": "string",
+          "default": "",
+          "description": "Index only the files under this repository folder; git history still covers every file. Empty: the whole repository."
+        },
+        "cha.maxInputTokens": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 100000,
+          "default": 12000,
+          "description": "Upper limit on the prompt size of one answer."
+        },
+        "cha.vendorPatterns": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 200 },
+          "maxItems": 50,
+          "default": ["vendor/*", "*/vendor/*", "third_party/*", "node_modules/*", "*/generated/*", "target/*", "build/*", "*.min.js"],
+          "description": "Paths left out of the index as vendored code. Only * is a wildcard; it matches / too."
+        },
+        "cha.botPatterns": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 200 },
+          "maxItems": 50,
+          "default": ["*[bot]"],
+          "description": "Author names treated as bots and left out of the knowledge-risk figures. Only * is a wildcard."
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         {
@@ -62,7 +152,7 @@
     "viewsWelcome": [
       {
         "view": "cha.risk",
-        "contents": "Knowledge risk appears here after a repository is indexed (milestone M3)."
+        "contents": "Knowledge risk appears here after the repository is indexed.\n[Index Repository](command:cha.index)"
       },
       {
         "view": "cha.questions",
@@ -102,7 +192,7 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test:unit": "vitest run --coverage",
-    "pretest:ext": "node esbuild.mjs && node -e \"require('fs').rmSync('out',{recursive:true,force:true})\" && tsc -p . --outDir out && node test/fixtures/build.mts",
+    "pretest:ext": "node esbuild.mjs && node -e \"require('fs').rmSync('out',{recursive:true,force:true})\" && tsc -p . --outDir out && node test/fixtures/build.mts && node out/test/extension/record.mjs",
     "test:ext": "vscode-test",
     "package": "node esbuild.mjs --production && vsce package --no-rewrite-relative-links",
     "cha": "node dist/cli.js"

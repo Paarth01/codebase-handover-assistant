@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  ANSWER_SCHEMA, ask, buildPrompt, CHARS_PER_TOKEN, NOTICE, RETRY_NOTE, retrieveOnly, type AskOptions, type AskResult,
+  ANSWER_SCHEMA, ask, askNoRetrieval, buildPrompt, CHARS_PER_TOKEN, NOTICE, rawClaims, RETRY_NOTE, retrieveOnly, type AskOptions, type AskResult,
 } from '../../src/core/answer.js';
 import { ChaError, parseConfig } from '../../src/core/config.js';
 import { chunkFiles, inventory } from '../../src/core/ingest.js';
@@ -70,9 +70,9 @@ function hit(path: string, start: number): Fused<StoredChunk> {
   if (!c) throw new Error(`No chunk ${path}:${start}`);
   return { ...c, score: 0.03, ftsRank: 1, vecRank: 2 };
 }
-/** search() hands the query's counts to its callback, then returns them with the hits. */
+/** search() hands the query's counts to its callback, then returns them with the hits (here also the whole fused list). */
 const retrieved = (hits: Fused<StoredChunk>[], redactions: Record<string, number> = {}) =>
-  vi.mocked(search).mockImplementation((...a) => { a[5]?.(redactions); return Promise.resolve({ hits, redactions }); });
+  vi.mocked(search).mockImplementation((...a) => { a[5]?.(redactions); return Promise.resolve({ hits, ranked: hits, redactions }); });
 const reply = (data: unknown, tokensIn = 100, tokensOut = 20): Reply => ({ raw: JSON.stringify(data), data, tokensIn, tokensOut, attempts: 1 });
 const garbage = (raw: string, tokens: Partial<Reply> = {}): Reply => ({ raw, data: undefined, attempts: 1, ...tokens });
 const replies = (...r: Reply[]) => r.forEach((x) => vi.mocked(generateJson).mockResolvedValueOnce(x));
@@ -394,7 +394,7 @@ describe('ask: errors are recorded, not refusals (04 section 3.10.1; TC-52 core)
     expect(rowCount()).toBe(before + 1);
     const row = lastRow();
     expect(row).toMatchObject({ error: code, output: null, refused: 0, refusal_reason: null, prompt: prompts()[0], raw_responses: [] });
-    expect(Object.keys(row.latency_ms)).toEqual(['retrieve', 'generate', 'total']); // reached stages + total (spec-answer 4.4)
+    expect(Object.keys(row.latency_ms)).toEqual(['retrieve', 'generate', 'total']); // reached stages + total (04 Week 2 notes)
   });
 
   it('the in-pipeline gate records policy:<code> before any model call (G6)', async () => {
@@ -448,6 +448,136 @@ describe('retrieveOnly (cha ask --retrieve-only, D16)', () => {
     await expect(retrieveOnly(db, snap, QUESTION, OPTS)).rejects.toMatchObject({ code: 'provider_error' });
     expect(lastRow()).toMatchObject({ mode: 'retrieve_only', error: 'provider_error', output: null });
     expect(Object.keys(lastRow().latency_ms)).toEqual(['retrieve', 'total']);
+  });
+});
+
+describe('qa_log.retrieved for per-list hit@8 (CHA-43, 05 metric 2)', () => {
+  it('search() returns the whole fused list with its ranks; hits are its first 8', async () => {
+    // No vector is stored yet, so the full-text list alone, with no embedding call.
+    const { hits, ranked } = await realSearch(db, snap, 'Which owner methods are there?', POLICY);
+    expect(ranked.length).toBeGreaterThan(8);
+    expect(hits).toEqual(ranked.slice(0, 8));
+    expect(ranked.map((h) => h.ftsRank)).toEqual(ranked.map((_, i) => i + 1));
+    expect(vi.mocked(embed)).not.toHaveBeenCalled();
+  });
+
+  it('the row keeps the fused top 8 and any chunk in the top 8 of either list; the fused top 8 are sent or dropped', async () => {
+    const at = (i: number, ftsRank: number | null, vecRank: number | null) => ({ ...hit(OWNER, 4), id: 9_000 + i, ftsRank, vecRank });
+    const ranked = [...Array.from({ length: 8 }, (_, i) => at(i, i + 1, null)), at(8, 9, null), at(9, null, 3)];
+    vi.mocked(search).mockResolvedValue({ hits: ranked.slice(0, 8), ranked, redactions: {} });
+    replies(reply(answer([], true)));
+    const { row } = await asked();
+    expect((row.retrieved as { chunkId: number }[]).map((r) => r.chunkId)).toEqual([...ranked.slice(0, 8), ranked[9]!].map((h) => h.id));
+    expect([...row.sent_chunk_ids, ...row.dropped_chunk_ids]).toEqual(ranked.slice(0, 8).map((h) => h.id));
+  });
+});
+
+describe('askNoRetrieval: the no_retrieval baseline (CHA-43, FR-36, E13; TC-100 core)', () => {
+  const NR = { ...OPTS, repoUrl: 'fixture:content' };
+  /** One no_retrieval ask that must write exactly one row; returns the result and that row. */
+  async function noRetrieval(question = QUESTION, opts: Parameters<typeof askNoRetrieval>[3] = NR) {
+    const before = rowCount();
+    const r = await askNoRetrieval(db, snap, question, opts);
+    expect(rowCount()).toBe(before + 1);
+    expect(r.qa_id).toBe((db.prepare('SELECT max(id) AS id FROM qa_log').get() as { id: number }).id);
+    return { r, row: lastRow() as Row & { condition: string } };
+  }
+
+  it('the prompt: no excerpts, rule 1 on prior knowledge, the repo_url and SHA, the question in nonce delimiters; never repo_root', async () => {
+    replies(reply(answer([], true)), reply(answer([], true)));
+    await noRetrieval();
+    const n = promptNonce(P, QUESTION, []);
+    const rules = (repo: string) => [
+      `You answer questions about one code repository${repo} at commit ${P}.`,
+      'Rules:',
+      '1. No repository excerpts are given. Answer only from what you already know about this repository at this commit.',
+      '2. Every claim needs 1-3 citations. Each citation gives the file path from the repository root and the smallest',
+      '   line range at this commit that contains the quote, at most 60 lines. The quote is copied verbatim from those',
+      '   lines: contiguous, at least 10 non-whitespace characters, with no ellipsis.',
+      '3. If you do not know the answer, set not_found to true and return no claims.',
+      '4. List any part of the question you cannot answer in unanswered_aspects.',
+      '5. Output only JSON that matches the schema.',
+      '',
+      `<<<QUESTION-${n}>>>`, QUESTION, `<<<END QUESTION-${n}>>>`,
+    ].join('\n');
+    await noRetrieval(QUESTION, { ...NR, repoUrl: null });
+    expect(prompts()).toEqual([rules(' (fixture:content)'), rules('')]);
+    expect(vi.mocked(generateJson).mock.calls[0]![1]).toBe(ANSWER_SCHEMA);
+    expect(prompts().join('')).not.toContain(CONTENT);
+    expect(vi.mocked(search)).not.toHaveBeenCalled();
+    expect(vi.mocked(embed)).not.toHaveBeenCalled();
+  });
+
+  it('a citation no excerpt covered verifies (FR-23 skipped); a bad quote fails FR-22; output stays NULL', async () => {
+    replies(reply(answer([claim('found', cite(OWNER, 4, 4, FIND)), claim('wrong', cite(OWNER, 8, 8, 'not on that line at all'))])));
+    const { r, row } = await noRetrieval();
+    expect(r).toEqual({ qa_id: expect.any(Number) as unknown, refused: false });
+    expect(row).toMatchObject({
+      mode: 'no_retrieval', condition: 'no_retrieval', question: QUESTION, retrieved: [], sent_chunk_ids: [], dropped_chunk_ids: [],
+      prompt: prompts()[0], output: null, refused: 0, refusal_reason: null, error: null, provider: 'gemini', gen_model: 'fixture-gen',
+      embed_model: 'fixture-embed', tokens_in: 100, tokens_out: 20, raw_responses: [{ tokensIn: 100, tokensOut: 20, attempts: 1 }],
+      validation: [
+        { claim: 0, ok: true, citations: [{ path: OWNER, start: 4, end: 4, reason: 'ok', quoteNorm: FIND, quoteStart: 4, quoteEnd: 4 }] },
+        { claim: 1, ok: false, citations: [{ path: OWNER, start: 8, end: 8, reason: 'quote_not_in_span' }] },
+      ],
+    });
+    expect(Object.keys(row.latency_ms)).toEqual(['generate', 'validate', 'total']);
+  });
+
+  it.each([
+    ['not_found with a passing claim (validated and logged)', [reply(answer([claim('found', cite(OWNER, 4, 4, FIND))], true))], 'model_not_found', 1],
+    ['invalid twice (two calls, nothing validated)', [garbage('nope'), garbage('still nope')], 'model_output_invalid', 0],
+    ['no claim and not_found false', [reply(answer([]))], 'no_valid_claims', 0],
+    ['every claim schema_invalid', [reply(answer([claim('', cite(OWNER, 4, 4, FIND)), claim('x', cite(OWNER, 4, 4))]))], 'no_valid_claims', 2],
+    ['every claim failing FR-21 or FR-22', [reply(answer([claim('x', cite('Missing.java', 1, 1, FIND)), claim('y', cite(OWNER, 4, 4, 'short'))]))], 'no_valid_claims', 2],
+  ])('%s is refused %s', async (_, r, reason, entries) => {
+    replies(...r);
+    const { r: result, row } = await noRetrieval();
+    expect(result.refused).toBe(true);
+    expect(row).toMatchObject({ mode: 'no_retrieval', refused: 1, refusal_reason: reason, output: null, error: null });
+    expect(row.validation).toHaveLength(entries);
+    expect(vi.mocked(generateJson)).toHaveBeenCalledTimes(reason === 'model_output_invalid' ? 2 : 1);
+  });
+
+  it('the question is redacted in the prompt and stored as typed; the counts are logged (SEC-03, SEC-10)', async () => {
+    replies(reply(answer([], true)));
+    const question = 'Who reads ops-lead@corp.invalid mail?';
+    const { row } = await noRetrieval(question);
+    expect(row.prompt).toContain('Who reads [REDACTED:email] mail?');
+    expect(row.prompt).not.toContain('ops-lead');
+    expect(row).toMatchObject({ question, redactions: { email: 1 } });
+  });
+
+  it('an error is recorded in its row, output NULL, then rethrown; the gate refuses before any model call; a bad question writes no row', async () => {
+    const error = new ChaError('provider', 'cassette_miss', 'no cassette');
+    vi.mocked(generateJson).mockRejectedValueOnce(error);
+    await expect(askNoRetrieval(db, snap, QUESTION, NR)).rejects.toBe(error);
+    expect(lastRow()).toMatchObject({ mode: 'no_retrieval', error: 'cassette_miss', output: null, refused: 0 });
+    expect(Object.keys(lastRow().latency_ms)).toEqual(['generate', 'total']);
+    await expect(askNoRetrieval(db, snap, QUESTION, { ...NR, policy: { ...POLICY, visibility: 'private' } })).rejects.toMatchObject({ code: 'private_unpaid' });
+    expect(lastRow()).toMatchObject({ mode: 'no_retrieval', error: 'policy:private_unpaid', prompt: null });
+    expect(vi.mocked(generateJson)).toHaveBeenCalledTimes(1);
+    const before = rowCount();
+    await expect(askNoRetrieval(db, snap, ' ', NR)).rejects.toMatchObject({ code: 'bad_argument' });
+    expect(rowCount()).toBe(before);
+  });
+
+  it('NFR-03: a redacted prompt that with RETRY_NOTE is over the budget is question_too_long in its row, with no model call', async () => {
+    replies(reply(answer([], true)), reply(answer([], true)));
+    const { row } = await noRetrieval();
+    const fits = Math.ceil((row.prompt! + RETRY_NOTE).length / CHARS_PER_TOKEN); // the smallest budget that fits
+    const budget = (maxInputTokens: number) => ({ ...NR, config: { ...NR.config, maxInputTokens } });
+    await noRetrieval(QUESTION, budget(fits));
+    await expect(askNoRetrieval(db, snap, QUESTION, budget(fits - 1))).rejects.toMatchObject({ kind: 'invalid', code: 'question_too_long' });
+    expect(lastRow()).toMatchObject({ mode: 'no_retrieval', error: 'question_too_long', prompt: null, output: null, raw_responses: [], tokens_in: null });
+    expect(vi.mocked(generateJson)).toHaveBeenCalledTimes(2); // the two that fit
+  });
+
+  it('rawClaims: the claims that pass the schema, citations as given; undefined for output that is not the schema', () => {
+    const good = claim('found', cite(OWNER, 4, 4, FIND));
+    expect(rawClaims(JSON.stringify(answer([good, claim('', cite(OWNER, 4, 4, FIND)), { text: 'no citations' }], true))))
+      .toEqual({ notFound: true, claims: [good] });
+    expect([rawClaims('not json'), rawClaims('{"claims": []}')]).toEqual([undefined, undefined]);
   });
 });
 

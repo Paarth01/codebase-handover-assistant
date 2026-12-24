@@ -62,12 +62,14 @@ export function fuse<T extends ChunkKey>(fts: T[], vec: T[]): Fused<T>[] {
  * any model call. The question is embedded with the query prefix through redact.outbound, so the gate (SEC-01, SEC-16)
  * runs before the only model call. A question with no FTS token uses the vector list alone. The query's redaction counts
  * come back too, for qa_log.redactions (SEC-10, Week 2 D19); `onRedactions` gets them before the embedding call, so a
- * caller still has them when that call fails.
+ * caller still has them when that call fails. `ranked` is the whole fused list (both top-20 lists, with each chunk's
+ * ranks), from which qa_log keeps what per-list hit@8 needs (CHA-43); `hits` is its top 8.
  * ponytail: vectors load from the database on every call; the extension (M3) caches one snapshot's matrix and drops it
  * on re-index, purge or deactivate (04 section 3.7).
  */
 export async function search(db: Database, snapshot: RepoRow, question: string, policy: Policy, signal?: AbortSignal,
-    onRedactions?: (counts: Record<string, number>) => void): Promise<{ hits: Fused<StoredChunk>[]; redactions: Record<string, number> }> {
+    onRedactions?: (counts: Record<string, number>) => void):
+    Promise<{ hits: Fused<StoredChunk>[]; ranked: Fused<StoredChunk>[]; redactions: Record<string, number> }> {
   const dim = snapshot.embed_dim;
   const { ids, matrix } = await loadVectors(db, snapshot.id, { model: snapshot.embed_model, dim, prefixVersion: snapshot.embed_prefix_version });
   const match = ftsQuery(question);
@@ -82,5 +84,6 @@ export async function search(db: Database, snapshot: RepoRow, question: string, 
     vecIds = topK(matrix, dim, normalize(q!)).map((row) => ids[row]!);
   }
   const chunks = new Map(getChunks(db, [...new Set([...ftsIds, ...vecIds])]).map((c) => [c.id, c]));
-  return { hits: fuse(ftsIds.map((id) => chunks.get(id)!), vecIds.map((id) => chunks.get(id)!)).slice(0, TOP), redactions };
+  const ranked = fuse(ftsIds.map((id) => chunks.get(id)!), vecIds.map((id) => chunks.get(id)!));
+  return { hits: ranked.slice(0, TOP), ranked, redactions };
 }

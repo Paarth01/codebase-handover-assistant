@@ -1,27 +1,25 @@
 // Headless front end (04 sections 3.14, 5.3 and 5.4; FR-32). Arguments through node:util parseArgs (ADR-021).
 import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
-  baselineMismatch, checkSha, checkSpans, computeResults, loadQuestions, metricsSha256, runQuestions, type Results,
+  baselineMismatch, BUILT_CONDITIONS, checkSha, checkSpans, computeResults, exportSheet, importGrades, loadQuestions, metricsSha256,
+  runQuestions, type Condition, type Grades, type QuestionSet, type Results,
 } from '../../eval/run_eval';
 import {
-  ChaError, checkQuestion, exitCode, isFullSha, llmModeFromEnv, parseConfig, prefixVersion, saltFromEnv, settingsFromEnv, type Config,
+  ChaError, checkQuestion, exitCode, isFullSha, llmModeFromEnv, parseConfig, saltFromEnv, settingsFromEnv, type Config,
 } from '../core/config';
-import { analyse, riskMarkdown, riskReport, type RiskReport } from '../core/analysis';
+import { riskMarkdown, riskReport, type RiskReport } from '../core/analysis';
 import { ask, retrieveOnly, type AskResult } from '../core/answer';
-import { commitTimeMs, repoRoot, resolveCommit } from '../core/git';
-import { mine } from '../core/gitmine';
-import { embedChunks } from '../core/embed';
-import { chunkFiles, inventory, type IndexedFile, type WasmPaths } from '../core/ingest';
+import { repoRoot, resolveCommit } from '../core/git';
+import { indexSnapshot, type WasmPaths } from '../core/ingest';
 import { configure } from '../core/llm';
-import { escapeMd, gate, type Policy } from '../core/redact';
+import { escapeMd, gate, policyFor } from '../core/redact';
 import type { Fused } from '../core/retrieval';
 import { runSpikes } from '../core/spikes';
 import {
-  getSnapshot, latestReadySnapshot, listSnapshots, open, purge, purgePlan, setStats, setStatus, upsertSnapshot, type Database, type RepoRow,
-  type StoredChunk,
+  open, pickSnapshot, PROVIDER_COPIES_NOTICE, purge, purgePlan, requireAnalysed, type RepoRow, type StoredChunk,
 } from '../core/store';
 
 const PLANNED = ['pack', 'recheck'];
@@ -30,8 +28,11 @@ const USAGE = `usage: cha <command> [options]
             [--module-root <dir>] [--index-prefix <dir>] [--mailmap <file>] [--json]
   cha ask "<question>" [--retrieve-only] --db <file.sqlite> [--snapshot <id>] [--repo <path>] [--json]
   cha risk --db <file.sqlite> [--module <name>] [--snapshot <id>] [--json]
-  cha eval --db <file.sqlite> --questions <file.jsonl> [--run <n>] [--from-log <eval_run>] [--condition cha]
+  cha eval --db <file.sqlite> --questions <file.jsonl> [--run <n>] [--from-log <eval_run>] [--condition cha|no_retrieval]
            [--snapshot <id>] [--out <file.json>] [--baseline <file.json>] [--json]
+  cha eval --db <file.sqlite> --questions <file.jsonl> --export-sheet <sheet.csv> --key <key.csv>
+           --from-log <eval_run> [--from-log <eval_run>]... [--json]
+  cha eval --questions <file.jsonl> --import-grades <sheet.csv> --key <key.csv> [--out <file.json>] [--json]
   cha purge --db <file.sqlite> --yes [--json]
   cha spike
 Not built yet: ${PLANNED.join(', ')} and index --mailmap. Configuration comes from CHA_* environment
@@ -40,54 +41,7 @@ variables (04 section 5.3); GEMINI_API_KEY holds the key for live and record mod
 // dist/cli.js sits next to web-tree-sitter.wasm, one folder below grammars/ (04 R9). Tests pass node_modules paths.
 const BUNDLE_WASM: WasmPaths = { runtimeWasm: join(__dirname, 'web-tree-sitter.wasm'), grammarDir: join(__dirname, '..', 'grammars') };
 
-// The parser runtime and vendored grammar versions (package.json, grammars/README.md; 04 R9 and 4.2). Moves to ingest.ts
-// with indexSnapshot.
-const GRAMMAR_VERSIONS = JSON.stringify({ 'web-tree-sitter': '0.27.3', java: '0.23.5', python: '0.25.0' });
 const MAX_USER_FILE = 1_000_000; // SEC-06 size limit for user-supplied files (proposed)
-
-export interface IndexContext {
-  db: Database;
-  snapshot: RepoRow;
-  root: string;
-  config: Config;
-  salt: string; // CHA_SALT, for the author e-mail HMAC (SEC-13)
-  policy: Policy; // SEC-01 and SEC-16 inputs; the gate runs before the row and again before every model call
-  wasm: WasmPaths;
-  files: IndexedFile[]; // set by the inventory stage, read by the chunk stage
-  stats: Record<string, unknown>; // stages add counts; durations go to stats.stage_ms
-  warnings: object[]; // confidence warnings (04 section 3.6.5)
-}
-type Stage = (ctx: IndexContext) => void | Promise<void>;
-
-// 04 section 3.4.1 step 4, in order.
-const STAGES: [name: string, run: Stage][] = [
-  ['inventory', async (ctx) => { ctx.files = await inventory(ctx); }],
-  ['chunk', (ctx) => chunkFiles(ctx, ctx.files, ctx.wasm)],
-  ['mine', mine],
-  ['analysis', analyse], // CHA-22/23: DOA columns and confidence warnings, from the mined rows
-  ['embed', embedChunks],
-];
-
-/**
- * Runs the stages of one index (04 section 3.4.1 steps 3-4) on a snapshot row that is not ready.
- * ponytail: lives in the CLI until ingest.ts hosts it as indexSnapshot, which the extension also calls (FR-50).
- */
-export async function runStages(ctx: IndexContext): Promise<void> {
-  const stageMs: Record<string, number> = {};
-  ctx.stats.stage_ms = stageMs;
-  try {
-    for (const [name, run] of STAGES) {
-      const start = performance.now();
-      await run(ctx);
-      stageMs[name] = Math.round(performance.now() - start);
-      setStats(ctx.db, ctx.snapshot.id, ctx.stats, ctx.warnings);
-    }
-    setStatus(ctx.db, ctx.snapshot.id, 'ready');
-  } catch (e) {
-    setStatus(ctx.db, ctx.snapshot.id, 'failed', e instanceof ChaError ? e.code : 'internal_error');
-    throw e;
-  }
-}
 
 const badArgument = (message: string) => new ChaError('invalid', 'bad_argument', message);
 
@@ -103,6 +57,21 @@ function userFile(value: string, flag: string): string {
   const file = resolve(value);
   const st = statSync(file, { throwIfNoEntry: false });
   if (!st?.isFile() || st.size > MAX_USER_FILE) throw badArgument(`${flag} must name an existing regular file of at most 1 MB.`);
+  return file;
+}
+
+/** SEC-06: a user-supplied .csv input of at most 1 MB (the FR-37 graded sheet and its key). */
+function csvInput(value: string, flag: string): string {
+  const file = userFile(value, flag);
+  if (!file.endsWith('.csv')) throw badArgument(`${flag} must name a .csv file.`);
+  return file;
+}
+
+/** An output file with extension `ext` in an existing folder, or `fallback` (created as needed); never overwritten. */
+function newFile(value: string | undefined, flag: string, ext: string, fallback = ''): string {
+  const file = resolve(value ?? fallback);
+  if (value !== undefined && (!file.endsWith(ext) || !isDirectory(dirname(file)))) throw badArgument(`${flag} must name a ${ext} file in an existing folder.`);
+  if (lstatSync(file, { throwIfNoEntry: false })) throw new ChaError('invalid', 'file_exists', `${file} exists: it is never overwritten.`);
   return file;
 }
 
@@ -126,9 +95,6 @@ function startModel(config: Config, env: NodeJS.ProcessEnv): void {
       + 'Data terms: https://aistudio.google.com/docs/terms\n');
   }
 }
-
-const policyFor = (config: Config, visibility: RepoRow['visibility']): Policy =>
-  ({ provider: config.provider, tier: config.geminiTier, visibility, cloudBlocked: config.blockCloud, noticeAccepted: true });
 
 async function indexCommand(args: string[], env: NodeJS.ProcessEnv, wasm: WasmPaths): Promise<RepoRow> {
   const { values: v } = parseArgs({
@@ -168,64 +134,8 @@ async function indexCommand(args: string[], env: NodeJS.ProcessEnv, wasm: WasmPa
   gate(policy);
   startModel(config, env);
 
-  // 3. The commit must exist in the user's clone; CHA never fetches (FR-01).
-  const root = await repoRoot(repoDir);
-  if ((await resolveCommit(root, sha)) !== sha) throw new ChaError('invalid', 'sha_not_found', `${sha} is not a commit in ${root}.`);
-  const commitTime = await commitTimeMs(root, sha);
-
-  // 4. Create or reuse the snapshot row (FR-08, DD-17), then run the stages.
-  const db = open(dbFile, { create: true });
-  try {
-    const snapshot = upsertSnapshot(db, {
-      repo_root: root, sha, commit_time_ms: commitTime, visibility,
-      embed_model: config.embeddingModel, embed_dim: config.embeddingDimension,
-      embed_prefix_version: prefixVersion(config.provider, config.embeddingModel),
-      grammar_versions: GRAMMAR_VERSIONS, module_root: config.moduleRoot, index_prefix: config.indexPrefix,
-    });
-    if (snapshot.status !== 'ready') {
-      await runStages({ db, snapshot, root, config, salt, policy, wasm, files: [], stats: {}, warnings: [] });
-    }
-    return getSnapshot(db, snapshot.id);
-  } finally {
-    db.close();
-  }
-}
-
-/**
- * DD-15: the newest `ready` snapshot whose embedding model, dimension and prefix version match the configuration, or
- * the one --snapshot names. Every refusal comes before any model call (FR-07, FR-08).
- */
-function pickSnapshot(db: Database, config: Config, id: number | undefined): RepoRow {
-  const key = { model: config.embeddingModel, dim: config.embeddingDimension, prefixVersion: prefixVersion(config.provider, config.embeddingModel) };
-  const matches = (s: RepoRow) => s.embed_model === key.model && s.embed_dim === key.dim && s.embed_prefix_version === key.prefixVersion;
-  const reindex = (s: RepoRow) => new ChaError('conflict', 'reindex_needed', `Snapshot ${s.id} was embedded with another embedding model, `
-    + 'dimension or prefix version than the configuration: re-index the repository with cha index.');
-  const notReady = (s: RepoRow) => new ChaError('conflict', 'not_ready', `Snapshot ${s.id} is ${s.status}${s.error ? ` (${s.error})` : ''}, `
-    + 'not ready: re-run cha index to complete it.');
-  if (id !== undefined) {
-    const s = getSnapshot(db, id);
-    if (s.status !== 'ready') throw notReady(s);
-    if (!matches(s)) throw reindex(s);
-    return s;
-  }
-  const found = latestReadySnapshot(db, key);
-  if (found) return found;
-  const all = listSnapshots(db);
-  const ready = all.find((s) => s.status === 'ready');
-  if (ready) throw reindex(ready);
-  if (all[0]) throw notReady(all[0]);
-  throw new ChaError('not_found', 'not_indexed', 'Repository not indexed: run cha index first.');
-}
-
-/**
- * A ready snapshot without stats.doa_files was indexed by Week 1 code, which kept .mailmap chunks (author names), so no
- * answer is generated from it; refused as riskReport refuses it, before any model call. Retrieval alone may still read it.
- */
-function requireAnalysed(s: RepoRow): void {
-  if ((JSON.parse(s.stats) as { doa_files?: number }).doa_files === undefined) {
-    throw new ChaError('conflict', 'reindex_needed', `Snapshot ${s.id} was indexed by an earlier CHA version: `
-      + 'remove it with cha purge and index again with cha index.');
-  }
+  // 3-4. The commit check (CHA never fetches, FR-01), the snapshot row (FR-08, DD-17) and the stages, in core (FR-50).
+  return indexSnapshot({ repo: repoDir, sha, visibility, dbFile, config, salt, wasm }, policy);
 }
 
 /**
@@ -291,8 +201,9 @@ function riskCommand(args: string[], env: NodeJS.ProcessEnv): RiskReport {
   }
 }
 
-// DD-13's conditions (the qa_log CHECK). Only `cha` is built; the others come with FR-36 (CHA-43, M3).
+// DD-13's conditions (the qa_log CHECK). BUILT_CONDITIONS run; the ablations are not built (CHA-65).
 const CONDITIONS = ['cha', 'no_retrieval', 'fts_only', 'vector_only', 'validator_off', 'refusal_off', 'expansion', 'cha_local'];
+const RUN_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 
 /** The CHA checkout this CLI runs from (05 section 3.6): GITHUB_SHA in CI, else its git HEAD, else unknown. */
 async function chaCommit(env: NodeJS.ProcessEnv): Promise<string> {
@@ -309,30 +220,46 @@ async function chaCommit(env: NodeJS.ProcessEnv): Promise<string> {
  * built from qa_log alone; --from-log rebuilds it from an earlier run's rows with no snapshot pick, gate, model
  * configuration or call. Every input is checked before the database opens, and the snapshot (analysed, at the file's sha),
  * gold spans, gate, commit and a new eval_run before any model call. A baseline that differs is baseline_mismatch (exit 1)
- * after the results file is written.
+ * after the results file is written. --export-sheet and --import-grades are FR-37's two other modes (one per call).
  */
-async function evalCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ results: Results; file: string }> {
+async function evalCommand(args: string[], env: NodeJS.ProcessEnv):
+    Promise<{ results: Results; file: string } | { sheet: string; key: string; rows: number } | { grades: Grades; file: string }> {
   const { values: v } = parseArgs({
     args, strict: true, allowPositionals: false,
     options: {
-      db: { type: 'string' }, questions: { type: 'string' }, run: { type: 'string' }, 'from-log': { type: 'string' }, condition: { type: 'string' },
-      snapshot: { type: 'string' }, out: { type: 'string' }, baseline: { type: 'string' }, json: { type: 'boolean' },
+      db: { type: 'string' }, questions: { type: 'string' }, run: { type: 'string' }, 'from-log': { type: 'string', multiple: true },
+      condition: { type: 'string' }, snapshot: { type: 'string' }, out: { type: 'string' }, baseline: { type: 'string' }, json: { type: 'boolean' },
+      'export-sheet': { type: 'string' }, 'import-grades': { type: 'string' }, key: { type: 'string' },
     },
   });
-  const dbFile = dbPath(v.db);
   const questionsFile = userFile(required(v.questions, '--questions'), '--questions');
   const set = loadQuestions(questionsFile);
-  const fromLog = v['from-log'];
+  const unused = (mode: string, flags: (keyof typeof v)[]) => {
+    const extra = flags.find((f) => v[f] !== undefined);
+    if (extra !== undefined) throw badArgument(`${mode} does not take --${extra}.`);
+  };
+  if (v['import-grades'] !== undefined) {
+    unused('--import-grades', ['db', 'run', 'from-log', 'condition', 'snapshot', 'baseline', 'export-sheet']);
+    return importCommand(set, v['import-grades'], v.key, v.out);
+  }
+  const dbFile = dbPath(v.db);
+  const runs = v['from-log'] ?? [];
+  if (!runs.every((r) => RUN_NAME.test(r))) throw badArgument('--from-log must name an eval run: at most 128 letters, digits, ".", "_" or "-".');
+  if (v['export-sheet'] !== undefined) {
+    unused('--export-sheet', ['run', 'condition', 'snapshot', 'out', 'baseline']);
+    return exportCommand(set, dbFile, runs, v['export-sheet'], v.key);
+  }
+  if (v.key !== undefined) throw badArgument('--key goes with --export-sheet or --import-grades.');
+  if (runs.length > 1) throw badArgument('--from-log names one run, except with --export-sheet.');
+  const fromLog = runs[0];
+  // The rebuild takes its snapshot, repetition and condition from the run's own rows (3.4's Rebuild mode takes none of them).
+  if (fromLog !== undefined) unused('--from-log', ['run', 'snapshot', 'condition']);
   if (v.run !== undefined && !/^[1-9]\d{0,3}$/.test(v.run)) throw badArgument('--run must be a repetition number from 1 to 9999.');
   if (v.snapshot !== undefined && !/^[1-9]\d{0,8}$/.test(v.snapshot)) throw badArgument('--snapshot must be a snapshot ID (a positive integer).');
   const condition = v.condition ?? 'cha';
   if (!CONDITIONS.includes(condition)) throw badArgument(`--condition must be one of ${CONDITIONS.join(', ')}.`);
-  if (condition !== 'cha') throw new ChaError('invalid', 'not_built', `--condition ${condition} is not built yet (FR-36, CHA-43).`);
-  if (fromLog !== undefined && !/^[A-Za-z0-9._-]{1,128}$/.test(fromLog)) {
-    throw badArgument('--from-log must name an eval run: at most 128 letters, digits, ".", "_" or "-".');
-  }
-  if (fromLog !== undefined && (v.run !== undefined || v.snapshot !== undefined)) {
-    throw badArgument("--from-log reads the run's own snapshot and repetition: drop --run and --snapshot.");
+  if (!(BUILT_CONDITIONS as readonly string[]).includes(condition)) {
+    throw new ChaError('invalid', 'not_built', `--condition ${condition} is not built yet (FR-36: ${BUILT_CONDITIONS.join(' and ')} are).`);
   }
   let baseline: object | undefined;
   if (v.baseline !== undefined) {
@@ -347,10 +274,8 @@ async function evalCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ re
   // 80 + 14 + 6 + 17 + 7 = 124 characters (stem, the longest DD-13 condition, run, time, suffix), within --from-log's 128.
   const evalRun = fromLog
     ?? `${set.stem}.${condition}.r${repetition}.${new Date().toISOString().replace(/[-:]|\.\d{3}/g, '')}.${crypto.randomUUID().slice(0, 6)}`;
-  const file = resolve(v.out ?? join('eval', 'results', `${evalRun}.json`));
-  if (v.out !== undefined && (!file.endsWith('.json') || !isDirectory(dirname(file)))) throw badArgument('--out must name a .json file in an existing folder.');
-  if (lstatSync(file, { throwIfNoEntry: false })) throw new ChaError('invalid', 'file_exists', `${file} exists: a results file is never overwritten.`);
-  const live = fromLog === undefined ? { config: parseConfig(settingsFromEnv(env)), ...llmModeFromEnv(env) } : undefined;
+  const file = newFile(v.out, '--out', '.json', join('eval', 'results', `${evalRun}.json`));
+  const live =fromLog === undefined ? { config: parseConfig(settingsFromEnv(env)), ...llmModeFromEnv(env) } : undefined;
 
   const startedAt = Date.now();
   const db = open(dbFile, { create: false });
@@ -365,7 +290,8 @@ async function evalCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ re
       await resolveCommit(snapshot.repo_root, snapshot.sha); // the validator reads cited lines there (D18)
       startModel(live.config, env);
       await runQuestions(db, snapshot, set.questions, {
-        config: live.config, policy, evalRun, repetition, log: (line) => process.stderr.write(`cha: ${clean(line.replace(/\s*\n\s*/g, ' '))}\n`),
+        config: live.config, policy, evalRun, repetition, condition: condition as Condition, repoUrl: set.repoUrl,
+        log: (line) => process.stderr.write(`cha: ${clean(line.replace(/\s*\n\s*/g, ' '))}\n`),
       });
     }
     const computed = computeResults(db, evalRun, set);
@@ -389,9 +315,44 @@ async function evalCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ re
   }
 }
 
-/** SEC-09: printed after every purge (03 UC-10). */
-export const PROVIDER_COPIES_NOTICE = 'Copies of redacted code excerpts and questions already sent to the Gemini API are outside '
-  + "CHA's control and were not deleted. Provider data terms: https://aistudio.google.com/docs/terms";
+/**
+ * FR-37 export: the blind sheet and its key from complete runs' qa_log rows, with no configuration, gate or model call.
+ * Both files are new; the key stays away from graders until grading and the agreement check are done (05 section 5.10).
+ */
+function exportCommand(set: QuestionSet, dbFile: string, runs: string[], sheetValue: string, keyValue: string | undefined) {
+  if (runs.length === 0) throw badArgument('--export-sheet needs --from-log <eval_run>, once per run.');
+  if (new Set(runs).size !== runs.length) throw badArgument('--from-log names a run twice.');
+  const sheet = newFile(sheetValue, '--export-sheet', '.csv');
+  const key = newFile(required(keyValue, '--key'), '--key', '.csv');
+  if (sheet === key) throw badArgument('--export-sheet and --key must name two files.');
+  const db = open(dbFile, { create: false });
+  let out: ReturnType<typeof exportSheet>;
+  try {
+    out = exportSheet(db, set, runs);
+  } finally {
+    db.close();
+  }
+  // SEC-06: --import-grades and --key read at most MAX_USER_FILE bytes, so neither file is written when one is larger, the
+  // sheet counted with 8 bytes a row for its grades (accuracy, support, facts_present); notes are the grader's to fit.
+  if (Buffer.byteLength(out.sheet) + 8 * out.rows > MAX_USER_FILE || Buffer.byteLength(out.key) > MAX_USER_FILE) {
+    const fix = runs.length > 1 ? 'export fewer runs (fewer --from-log)' : 'export against a question file with fewer questions, and import with that same file';
+    throw badArgument(`The graded sheet or the key would be over 1 MB, which --import-grades cannot read back: ${fix}.`);
+  }
+  writeFileSync(sheet, out.sheet, { flag: 'wx' });
+  writeFileSync(key, out.key, { flag: 'wx' });
+  return { sheet, key, rows: out.rows };
+}
+
+/** FR-37 import: a graded sheet and its key (no database) into a grades results file, never overwritten. */
+function importCommand(set: QuestionSet, sheetValue: string, keyValue: string | undefined, out: string | undefined) {
+  const sheet = csvInput(sheetValue, '--import-grades');
+  const key = csvInput(required(keyValue, '--key'), '--key');
+  const file = newFile(out, '--out', '.json', join('eval', 'results', `${basename(sheet, '.csv')}.grades.json`));
+  const grades = importGrades(set, sheet, key);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(grades, null, 2)}\n`, { flag: 'wx' });
+  return { grades, file };
+}
 
 /**
  * SEC-09, UC-10: the file is checked first, so a wrong file is reported as such also without --yes; nothing is deleted
@@ -464,20 +425,22 @@ function printAnswer(r: AskResult, json: boolean): void {
  * FR-34 and 05 section 3.8 (counts next to rates): the run, validity, refusal rates, tokens and latency, then the results
  * file; --json gives the run, the file, completeness, the metrics hash and the aggregates. An incomplete run says so on stderr.
  */
+const pct = (x: { rate: number | null }) => (x.rate === null ? 'n/a' : `${(x.rate * 100).toFixed(1)}%`);
+
 function printEval(r: Results, file: string, json: boolean): void {
   const a = r.metrics.aggregates;
   if (json) {
     process.stdout.write(jsonLine({ eval_run: r.run.eval_run, results: file, complete: r.complete, metrics_sha256: r.run.metrics_sha256, aggregates: a }));
   } else {
-    const pct = (x: { rate: number | null }) => (x.rate === null ? 'n/a' : `${(x.rate * 100).toFixed(1)}%`);
     const num = (x: number | null) => (x === null ? '-' : String(Math.round(x)));
     const { citation_micro: cv, claim_micro: claims } = a.citation_validity;
     const { correct_refusal: crr, false_refusal: frr, tokens: t } = a;
     const { p50, p95 } = r.timing.aggregates.total;
+    const validatorOnly = r.metrics.config.condition === 'no_retrieval' ? `, validator-only refusals ${a.validator_only_refusals}` : '';
     process.stdout.write(clean(`${[
       `eval run ${r.run.eval_run}: ${a.n} questions, ${a.scored} scored, ${a.errors} errors, ${a.missing} missing, ${a.not_scored} not scored`,
       `citation validity ${cv.valid}/${cv.total} = ${pct(cv)} (claims ${claims.valid}/${claims.total}, invalid outputs ${a.citation_validity.invalid_outputs})`,
-      `correct refusal ${crr.refused}/${crr.of} = ${pct(crr)}, false refusal ${frr.refused}/${frr.of} = ${pct(frr)}`,
+      `correct refusal ${crr.refused}/${crr.of} = ${pct(crr)}, false refusal ${frr.refused}/${frr.of} = ${pct(frr)}${validatorOnly}`,
       `tokens in ${t.in_total} (mean ${num(t.in_mean)}), out ${t.out_total} (mean ${num(t.out_mean)}) over ${t.calls} calls`,
       `latency total p50 ${num(p50)} ms, p95 ${num(p95)} ms`,
       `results ${file}`,
@@ -486,6 +449,22 @@ function printEval(r: Results, file: string, json: boolean): void {
   if (!r.complete) {
     process.stderr.write(`cha: the run is incomplete (${a.errors} errors, ${a.missing} missing): rerun it; an incomplete run is not reported (05 section 6.6).\n`);
   }
+}
+
+/** FR-37: the grading sheet's files, or the grades per condition (counts next to rates, 05 section 3.8). */
+function printGrading(r: { sheet: string; key: string; rows: number } | { grades: Grades; file: string }, json: boolean): void {
+  if ('sheet' in r) {
+    process.stdout.write(json ? jsonLine(r) : clean(`sheet ${r.sheet} (${r.rows} rows)\nkey ${r.key}: keep it from the graders until `
+      + 'grading and the agreement check are done (05 section 5.10).\n'));
+    return;
+  }
+  if (json) {
+    process.stdout.write(jsonLine({ results: r.file, conditions: r.grades.conditions }));
+    return;
+  }
+  const lines = Object.entries(r.grades.conditions).map(([c, g]) => `${c}: ${g.rows} rows, accuracy ${g.accuracy.points}/${g.accuracy.max} = `
+    + `${pct(g.accuracy)}, support ${g.support.yes}/${g.support.yes + g.support.no} = ${pct(g.support)}, fact recall ${pct(g.fact_recall)}`);
+  process.stdout.write(clean(`${[...lines, `results ${r.file}`].join('\n')}\n`));
 }
 
 function printSnapshot(s: RepoRow, json: boolean): void {
@@ -534,9 +513,13 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
       return 0;
     }
     if (command === 'eval') {
-      const { results, file } = await evalCommand(rest, env);
-      printEval(results, file, json);
-      return results.complete ? 0 : 1; // an error or missing row fails the run, so a replay cassette miss fails CI (FR-35)
+      const r = await evalCommand(rest, env);
+      if (!('results' in r)) {
+        printGrading(r, json);
+        return 0;
+      }
+      printEval(r.results, r.file, json);
+      return r.results.complete ? 0 : 1; // an error or missing row fails the run, so a replay cassette miss fails CI (FR-35)
     }
     if (command === 'purge') {
       const r = purgeCommand(rest);

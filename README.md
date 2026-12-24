@@ -23,7 +23,8 @@ Scope: public open-source Java (first) and Python repositories, one repository a
 
 ## Status
 
-- **Weeks 1 and 2 built ahead of schedule (22–23 December 2026), CLI only.** Indexing, retrieval and git mining (07 DL-28, DL-29) and the M2 cut: `cha risk`, `cha ask` with verified citations and refusals, `cha eval`, `cha purge` and their security tests (07 DL-30, DL-31). They pass on the generated fixtures with no API key. Not done, because they need the student's key or PetClinic: real cassettes, the PetClinic SHA and the 30 development questions, the first live numbers and the M2 demo. Packs, recheck and the extension features are still a plan.
+- **Week 3 built ahead of schedule (24 December 2026): extension v1 and the evaluation code** (07 DL-32, DL-33), on branch `week-3`, pending the student's review and commit. CHA: Index Repository, the Ask view with verified citations that open in the editor, the Knowledge Risk tree, the status bar, the API key commands with SecretStorage, the truck factor, the `no_retrieval` baseline and blind grading sheets. They pass on the generated fixtures with synthetic recorded responses and no API key (1019 unit tests; extension suites of 31 and 35 tests in VS Code 1.151.1). Until CHA-82 adds the data-egress notice (W4), the extension runs only with `CHA_LLM_MODE=replay`. Not done, because they need the student: the evaluation module, questions and freeze, run 1, grading, the truck-factor comparison with the reference tool, and the manual accessibility pass; Switch Provider and Purge are still stubs.
+- **Weeks 1 and 2 built ahead of schedule (22–23 December 2026), CLI only.** Indexing, retrieval and git mining (07 DL-28, DL-29) and the M2 cut: `cha risk`, `cha ask` with verified citations and refusals, `cha eval`, `cha purge` and their security tests (07 DL-30, DL-31). They pass on the generated fixtures with no API key. Not done, because they need the student's key or PetClinic: real cassettes, the PetClinic SHA and the 30 development questions, the first live numbers and the M2 demo. Packs and recheck are still a plan.
 - **Week 0 scaffold built (22 December 2026).** The manifest, build, lint, CI workflows, fixture builder v0, the three W0 spikes and the extension smoke test exist and pass locally: lint, typecheck, 7 unit tests and 5 extension tests in VS Code 1.151.1. All three spikes passed, two of them after small fixes (07 DL-23 to DL-26). Not done, because they are the student's: the interviews, the model checks with an API key (CHA-07), the PetClinic SHA and development questions (CHA-09), and GitHub milestones and issues.
 - **The pivot.** On 22 December 2026 the student chose an all-in-one TypeScript extension, plus a headless Node CLI over the same core, over the recommended thin client (a TypeScript extension over the v1 Python backend). The extension becomes the main interface after the M2 CLI cut (07 DL-13; 04 ADR-011). 07 section 4.2 estimates its cost at about 39 h of new extension and spike issues.
 - **Three W0 spikes gate M0** (03 TQ-11 to TQ-13): `node:sqlite` with FTS5 in the Extension Development Host; web-tree-sitter and both grammar `.wasm` files after bundling; secretlint in the CJS bundle. Documented fallbacks, not built upfront: MiniSearch, line windows only, and a regex set with a stated ceiling.
@@ -127,12 +128,12 @@ npm run build                 # dist/extension.js, dist/cli.js, media/ask.js, di
 node test/fixtures/build.mts  # deterministic fixture repositories in .fixtures/
 npm run lint && npm run typecheck
 npm run test:unit             # Vitest: repository rules, fixture HEADs, Node-side spikes
-npm run test:ext              # downloads VS Code 1.151.1 once, then the smoke test and the spikes in the extension host
+npm run test:ext              # downloads VS Code 1.151.1 once, records synthetic cassettes, then the history and content suites
 node dist/cli.js spike        # the three W0 spikes from the CLI bundle
-npm run package               # production build, then cha-0.0.1.vsix (15 files; allowlist in package.json "files")
+npm run package               # production build, then cha-0.0.1.vsix (16 files; allowlist in package.json "files")
 ```
 
-Press **F5** to open the Extension Development Host on `.fixtures/history`: the CHA icon shows the Ask, Knowledge Risk and Open Questions placeholders, and the five `CHA:` commands are stubs.
+Press **F5** to open the Extension Development Host on `.fixtures/history`: the CHA icon shows the Ask view, the Knowledge Risk tree and the Open Questions placeholder. Index Repository and the API key commands work; Switch Provider and Purge Index are stubs. Until CHA-82 (W4), Index and Ask run only with `CHA_LLM_MODE=replay` in the Extension Development Host's environment and recorded responses in `CHA_CASSETTE_DIR` (an absolute folder; default `<globalStorageUri>/cassettes`); otherwise they stop with an error asking for `CHA_LLM_MODE=replay` (code `not_built`). `.vscode/launch.json` sets neither yet.
 
 ## Quickstart (planned: works from M1 to M3)
 

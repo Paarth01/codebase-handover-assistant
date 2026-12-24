@@ -2,12 +2,14 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ESLint } from 'eslint';
 import { describe, expect, it } from 'vitest';
+import { parseConfig } from '../../src/core/config.js';
 
 interface Manifest {
   activationEvents?: string[];
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   contributes?: Record<string, unknown>;
+  capabilities?: { untrustedWorkspaces?: unknown };
 }
 const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as Manifest;
 const deps = { ...pkg.dependencies, ...pkg.devDependencies };
@@ -29,6 +31,16 @@ describe('repository rules (TC-92 for NFR-08; static parts of TC-93 and TC-108)'
   it('has no "*" activation event and no telemetry package (NFR-16, SEC-18)', () => {
     expect(pkg.activationEvents ?? []).not.toContain('*');
     expect(Object.keys(deps).filter((name) => /telemetry/i.test(name))).toEqual([]);
+  });
+
+  it('G4 (FR-49, FR-50): the manifest contributes the 13 settings, with defaults equal to config.ts', () => {
+    // The CLI uses config.ts's defaults and the extension the manifest's; a drift changes chunks and prompts, so the two
+    // front ends would index differently and miss each other's cassettes.
+    const props = (pkg.contributes?.configuration as { properties: Record<string, { default: unknown }> }).properties;
+    const raw = Object.fromEntries(Object.entries(props).map(([key, p]) => [key.replace(/^cha\./, ''), p.default]));
+    expect(Object.keys(raw)).toEqual(['provider', 'gemini.tier', 'generationModel', 'embeddingModel', 'embeddingDimension', 'judgeModel',
+      'ollama.baseUrl', 'blockCloudProviders', 'moduleRoot', 'indexPrefix', 'maxInputTokens', 'vendorPatterns', 'botPatterns']);
+    expect(parseConfig(raw)).toEqual(parseConfig({ generationModel: raw.generationModel, embeddingModel: raw.embeddingModel }));
   });
 
   it.each([
@@ -130,5 +142,42 @@ describe('source scans over src/ and eval/ (TC-72, TC-90, TC-91, TC-127; D23)', 
     ]);
     const contributes = Object.entries(pkg.contributes ?? {}).filter(([key]) => key !== 'configuration');
     expect(JSON.stringify({ ...pkg, contributes })).not.toMatch(MODEL_ID);
+  });
+});
+
+describe('extension inspections (SEC-05, SEC-13, SEC-14, SEC-17, SEC-18; TC-123; Week 3 E11)', () => {
+  const EXTENSION = SOURCES.filter((f) => f.startsWith('src/extension/'));
+  /** The lines of a file that are not comments. */
+  const code = (file: string) => text(file).split(/\r?\n/).filter((l) => !/^\s*(\/\/|\/?\*)/.test(l)).join('\n');
+  const SECRET_SETTING = /key|secret|salt|token|password|credential/i;
+
+  it('SEC-14 (TC-120 inspection part): untrustedWorkspaces is { supported: false } with a description, so Restricted Mode disables CHA', () => {
+    expect(pkg.capabilities?.untrustedWorkspaces).toEqual({ supported: false, description: expect.stringMatching(/\S/) as unknown });
+  });
+
+  it('SEC-18: no telemetry logger and no telemetry API anywhere in src/', () => {
+    expect(SOURCES.filter((f) => /telemetry/i.test(text(f)))).toEqual([]);
+  });
+
+  it('E11 (SEC-13, SEC-17): src/extension never reads the CLI key or salt variables; process.env only for the replay mode and cassette folder (E3)', () => {
+    expect(EXTENSION).toEqual(expect.arrayContaining(['src/extension/extension.ts', 'src/extension/host.ts', 'src/extension/state.ts']));
+    expect(EXTENSION.filter((f) => /GEMINI_API_KEY|CHA_SALT|saltFromEnv|settingsFromEnv/.test(code(f)))).toEqual([]);
+    expect(EXTENSION.flatMap((f) => linesMatching(f, /process\.env/).map((l) => `${f}: ${l}`))).toEqual([
+      'src/extension/host.ts: const { mode } = llmModeFromEnv(process.env);', // reads CHA_LLM_MODE only (config.ts)
+      "src/extension/host.ts: const dir = process.env.CHA_CASSETTE_DIR || join(context().globalStorageUri.fsPath, 'cassettes');",
+    ]);
+    expect(code(LLM)).not.toMatch(/process\.env/); // the key comes from the caller (04 section 3.8)
+    expect(code('src/extension/host.ts')).toMatch(/process\.env/); // positive control
+  });
+
+  it('T17 (SEC-05): the native views get plain strings, never a MarkdownString', () => {
+    expect(EXTENSION.filter((f) => /MarkdownString/.test(code(f)))).toEqual([]);
+  });
+
+  it('TC-123 (FR-49, SEC-17): no setting is meant to hold a secret; cha.maxInputTokens is a prompt size, the one exemption', () => {
+    const names = Object.keys((pkg.contributes?.configuration as { properties: Record<string, unknown> }).properties);
+    expect(names.filter((n) => SECRET_SETTING.test(n) && n !== 'cha.maxInputTokens')).toEqual([]);
+    expect(names).toContain('cha.maxInputTokens');
+    expect(['cha.apiKey', 'cha.geminiApiKey', 'cha.authorSalt', 'cha.token', 'cha.gemini.password'].filter((n) => SECRET_SETTING.test(n))).toHaveLength(5);
   });
 });

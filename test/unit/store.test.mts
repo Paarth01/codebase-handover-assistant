@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   assertFtsInSync, Db, ftsSearch, getChunks, getSnapshot, indexedLineCount, insertChunks, insertFiles, insertQaLog, latestReadySnapshot,
-  loadVectors, open, pendingChunks, replaceAuthorship, setEmbeddings, setStats, setStatus, tx, upsertSnapshot,
+  loadVectors, open, pendingChunks, replaceAuthorship, setEmbeddings, setStats, setStatus, shownAnswer, tx, upsertSnapshot,
   type AuthorshipRow, type ChunkRow, type Database, type FileRow, type NewSnapshot, type QaLogRow, type RepoRow,
 } from '../../src/core/store.js';
 
@@ -75,6 +75,19 @@ describe('open (04 section 4.5, CHA-11)', () => {
     const after = new Db(join(dir, 'other.sqlite'), { readOnly: true });
     expect(after.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()).toEqual([{ name: 'notes' }]);
     after.close();
+  });
+
+  it('a read path writes nothing, so another connection\'s write transaction does not block it (R2: status bar, tree)', () => {
+    db.close();
+    const writer = new Db(join(dir, 'repo.sqlite'));
+    writer.exec('BEGIN IMMEDIATE'); // a write lock, as an index in another window holds one
+    try {
+      db = open(join(dir, 'repo.sqlite'), { create: false });
+      expect(count('SELECT count(*) AS n FROM repos')).toBe(0);
+    } finally {
+      writer.exec('ROLLBACK');
+      writer.close();
+    }
   });
 
   it('fails on a file that is not SQLite, and releases it', () => {
@@ -229,6 +242,20 @@ describe('qa_log (FR-26, 04 section 4.2)', () => {
     expect(() => insertQaLog(db, { ...ROW, repo_id: snap.id, error: 'provider_error' })).toThrow(/CHECK/); // error with output
     expect(() => insertQaLog(db, { ...ROW, repo_id: snap.id, refused: 1 })).toThrow(/CHECK/); // refused with no reason
     expect(count('SELECT count(*) AS n FROM qa_log')).toBe(0);
+  });
+
+  it('shownAnswer reads only an answer the Ask view can show: mode cha, no eval run, with output (FR-42, 05 section 3.7)', () => {
+    const snap = upsertSnapshot(db, SNAP);
+    const shown = insertQaLog(db, { ...ROW, repo_id: snap.id });
+    const hidden = [
+      insertQaLog(db, { ...ROW, repo_id: snap.id, mode: 'retrieve_only', output: null, prompt: null, gen_model: null }),
+      insertQaLog(db, { ...ROW, repo_id: snap.id, eval_run: 'run-1' }),
+      insertQaLog(db, { ...ROW, repo_id: snap.id, output: null, error: 'cancelled' }),
+    ];
+    expect(shownAnswer(db, shown)).toEqual({
+      repo_id: snap.id, output: JSON.stringify(ROW.output), validation: JSON.stringify(ROW.validation), freshness: null,
+    });
+    for (const id of [...hidden, shown + 100]) expect(shownAnswer(db, id), String(id)).toBeUndefined();
   });
 });
 

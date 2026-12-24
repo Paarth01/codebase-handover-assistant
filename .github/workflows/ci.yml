@@ -68,6 +68,8 @@ jobs:
       # The steps of pretest:ext without its dev build, so the tests run against the production bundle.
       - run: npx tsc -p . --outDir out
       - run: node test/fixtures/build.mts
+      - name: Record the synthetic cassettes the extension tests replay (Week 3 E4; no key)
+        run: node out/test/extension/record.mjs
       - run: xvfb-run -a npx vscode-test
 
   # Evaluation replay (06 section 5.1; 04 section 8.9; Week 2 D23). Keyless: every model response comes from cassettes.
@@ -93,7 +95,7 @@ jobs:
           CHA_BUNDLE_SMOKE: '1'
         run: |
           npx vitest run test/unit/bundle-smoke.test.mts
-          echo "Fixture gates ran on synthetic in-test cassettes with scripted answers: they check the pipeline, not model quality, until real fixture cassettes are recorded with the key (spec-eval-ci C-real)." >> "$GITHUB_STEP_SUMMARY"
+          echo "Fixture gates ran on synthetic in-test cassettes with scripted answers: they check the pipeline, not model quality, until real fixture cassettes are recorded with the key." >> "$GITHUB_STEP_SUMMARY"
       # The real network is off inside unshare --net (no interface but a down loopback). If the runner refuses unshare,
       # TC-14 still runs under the fetch guard of test/unit/setup.mts, and the job summary says so.
       - name: Offline parse with the network disabled (NFR-09, TC-14)

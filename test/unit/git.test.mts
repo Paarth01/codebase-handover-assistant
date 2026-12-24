@@ -174,7 +174,7 @@ describe('git queries for the snapshot and the inventory (CHA-12, CHA-13)', () =
     }
   });
 
-  it('showBlob reads one file at the SHA through the hardened wrapper, bytes unchanged (spec-validator 4.3)', async () => {
+  it('showBlob reads one file at the SHA through the hardened wrapper, bytes unchanged (04 section 3.3)', async () => {
     const path = 'src/main/java/org/fixture/text/Crlf.java';
     const bytes = await showBlob(CONTENT, HEADS.content, path);
     expect(bytes.toString('utf8')).toMatch(/^package org\.fixture\.text;\r\n\r\npublic class Crlf \{\r\n/); // CRLF kept (TC-40)
