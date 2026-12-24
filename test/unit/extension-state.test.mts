@@ -3,7 +3,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
-  getOrCreateSalt, indexSentence, indexState, keyFromInput, plain, repoKey, SALT_KEY, STATUS_MENU, statusText, statusTooltip, type IndexState,
+  getOrCreateSalt, indexSentence, indexState, keyFromInput, plain, progressMessage, repoKey, SALT_KEY, STAGE_LABELS, STATUS_MENU, statusText,
+  statusTooltip, type IndexState,
 } from '../../src/extension/state.js';
 
 const SHA = 'af0eade17a4cfabd51b19075c25cc8045a2dda68';
@@ -81,6 +82,13 @@ describe('extension state (state.ts)', () => {
     const s = indexSentence({ kind: 'failed', error: 'schema_mismatch', reason: 'Purge and re-index' });
     expect(s).toBe('The index database could not be read (schema_mismatch): Purge and re-index');
     expect(s).not.toMatch(/Run CHA: Index Repository/);
+  });
+
+  it('progressMessage: the stage label and the percentage of the progress notification; an unknown stage shows its name (UC-01 step 8, CHA-83)', () => {
+    expect(Object.keys(STAGE_LABELS)).toEqual(['inventory', 'chunk', 'mine', 'analysis', 'embed']); // core's STAGES, in order
+    expect(progressMessage('embed', 93)).toBe('Embedding chunks (93%)');
+    expect(progressMessage('inventory', 0)).toBe('Listing files (0%)');
+    expect(progressMessage('later', 5)).toBe('later (5%)');
   });
 
   it('plain: no repository path or message forms a [label](command:…) link in a notification (SEC-15, SEC-W3-2)', () => {

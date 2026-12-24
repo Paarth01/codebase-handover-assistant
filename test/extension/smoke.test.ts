@@ -28,6 +28,10 @@ describe('CHA extension smoke test', () => {
     assert.ok(!(manifest.activationEvents ?? []).includes('*'));
   });
 
+  it('TC-120 trusted half (SEC-14, CHA-81): the harness runs trusted (--disable-workspace-trust), so every suite exercises CHA with trust granted', () => {
+    assert.equal(vscode.workspace.isTrusted, true);
+  });
+
   it('registers every contributed command', async () => {
     const registered = new Set(await vscode.commands.getCommands(true));
     const missing = manifest.contributes.commands.map((c) => c.command).filter((id) => !registered.has(id));

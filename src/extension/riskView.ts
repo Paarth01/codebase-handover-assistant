@@ -48,8 +48,9 @@ let loads = 0; // load() calls begun
  * The root nodes. The shared state changes only once a read is complete, and only for the newest one: VS Code asks again
  * while a read is still out (a folder pick, an index start; its git call can outlast the next read's) and drops the older
  * nodes, so the older read must not leave its paths or message either.
- * ponytail: riskReport runs synchronously on the host thread; fine on the fixtures and PetClinic, to be measured under
- * NFR-17's monitor on an OFBiz-sized repository (CHA-83), then batched or cached if needed.
+ * ponytail: riskReport runs synchronously on the host thread. CHA-83's TC-125 times the whole read on the synthetic 5,000-file
+ * fixture (50 modules; printed as riskTreeMs, about 0.03-0.12 s on the laptop); OFBiz itself is not read before
+ * eval-v1-frozen (05 section 3.7). Page the report or cache it per snapshot if a larger repository stalls the host.
  */
 async function load(): Promise<RiskNode[]> {
   const n = ++loads;

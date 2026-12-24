@@ -32,11 +32,11 @@ describe('content workspace harness (E4)', () => {
     const shown: string[] = [];
     const restore = stub('showInformationMessage', (message: string) => { shown.push(message); return Promise.resolve(undefined); });
     try {
-      await vscode.commands.executeCommand('cha.purge'); // a Week 0 stub until CHA-84
+      await vscode.commands.executeCommand('cha.apiKey.clear'); // harmless here: no key is set in the content suite
     } finally {
       restore();
     }
-    assert.deepEqual(shown, ['cha.purge is not built yet (Week 0 scaffold).']);
+    assert.deepEqual(shown, ['Gemini API key cleared.']);
     assert.deepEqual(fetchAttempts(), []);
   });
 });

@@ -10,9 +10,10 @@ import * as vscode from 'vscode';
 import type { AskResult } from '../../../src/core/answer';
 import { repoRoot } from '../../../src/core/git';
 import { Db, type Database, type RepoRow } from '../../../src/core/store';
-import type { ViewSnapshot } from '../../../src/extension/askView';
 import { repoKey } from '../../../src/extension/state';
-import { expected, fetchAttempts, freshSuite, logCount, logged, logText, ROOT, sql as sqlOf, stub } from '../helpers';
+import {
+  accessible, chaProcesses, expected, fetchAttempts, freshSuite, logCount, logged, logText, ROOT, sql as sqlOf, stub, withEnv, withUi, type Shown,
+} from '../helpers';
 
 interface Expected {
   heads: { content: string };
@@ -23,50 +24,8 @@ interface Expected {
 const OWNER = 'src/main/java/org/fixture/owner/OwnerController.java';
 const PAYLOADS = ['<img src=x onerror=alert(1)>', '<script>alert(1)</script>', '![x](https://example.invalid/?d=1)'];
 
-interface Shown { warning: string[]; error: string[]; info: string[]; picks: string[][] }
-
-/** Runs fn with the messages and the quick pick replaced (TQ-19); the pick answers `pick`, or is dismissed. */
-async function withUi<T>(pick: string | undefined, fn: () => Thenable<T>): Promise<{ result: T; shown: Shown }> {
-  const shown: Shown = { warning: [], error: [], info: [], picks: [] };
-  const say = (into: string[]) => ((m: string) => { into.push(m); return Promise.resolve(undefined); }) as never;
-  const restore = [
-    stub('showWarningMessage', say(shown.warning)), stub('showErrorMessage', say(shown.error)), stub('showInformationMessage', say(shown.info)),
-    stub('showQuickPick', ((items: vscode.QuickPickItem[]) => {
-      shown.picks.push(items.map((i) => i.label));
-      return Promise.resolve(items.find((i) => i.label === pick));
-    }) as never),
-  ];
-  try {
-    return { result: await fn(), shown };
-  } finally {
-    for (const r of restore) r();
-  }
-}
-
 const count = (text: string, part: string) => text.split(part).length - 1;
 const same = (a: string, b: string) => relative(a, b) === '';
-
-/**
- * The processes CHA itself starts while fn runs: child_process calls from its bundle (or its git.ts, if the host maps stack
- * traces). Every extension shares the module, so the built-in git extension's calls are told apart by their stack.
- */
-async function chaProcesses(fn: () => Promise<void>): Promise<number> {
-  const real = { execFile: childProcess.execFile, spawn: childProcess.spawn };
-  const ours = [join(ROOT, 'dist', 'extension.js'), join(ROOT, 'src', 'core', 'git.ts')].map((p) => p.toLowerCase());
-  let n = 0;
-  const counted = (f: (...a: unknown[]) => unknown) => function (this: unknown, ...a: unknown[]) {
-    const stack = (new Error().stack ?? '').toLowerCase();
-    if (ours.some((p) => stack.includes(p))) n++;
-    return f.apply(this, a);
-  };
-  Object.assign(childProcess, { execFile: counted(real.execFile as never), spawn: counted(real.spawn as never) });
-  try {
-    await fn();
-  } finally {
-    Object.assign(childProcess, real);
-  }
-  return n;
-}
 
 /**
  * Holds the git calls (execFile: rev-parse, show) that `match` until release(), so a test acts while a command waits
@@ -141,14 +100,6 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
     }
   }
 
-  /** TC-126 automated part: no positive tabindex, one question box, at least Ask and Cancel, no links. */
-  function accessible(s: ViewSnapshot): void {
-    assert.deepEqual(s.tabindexes.filter((t) => t > 0), []);
-    assert.equal(s.tagCounts.input, 1);
-    assert.ok((s.tagCounts.button ?? 0) >= 2);
-    assert.equal(s.tagCounts.a, undefined);
-  }
-
   describe('CHA-92: CHA: Index Repository (FR-01, SEC-01, DD-17)', () => {
     it('TC-74 (e): private with the unpaid tier is refused naming SEC-01, before any file; no request', async () => {
       const { result, shown } = await withUi('private', index);
@@ -159,16 +110,10 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
       assert.deepEqual(fetchAttempts(), []);
     });
 
-    it('E3 replay guard: another CHA_LLM_MODE is refused before the visibility prompt and any file', async () => {
-      process.env.CHA_LLM_MODE = 'live';
-      let shown: Shown;
-      try {
-        ({ shown } = await withUi('public', index));
-      } finally {
-        process.env.CHA_LLM_MODE = 'replay';
-      }
-      assert.match(shown.error.join('\n'), /CHA-82.*CHA_LLM_MODE=replay/);
-      assert.deepEqual(shown.picks, []);
+    it('an invalid CHA_LLM_MODE is refused (bad_setting) before the visibility prompt and any file (E3 ended; design F3)', async () => {
+      const { shown } = await withEnv({ CHA_LLM_MODE: 'bogus' }, () => withUi('public', index, 'Send to Gemini'));
+      assert.deepEqual(shown.error, ['CHA_LLM_MODE must be live, record or replay.']);
+      assert.deepEqual([shown.picks, shown.modals], [[], []]);
       assert.deepEqual(sqliteFiles(), []);
       assert.deepEqual(fetchAttempts(), []);
     });
@@ -224,7 +169,7 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
       }
       assert.equal(count(s.text, `verified at ${P.slice(0, 7)}`), citations.length);
       for (const part of ['Third.', 'quote_not_in_span', `Answer at commit ${P}`, cli.notice]) assert.ok(s.text.includes(part), part);
-      accessible(s);
+      accessible(s, citations.length); // TC-126
       // FR-50, an early TC-124 check: the stored output equals the CLI's result but for its qa_id.
       const { qa_id: cliId, ...asShown } = cli;
       const row = sql((db) => db.prepare('SELECT id, output FROM qa_log WHERE question = ?').get(exp.questions.answer) as { id: number; output: string });
@@ -249,9 +194,8 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
       assert.ok(leads.length >= 1 && leads.length <= 5);
       assert.equal(count(s.text, 'unverified lead'), leads.length);
       for (const lead of leads) assert.ok(s.text.includes(lead), lead);
-      assert.equal(s.tagCounts.button, 2 + leads.length);
       assert.doesNotMatch(s.text, /:\d+-\d+/);
-      accessible(s);
+      accessible(s, leads.length); // TC-126: Ask, Cancel and one button per lead
     });
 
     it('TC-113: markup in model text and in the cited lines is shown as text, never as elements', async () => {
@@ -395,8 +339,11 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
       await withUi(undefined, () => receive({ type: 'open', ref }));
       const doc = vscode.window.activeTextEditor!.document;
       const edit = new vscode.WorkspaceEdit();
-      edit.replace(doc.uri, doc.lineAt(3).range, '    public Owner findOwnerByName(String name) {');
+      // Not the drift test's text: a clean TextDocument can still hold that line from disk for a moment after the file is
+      // restored, and an identical replace leaves the document clean.
+      edit.replace(doc.uri, doc.lineAt(3).range, '    public Owner findOwnerByEmail(String email) {');
       assert.ok(await vscode.workspace.applyEdit(edit));
+      assert.ok(doc.isDirty, 'the edit must leave unsaved text');
       let shown: Shown;
       try {
         ({ shown } = await withUi(undefined, () => receive({ type: 'open', ref })));

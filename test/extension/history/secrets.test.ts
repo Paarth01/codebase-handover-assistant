@@ -1,6 +1,6 @@
 // CHA-80, the Gemini API key and the author-hash salt in SecretStorage (FR-48, SEC-13, SEC-17; the X parts of TC-119 and
 // TC-89 that W3 can run). A fake key with a random suffix, so the leak search matches nothing else (06 section 3.4). The
-// record-mode parts (TC-129, the host's GEMINI_API_KEY ignored with a fetch count) need CHA-82 (W4, C15).
+// record-mode parts (TC-129, the host's GEMINI_API_KEY ignored with a fetch count) are in content/cloud.test.ts (CHA-82).
 import * as assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';

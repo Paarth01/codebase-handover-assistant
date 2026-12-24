@@ -21,11 +21,27 @@ describe('repository rules (TC-92 for NFR-08; static parts of TC-93 and TC-108)'
     expect(deps.typescript).toMatch(/^6\.0\./);
   });
 
-  it('TC-93 (NFR-05): the VS Code test version is the release 06 names, never stable, and the CI cache key follows it', () => {
-    const pin = /^\s*version:\s*'(\d+\.\d+\.\d+)',/m.exec(readFileSync('.vscode-test.mjs', 'utf8'))?.[1];
+  it('TC-93 (NFR-05): the VS Code test version is the release 06 names, never stable, held once, and every CI cache key follows it', () => {
+    const config = readFileSync('.vscode-test.mjs', 'utf8');
+    const pin = /^const VSCODE = '(\d+\.\d+\.\d+)';/m.exec(config)?.[1];
     expect(pin).toMatch(/^\d+\.\d+\.\d+$/);
     expect(readFileSync('docs/06_Test_Plan.md', 'utf8')).toContain(`VS Code version pinned in \`.vscode-test.mjs\`: ${pin} `);
-    expect(readFileSync('.github/workflows/ci.yml', 'utf8')).toContain(`key: vscode-${pin}-`);
+    // Every configuration takes the constant and every cache key the pin, so a bump cannot leave one behind (design F8).
+    expect(new Set([...config.matchAll(/^\s*version:\s*([^,\s}]+)/gm)].map((m) => m[1]))).toEqual(new Set(['VSCODE']));
+    const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
+    expect(new Set([...ci.matchAll(/key: vscode-(.+?)-\$\{\{/g)].map((m) => m[1]))).toEqual(new Set([pin]));
+  });
+
+  it('TC-135, TC-136 (NFR-15, NFR-19): the VSIX listing CI diffs against holds the runtime files only, in LC_ALL=C sort order', () => {
+    const files = readFileSync('test/vsix-files.txt', 'utf8').split('\n').filter(Boolean);
+    expect(files).toEqual([...files].sort()); // ASCII names: JavaScript's sort is byte order, as LC_ALL=C sort
+    expect(files).toEqual(expect.arrayContaining(['extension.vsixmanifest', 'extension/package.json', 'extension/readme.md',
+      'extension/LICENSE.txt', 'extension/media/icon.png', 'extension/dist/extension.js', 'extension/dist/web-tree-sitter.wasm',
+      'extension/media/ask.js', 'extension/media/ask.css', 'extension/grammars/tree-sitter-java.wasm',
+      'extension/grammars/tree-sitter-python.wasm']));
+    // No source, tests, evaluation tools (dist/study_*.js), CLI bundle, cassettes, dependencies, native or platform-named file.
+    expect(files.filter((f) => /^extension\/(src|test|eval|node_modules)\/|cli\.js$|study_|cassette|\.node$|\.map$|win32|linux|darwin|alpine/i
+      .test(f))).toEqual([]);
   });
 
   it('has no "*" activation event and no telemetry package (NFR-16, SEC-18)', () => {
@@ -159,7 +175,14 @@ describe('extension inspections (SEC-05, SEC-13, SEC-14, SEC-17, SEC-18; TC-123;
     expect(SOURCES.filter((f) => /telemetry/i.test(text(f)))).toEqual([]);
   });
 
-  it('E11 (SEC-13, SEC-17): src/extension never reads the CLI key or salt variables; process.env only for the replay mode and cassette folder (E3)', () => {
+  it('SEC-16b (TC-121 inspection, TC-123): every setting has a type; exactly the Gemini settings carry usesOnlineServices', () => {
+    const props = (pkg.contributes?.configuration as { properties: Record<string, { type?: string; tags?: string[] }> }).properties;
+    expect(Object.entries(props).filter(([, p]) => !p.type).map(([n]) => n)).toEqual([]);
+    expect(Object.entries(props).filter(([, p]) => p.tags?.includes('usesOnlineServices')).map(([n]) => n)).toEqual([
+      'cha.provider', 'cha.gemini.tier', 'cha.generationModel', 'cha.embeddingModel', 'cha.embeddingDimension', 'cha.judgeModel']);
+  });
+
+  it('E11 (SEC-13, SEC-17): src/extension never reads the CLI key or salt variables; process.env only for CHA_LLM_MODE and the cassette folder', () => {
     expect(EXTENSION).toEqual(expect.arrayContaining(['src/extension/extension.ts', 'src/extension/host.ts', 'src/extension/state.ts']));
     expect(EXTENSION.filter((f) => /GEMINI_API_KEY|CHA_SALT|saltFromEnv|settingsFromEnv/.test(code(f)))).toEqual([]);
     expect(EXTENSION.flatMap((f) => linesMatching(f, /process\.env/).map((l) => `${f}: ${l}`))).toEqual([

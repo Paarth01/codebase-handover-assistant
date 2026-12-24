@@ -109,21 +109,29 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     assert.equal(await text(), `CHA: ready @${short} · cloud`);
   });
 
-  it('a database CHA cannot read: failed with the reason, not the re-index advice (F4); one another writer locks: indexing (R2)', async () => {
+  it('a database CHA cannot read: failed with the reason, not the re-index advice (F4); another writer locks a rollback-journal file only: indexing (R2)', async () => {
     sql(dbFile, (db) => db.exec('PRAGMA user_version = 99'), true);
     try {
       assert.equal(await text(), 'CHA: failed · cloud');
-      assert.match(tooltip(), /^The index database could not be read \(schema_mismatch\): Purge and re-index\n/);
+      // Q12 (Week 4 design F6): purgePlan refuses another schema version (SEC-09), so the advice is to delete it by hand.
+      assert.ok(tooltip().startsWith(`The index database could not be read (schema_mismatch): Database ${dbFile} has schema version 99, not 1: `
+        + 'another CHA version wrote it, and purge refuses it. Delete the file by hand, then index again.\n'), tooltip());
     } finally {
       sql(dbFile, (db) => db.exec('PRAGMA user_version = 1'), true);
     }
     const writer = new Db(dbFile);
     writer.exec('BEGIN EXCLUSIVE'); // as an index in another window holds it while it commits
     try {
+      assert.equal(await text(), `CHA: ready @${short} · cloud`); // Index writes WAL (store.ts open): readers never wait for a writer
+    } finally {
+      writer.exec('ROLLBACK');
+    }
+    writer.exec('PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE'); // a file indexed before WAL: a rollback journal locks readers out
+    try {
       assert.equal(await text(), 'CHA: indexing · cloud'); // after the 5 s busy timeout
       assert.match(tooltip(), /^Indexing incomplete: interrupted, or running in another window\./);
     } finally {
-      writer.exec('ROLLBACK');
+      writer.exec('ROLLBACK; PRAGMA journal_mode = WAL');
       writer.close();
     }
     assert.equal(await text(), `CHA: ready @${short} · cloud`);

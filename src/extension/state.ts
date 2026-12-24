@@ -84,6 +84,13 @@ export function indexSentence(i: IndexState): string {
   }
 }
 
+/** UC-01 step 8: the progress notification's stage names (core's STAGES, ingest.ts, in order). */
+export const STAGE_LABELS: Record<string, string> = {
+  inventory: 'Listing files', chunk: 'Chunking', mine: 'Mining git history', analysis: 'Analysing authorship', embed: 'Embedding chunks',
+};
+/** UC-01 step 8 / NFR-17: stage and percentage, e.g. "Embedding chunks (93%)". */
+export const progressMessage = (stage: string, pct: number): string => `${STAGE_LABELS[stage] ?? stage} (${pct}%)`;
+
 /** FR-45: says whether a key is set, never the key. */
 export function statusTooltip(s: Status): string {
   return [

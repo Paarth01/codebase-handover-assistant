@@ -231,4 +231,9 @@ describe('webview inspections (TC-112, TC-113, TC-126 static parts; SEC-15, NFR-
       }
     }
   });
+
+  // The scan above bans removing the outline; this checks that a visible focus indicator exists (CHA-86).
+  it('media/ask.css shows focus: a :focus-visible outline in the theme focus colour (TC-126, NFR-20)', () => {
+    expect(read('media/ask.css')).toMatch(/:focus-visible\s*\{[^}]*outline:\s*\d+px solid var\(--vscode-focusBorder\)/);
+  });
 });

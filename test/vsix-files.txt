@@ -1,0 +1,16 @@
+[Content_Types].xml
+extension.vsixmanifest
+extension/LICENSE.txt
+extension/dist/THIRD_PARTY_NOTICES.txt
+extension/dist/extension.js
+extension/dist/web-tree-sitter.wasm
+extension/grammars/LICENSE-tree-sitter-java
+extension/grammars/LICENSE-tree-sitter-python
+extension/grammars/tree-sitter-java.wasm
+extension/grammars/tree-sitter-python.wasm
+extension/media/activity.svg
+extension/media/ask.css
+extension/media/ask.js
+extension/media/icon.png
+extension/package.json
+extension/readme.md
