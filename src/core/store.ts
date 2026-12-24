@@ -2,7 +2,7 @@ import * as sqlite from 'node:sqlite';
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
-import { ChaError } from './config';
+import { ChaError, prefixVersion, type Config } from './config';
 
 // Node 26 renamed DatabaseSync to Database (DEP0210); Node 22-24 export only DatabaseSync (04 section 4.5).
 export const Db = (sqlite as { Database?: typeof sqlite.DatabaseSync }).Database ?? sqlite.DatabaseSync;
@@ -217,7 +217,7 @@ export function open(file: string, { create }: { create: boolean }): Database {
     if (v !== 0 && v !== SCHEMA_VERSION) throw new ChaError('conflict', 'schema_mismatch', 'Purge and re-index');
     // Only indexing may write the schema: a read path never adds CHA's tables to some other SQLite file.
     if (v === 0 && !create) throw new ChaError('not_found', 'not_indexed', 'Repository not indexed');
-    db.exec(SCHEMA); // idempotent (IF NOT EXISTS)
+    if (create) db.exec(SCHEMA); // idempotent; a read path (v = 1 here, tables unchanged since W0) writes nothing, so no write lock
     return db;
   } catch (e) {
     db.close();
@@ -322,6 +322,44 @@ export function latestReadySnapshot(db: Database, e: EmbeddingKey): RepoRow | un
                      ORDER BY id DESC LIMIT 1`).get(e.model, e.dim, e.prefixVersion) as RepoRow | undefined;
 }
 
+/**
+ * DD-15: the newest `ready` snapshot whose embedding model, dimension and prefix version match the configuration, or
+ * the one `id` names. Every refusal comes before any model call (FR-07, FR-08). Both front ends call it (FR-50); the
+ * extension shows `cha index` and `cha purge` as its command titles.
+ */
+export function pickSnapshot(db: Database, config: Pick<Config, 'provider' | 'embeddingModel' | 'embeddingDimension'>, id?: number): RepoRow {
+  const key = { model: config.embeddingModel, dim: config.embeddingDimension, prefixVersion: prefixVersion(config.provider, config.embeddingModel) };
+  const matches = (s: RepoRow) => s.embed_model === key.model && s.embed_dim === key.dim && s.embed_prefix_version === key.prefixVersion;
+  const reindex = (s: RepoRow) => new ChaError('conflict', 'reindex_needed', `Snapshot ${s.id} was embedded with another embedding model, `
+    + 'dimension or prefix version than the configuration: re-index the repository with cha index.');
+  const notReady = (s: RepoRow) => new ChaError('conflict', 'not_ready', `Snapshot ${s.id} is ${s.status}${s.error ? ` (${s.error})` : ''}, `
+    + 'not ready: re-run cha index to complete it.');
+  if (id !== undefined) {
+    const s = getSnapshot(db, id);
+    if (s.status !== 'ready') throw notReady(s);
+    if (!matches(s)) throw reindex(s);
+    return s;
+  }
+  const found = latestReadySnapshot(db, key);
+  if (found) return found;
+  const all = listSnapshots(db);
+  const ready = all.find((s) => s.status === 'ready');
+  if (ready) throw reindex(ready);
+  if (all[0]) throw notReady(all[0]);
+  throw new ChaError('not_found', 'not_indexed', 'Repository not indexed: run cha index first.');
+}
+
+/**
+ * A ready snapshot without stats.doa_files was indexed by Week 1 code, which kept .mailmap chunks (author names), so no
+ * answer is generated from it; refused as riskReport refuses it, before any model call. Retrieval alone may still read it.
+ */
+export function requireAnalysed(s: RepoRow): void {
+  if ((JSON.parse(s.stats) as { doa_files?: number }).doa_files === undefined) {
+    throw new ChaError('conflict', 'reindex_needed', `Snapshot ${s.id} was indexed by an earlier CHA version: `
+      + 'remove it with cha purge and index again with cha index.');
+  }
+}
+
 export interface FileRow {
   path: string; module: string; language: string | null; size_bytes: number; line_count: number | null;
   skip_reason: SkipReason | null; in_index_prefix: 0 | 1;
@@ -363,12 +401,13 @@ export function indexedLineCount(db: Database, snapshotId: number, path: string)
 }
 
 /**
- * One qa_log row (04 section 4.2; FR-26). JSON columns are values here and JSON text in the table. `condition`,
- * `freshness` and `stale` keep their DDL defaults until FR-36 (M3) and FR-31 (M4). `question` is stored as typed
- * (local data, SEC-08, D5); every outbound copy of it is redacted.
+ * One qa_log row (04 section 4.2; FR-26). JSON columns are values here and JSON text in the table. `condition` defaults
+ * to cha (FR-36: only cha eval writes another); `freshness` and `stale` keep their DDL defaults until FR-31 (M4).
+ * `question` is stored as typed (local data, SEC-08, D5); every outbound copy of it is redacted.
  */
 export interface QaLogRow {
-  repo_id: number; created_at: number; mode: 'cha' | 'retrieve_only'; eval_run: string | null; repetition: number;
+  repo_id: number; created_at: number; mode: 'cha' | 'retrieve_only' | 'no_retrieval'; condition?: 'cha' | 'no_retrieval';
+  eval_run: string | null; repetition: number;
   question: string; retrieved: object[]; sent_chunk_ids: number[]; dropped_chunk_ids: number[]; prompt: string | null;
   redactions: Record<string, number>; raw_responses: object[]; validation: object[]; output: object | null;
   refused: 0 | 1; refusal_reason: string | null; error: string | null; provider: string; gen_model: string | null;
@@ -377,11 +416,11 @@ export interface QaLogRow {
 
 /** FR-26: inserts one row and returns its ID (the qa_id). The table's CHECKs reject an inconsistent row. */
 export function insertQaLog(db: Database, r: QaLogRow): number {
-  const { lastInsertRowid } = db.prepare(`INSERT INTO qa_log (repo_id, created_at, mode, eval_run, repetition, question, retrieved,
-      sent_chunk_ids, dropped_chunk_ids, prompt, redactions, raw_responses, validation, output, refused, refusal_reason, error,
-      provider, gen_model, embed_model, tokens_in, tokens_out, latency_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(r.repo_id, r.created_at, r.mode, r.eval_run, r.repetition, r.question, JSON.stringify(r.retrieved),
+  const { lastInsertRowid } = db.prepare(`INSERT INTO qa_log (repo_id, created_at, mode, condition, eval_run, repetition, question,
+      retrieved, sent_chunk_ids, dropped_chunk_ids, prompt, redactions, raw_responses, validation, output, refused, refusal_reason,
+      error, provider, gen_model, embed_model, tokens_in, tokens_out, latency_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(r.repo_id, r.created_at, r.mode, r.condition ?? 'cha', r.eval_run, r.repetition, r.question, JSON.stringify(r.retrieved),
       JSON.stringify(r.sent_chunk_ids), JSON.stringify(r.dropped_chunk_ids), r.prompt, JSON.stringify(r.redactions),
       JSON.stringify(r.raw_responses), JSON.stringify(r.validation), r.output === null ? null : JSON.stringify(r.output),
       r.refused, r.refusal_reason, r.error, r.provider, r.gen_model, r.embed_model, r.tokens_in, r.tokens_out,
@@ -389,17 +428,32 @@ export function insertQaLog(db: Database, r: QaLogRow): number {
   return Number(lastInsertRowid);
 }
 
-/** One qa_log row of an evaluation run as the runner reads it (CHA-28); JSON columns stay text. */
+/**
+ * FR-42 (04 section 3.13.4 step 2): the stored answer an Ask view ref points at, the only source of truth for what a
+ * citation opens. Only an answer the view can have shown: mode cha, no evaluation run (05 section 3.7), with an output (an
+ * error row has none). JSON columns stay text.
+ */
+export function shownAnswer(db: Database, id: number): { repo_id: number; output: string; validation: string; freshness: string | null } | undefined {
+  return db.prepare(`SELECT repo_id, output, validation, freshness FROM qa_log
+                     WHERE id = ? AND mode = 'cha' AND eval_run IS NULL AND output IS NOT NULL`).get(id) as
+    { repo_id: number; output: string; validation: string; freshness: string | null } | undefined;
+}
+
+/**
+ * One qa_log row of an evaluation run as the runner reads it (CHA-28); JSON columns stay text. `output` and
+ * `raw_responses` feed only the FR-37 grading sheet, never the metrics.
+ */
 export interface EvalRow {
   id: number; repo_id: number; question: string; refused: 0 | 1; refusal_reason: string | null; error: string | null;
   validation: string; retrieved: string; tokens_in: number | null; tokens_out: number | null; latency_ms: string;
   provider: string | null; gen_model: string | null; embed_model: string | null; condition: string; repetition: number;
+  output: string | null; raw_responses: string;
 }
 
 /** NFR-10: every row of one eval run, oldest first. The runner computes every metric from these alone. */
 export function evalRunRows(db: Database, evalRun: string): EvalRow[] {
   return db.prepare(`SELECT id, repo_id, question, refused, refusal_reason, error, validation, retrieved, tokens_in, tokens_out,
-                            latency_ms, provider, gen_model, embed_model, condition, repetition
+                            latency_ms, provider, gen_model, embed_model, condition, repetition, output, raw_responses
                      FROM qa_log WHERE eval_run = ? ORDER BY id`).all(evalRun) as unknown as EvalRow[];
 }
 
@@ -463,6 +517,10 @@ export function purgePlan(dbFile: string): string[] {
   for (const p of journals) if (stat(p)) plan.push(p); // regular files, checked above; a rolled-back journal is gone
   return [...plan, dbFile];
 }
+
+/** SEC-09: shown after every purge (03 UC-10), by both front ends. */
+export const PROVIDER_COPIES_NOTICE = 'Copies of redacted code excerpts and questions already sent to the Gemini API are outside '
+  + "CHA's control and were not deleted. Provider data terms: https://aistudio.google.com/docs/terms";
 
 /** Deletes purgePlan(dbFile) in its order and returns it. A failed delete is purge_incomplete, listing what remains. */
 export function purge(dbFile: string): string[] {

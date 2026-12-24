@@ -1,14 +1,19 @@
 // Index stages of 04 section 3.4: file inventory (FR-02, SEC-03), Java symbol chunks (FR-03), line windows (FR-05)
 // and identifier tokens for full-text search (FR-06). Content comes from the git object store, never the work tree.
-// The embedding stage, the only one that sends anything off the machine, is embed.ts.
-import { join, posix } from 'node:path';
+// The embedding stage, the only one that sends anything off the machine, is embed.ts. indexSnapshot runs every stage
+// in order for both front ends (FR-50).
+import { join, posix, resolve } from 'node:path';
 import { setImmediate as yieldToLoop } from 'node:timers/promises';
 import { Language, Parser, Query, type Node, type Tree } from 'web-tree-sitter';
-import { safeRelPath, wildcardMatch, type Config } from './config';
-import { blobReader, lsTree, type TreeEntry } from './git';
-import { redact } from './redact';
+import { analyse } from './analysis';
+import { ChaError, isFullSha, prefixVersion, safeRelPath, wildcardMatch, type Config } from './config';
+import { embedChunks } from './embed';
+import { blobReader, commitTimeMs, lsTree, repoRoot, resolveCommit, type TreeEntry } from './git';
+import { mine } from './gitmine';
+import { gate, redact, type Policy } from './redact';
 import {
-  assertFtsInSync, insertChunks, insertFiles, type ChunkRow, type Database, type FileRow, type RepoRow, type SkipReason,
+  assertFtsInSync, getSnapshot, insertChunks, insertFiles, open, setStats, setStatus, upsertSnapshot, type ChunkRow, type Database,
+  type FileRow, type RepoRow, type SkipReason, type Visibility,
 } from './store';
 
 // Code constants (04 section 8.6; all proposed).
@@ -143,7 +148,7 @@ export function pathSkip(e: TreeEntry, vendorPatterns: string[]): SkipReason | n
   return null;
 }
 
-/** What a stage needs from the index run; the CLI's IndexContext is a superset. */
+/** What a stage needs from the index run; IndexContext (below) is a superset. */
 export interface StageContext {
   db: Database;
   snapshot: RepoRow;
@@ -410,4 +415,113 @@ export async function chunkFiles(ctx: Omit<StageContext, 'config'>, files: Index
   }
   assertFtsInSync(db, snapshot.id);
   Object.assign(stats, { files_chunked: files.length, chunks: { symbol: counts.symbol, window: counts.window }, parse_errors: counts.parse_errors });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One index run (04 section 3.4.1). CHA: Index Repository and `cha index` both call indexSnapshot (FR-50).
+
+/** The parser runtime and vendored grammar versions (package.json, grammars/README.md; 04 R9 and 4.2). */
+export const GRAMMAR_VERSIONS = JSON.stringify({ 'web-tree-sitter': '0.27.3', java: '0.23.5', python: '0.25.0' });
+
+export interface IndexRequest {
+  repo: string; // a folder of the work tree; the snapshot keys on git's toplevel
+  sha: string; // a full SHA: the CLI takes it as given, the extension resolves HEAD
+  visibility: Visibility;
+  dbFile: string; // created only after every check
+  config: Config;
+  salt: string; // the author e-mail HMAC key (SEC-13): CHA_SALT in the CLI, SecretStorage in the extension
+  wasm: WasmPaths;
+}
+
+export interface IndexContext {
+  db: Database;
+  snapshot: RepoRow;
+  root: string;
+  config: Config;
+  salt: string;
+  policy: Policy; // SEC-01 and SEC-16 inputs; the gate runs before the row and again before every model call
+  wasm: WasmPaths;
+  files: IndexedFile[]; // set by the inventory stage, read by the chunk stage
+  stats: Record<string, unknown>; // stages add counts; durations go to stats.stage_ms
+  warnings: object[]; // confidence warnings (04 section 3.6.5)
+  signal?: AbortSignal; // checked between stages; mine and embedChunks also check it inside
+}
+type Stage = (ctx: IndexContext) => void | Promise<void>;
+
+// 04 section 3.4.1 step 4, in order.
+const STAGES: [name: string, run: Stage][] = [
+  ['inventory', async (ctx) => { ctx.files = await inventory(ctx); }],
+  ['chunk', (ctx) => chunkFiles(ctx, ctx.files, ctx.wasm)],
+  ['mine', mine],
+  ['analysis', analyse], // CHA-22/23: DOA columns and confidence warnings, from the mined rows
+  ['embed', embedChunks],
+];
+
+/** Stage name and the share of stages done, after each stage (stage-level; per batch with CHA-83). */
+export type IndexProgress = (stage: string, percent: number) => void;
+
+/** The stages on a snapshot row that is not ready. On any error the row becomes failed with the code; a re-run resumes (FR-08). */
+async function runStages(ctx: IndexContext, onProgress?: IndexProgress): Promise<void> {
+  const stageMs: Record<string, number> = {};
+  ctx.stats.stage_ms = stageMs;
+  try {
+    for (const [i, [name, run]] of STAGES.entries()) {
+      if (ctx.signal?.aborted) throw new ChaError('cancelled', 'cancelled', 'Indexing was cancelled; a re-run resumes.');
+      const start = performance.now();
+      await run(ctx);
+      stageMs[name] = Math.round(performance.now() - start);
+      setStats(ctx.db, ctx.snapshot.id, ctx.stats, ctx.warnings);
+      onProgress?.(name, Math.round((100 * (i + 1)) / STAGES.length));
+    }
+    setStatus(ctx.db, ctx.snapshot.id, 'ready');
+  } catch (e) {
+    setStatus(ctx.db, ctx.snapshot.id, 'failed', e instanceof ChaError ? e.code : 'internal_error');
+    throw e;
+  }
+}
+
+// ponytail: one run per resolved database path in this process; another process, or another spelling of the path (case on
+// Windows), is held off only by SQLite's busy timeout (04 section 11).
+const running = new Set<string>();
+
+/**
+ * One index (04 section 3.4.1): the SHA and visibility, then the gate, before any git call, file or row; then the commit
+ * check, the database file, the snapshot row and the stages. A ready snapshot is returned unchanged. The front end has
+ * configured llm.ts; the gate runs again before every embedding batch.
+ */
+export async function indexSnapshot(req: IndexRequest, policy: Policy, onProgress?: IndexProgress, signal?: AbortSignal): Promise<RepoRow> {
+  if (!isFullSha(req.sha)) {
+    throw new ChaError('invalid', 'bad_sha', 'The commit must be a full lowercase hexadecimal SHA (40 or 64 digits) (FR-01).');
+  }
+  if (req.visibility !== 'public' && req.visibility !== 'private') {
+    throw new ChaError('invalid', 'bad_argument', 'The visibility must be public or private (SEC-01).');
+  }
+  gate(policy); // before any row exists: indexing ends with the embedding stage, a cloud call (SEC-01, SEC-16)
+  // The commit must exist in the user's clone; CHA never fetches (FR-01).
+  const root = await repoRoot(req.repo);
+  if ((await resolveCommit(root, req.sha)) !== req.sha) throw new ChaError('invalid', 'sha_not_found', `${req.sha} is not a commit in ${root}.`);
+  const commitTime = await commitTimeMs(root, req.sha);
+  const key = resolve(req.dbFile);
+  if (running.has(key)) throw new ChaError('conflict', 'index_running', 'This repository is being indexed already: wait for that run to end.');
+  running.add(key);
+  try {
+    const db = open(req.dbFile, { create: true });
+    try {
+      const { config } = req;
+      const snapshot = upsertSnapshot(db, {
+        repo_root: root, sha: req.sha, commit_time_ms: commitTime, visibility: req.visibility,
+        embed_model: config.embeddingModel, embed_dim: config.embeddingDimension,
+        embed_prefix_version: prefixVersion(config.provider, config.embeddingModel),
+        grammar_versions: GRAMMAR_VERSIONS, module_root: config.moduleRoot, index_prefix: config.indexPrefix,
+      });
+      if (snapshot.status !== 'ready') {
+        await runStages({ db, snapshot, root, config, salt: req.salt, policy, wasm: req.wasm, files: [], stats: {}, warnings: [], signal }, onProgress);
+      }
+      return getSnapshot(db, snapshot.id);
+    } finally {
+      db.close();
+    }
+  } finally {
+    running.delete(key);
+  }
 }

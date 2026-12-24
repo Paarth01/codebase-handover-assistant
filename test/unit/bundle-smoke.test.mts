@@ -1,10 +1,10 @@
-// TC-73a (FR-32) and the fixture gates of TC-96 and TC-99 on the CLI bundle (06 section 5.1, eval job; spec-eval-ci 4.8).
+// TC-73a (FR-32) and the fixture gates of TC-96 and TC-99 on the CLI bundle (06 section 5.1, eval job; 04 section 8.9).
 // Cassettes are recorded in-process against the harness fetch stub: SYNTHETIC vectors and SCRIPTED answers (one claim
 // quoting the top excerpt; not_found for the unanswerable questions), never real Gemini output. Then `node dist/cli.js`
 // runs as child processes in replay, with no key and only PATH and the CHA_* settings in their environment: help, index,
 // ask (an answer, a refusal and two injection questions), risk, eval on the committed fixture set (always with --out),
 // purge. Needs `npm run build` first, so it runs only with CHA_BUNDLE_SMOKE=1 (the ci.yml eval job). The scripted answers
-// make the refusal gate tautological until real fixture cassettes are recorded with the key (spec-eval-ci C-real).
+// make the refusal gate tautological until real fixture cassettes are recorded with the key.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

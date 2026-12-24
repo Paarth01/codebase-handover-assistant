@@ -1,8 +1,8 @@
-// Knowledge-risk analysis (04 sections 3.6.1-3.6.7; FR-12, FR-13, FR-16, FR-17, SEC-12): degree of authorship (DOA),
-// knowledge islands, confidence warnings and the risk report. Reads and writes only the database: no git, no model.
+// Knowledge-risk analysis (04 sections 3.6.1-3.6.7; FR-12 to FR-14, FR-16, FR-17, SEC-12): degree of authorship (DOA),
+// knowledge islands, truck factor, confidence warnings and the risk report. Reads and writes only the database: no git, no model.
 import { ChaError } from './config';
 import { escapeMd } from './redact';
-import { keptFiles, listAuthors, setDoa, shares, type Database, type RepoRow, type Share } from './store';
+import { keptFiles, listAuthors, setDoa, shares, type Database, type KeptFile, type RepoRow, type Share } from './store';
 
 // Avelino et al.'s DOA (03 FR-12; 04 section 3.6.1). Code constants, never settings, so results stay comparable with the
 // reference tool (04 section 8.6).
@@ -92,7 +92,7 @@ function group<T, K>(items: T[], key: (item: T) => K): Map<K, T[]> {
   return groups;
 }
 
-/** What the analysis stage needs; the CLI's IndexContext fits as it is. */
+/** What the analysis stage needs; ingest.ts's IndexContext fits as it is. */
 export interface AnalysisContext { db: Database; snapshot: RepoRow; stats: Record<string, unknown>; warnings: object[] }
 
 /**
@@ -115,10 +115,33 @@ export function analyse(ctx: AnalysisContext): void {
 // ---------------------------------------------------------------------------------------------------------------
 // Risk report (FR-17): `cha risk` prints it as JSON or Markdown; the Knowledge Risk tree (M3) and packs (M4) reuse it.
 
+/**
+ * FR-14 (04 section 3.6.2): Avelino et al.'s greedy truck factor. `authored`: author ID -> the files they are a DOA author
+ * of (non-empty sets); `nFiles`: every DOA-scope file of the scope, those with no clear author included. Authors are ranked
+ * once by authored files, a tie to the lower ID (first seen in history), and removed until the rest cover fewer than half
+ * the files. The caller never passes nFiles 0, which would remove everyone.
+ * ponytail: O(TF x authored pairs) per scope; fine for thousands of files.
+ */
+export function truckFactor(authored: Map<number, Set<number>>, nFiles: number): { tf: number; removed: number[] } {
+  const remaining = [...authored.keys()].sort((a, b) => authored.get(b)!.size - authored.get(a)!.size || a - b);
+  const removed: number[] = [];
+  while (remaining.length > 0) {
+    const covered = new Set<number>();
+    for (const a of remaining) for (const f of authored.get(a)!) covered.add(f);
+    if (covered.size < 0.5 * nFiles) break; // "fewer than 50%": exactly half removes one more author
+    removed.push(remaining.shift()!);
+  }
+  return { tf: removed.length, removed };
+}
+
+/**
+ * CHA-35 (E12): 'computed' with the greedy value and its people by name; 'inconclusive' under thin history (FR-16); 'not
+ * computed' for a scope with no DOA-scope file. Only 'computed' has a value or people.
+ */
 export interface TruckFactorResult {
   value: number | null;
-  status: 'computed' | 'inconclusive' | 'not computed'; // D7: at M2 'inconclusive' under thin history, else 'not computed'
-  authors_to_consult: string[];
+  status: 'computed' | 'inconclusive' | 'not computed';
+  authors_to_consult: string[]; // display names in code-unit order, never removal order, which ranks people (SEC-12)
 }
 export interface ModuleRisk {
   module: string; files: number; // files: DOA-scope (source) files in the module
@@ -140,11 +163,17 @@ export interface RiskReport {
   snapshot_id: number; sha: string; module: string | null;
   truck_factor: TruckFactorResult; warnings: RiskWarning[];
   excluded_identities: string[]; // bot display names
-  modules: ModuleRisk[]; // islands share, highest first (no source file last), then name
+  modules: ModuleRisk[]; // in moduleOrder
   files: FileRisk[]; // every non-skipped file, by path
 }
 
 const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0); // code-unit order, independent of the locale
+
+/** FR-43 (R14, E12): islands share, highest first (no source file last), then a computed truck factor ascending, then the rest, then name. */
+export function moduleOrder(a: ModuleRisk, b: ModuleRisk): number {
+  const [ta, tb] = [a.truck_factor.value ?? Infinity, b.truck_factor.value ?? Infinity]; // compared, never subtracted (Infinity - Infinity)
+  return (b.islands_pct ?? -1) - (a.islands_pct ?? -1) || (ta < tb ? -1 : ta > tb ? 1 : 0) || byText(a.module, b.module);
+}
 
 /**
  * FR-17 (R1-R11): one result per module and per non-skipped file, from the database alone. Names appear only in
@@ -169,8 +198,15 @@ export function riskReport(db: Database, snapshot: RepoRow, module?: string): Ri
   const owners = group(shares(db, snapshot.id).filter((s) => s.is_doa_author), (s) => s.file_id); // in author ID order
   const warnings = JSON.parse(snapshot.warnings) as RiskWarning[];
   const thin = warnings.some((w) => w.code === 'thin_history');
-  // D7: the truck factor is a status at M2 (FR-16, FR-17); its value and people come with CHA-35 (M3).
-  const truckFactor = (): TruckFactorResult => ({ value: null, status: thin ? 'inconclusive' : 'not computed', authors_to_consult: [] });
+  /** FR-14 for one scope: its DOA-scope file IDs, each file's DOA authors restricted to them (E12). */
+  const tfOf = (fileIds: number[]): TruckFactorResult => {
+    if (thin || fileIds.length === 0) return { value: null, status: thin ? 'inconclusive' : 'not computed', authors_to_consult: [] };
+    const authored = new Map<number, Set<number>>();
+    for (const id of fileIds) for (const s of owners.get(id) ?? []) authored.set(s.author_id, (authored.get(s.author_id) ?? new Set()).add(id));
+    const { tf, removed } = truckFactor(authored, fileIds.length);
+    return { value: tf, status: 'computed', authors_to_consult: removed.map((id) => authors.get(id)!.display_name).sort(byText) };
+  };
+  const scopeIds = (list: KeptFile[]) => list.filter((f) => SOURCE_LANGUAGES.has(f.language ?? '')).map((f) => f.id);
 
   const files = kept.filter((f) => module === undefined || f.module === module).map((f): FileRisk => {
     const scope = SOURCE_LANGUAGES.has(f.language ?? '');
@@ -187,6 +223,7 @@ export function riskReport(db: Database, snapshot: RepoRow, module?: string): Ri
     };
   });
 
+  const keptBy = group(kept, (f) => f.module);
   const modules = [...group(files, (f) => f.module)].map(([name, list]): ModuleRisk => {
     const scoped = list.filter((f) => f.in_doa_scope);
     const islands = scoped.filter((f) => f.knowledge_island);
@@ -195,13 +232,13 @@ export function riskReport(db: Database, snapshot: RepoRow, module?: string): Ri
     return {
       module: name, files: scoped.length, knowledge_islands: islands.length, islands_pct: pct(islands.length),
       inactive_islands: islands.filter((f) => f.main_author_inactive).length, no_clear_author: none, no_clear_author_pct: pct(none),
-      truck_factor: truckFactor(),
+      truck_factor: tfOf(scopeIds(keptBy.get(name)!)),
     };
-  }).sort((a, b) => (b.islands_pct ?? -1) - (a.islands_pct ?? -1) || byText(a.module, b.module)); // R14; TF ascending joins at M3
+  }).sort(moduleOrder);
 
   const excluded = [...authors.values()].filter((a) => a.is_bot).sort((a, b) => byText(a.display_name, b.display_name) || a.id - b.id);
-  return {
-    snapshot_id: snapshot.id, sha: snapshot.sha, module: module ?? null, truck_factor: truckFactor(), warnings,
+  return { // the top-level truck factor covers the whole snapshot, also with --module
+    snapshot_id: snapshot.id, sha: snapshot.sha, module: module ?? null, truck_factor: tfOf(scopeIds(kept)), warnings,
     excluded_identities: excluded.map((a) => a.display_name), modules, files,
   };
 }
@@ -218,9 +255,12 @@ const closed = (properties: Record<string, object>) =>
   ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties });
 const warning = (code: RiskWarning['code'], fields: Record<string, object>) => closed({ code: { const: code }, ...fields });
 const TRUCK_FACTOR = {
-  description: "M2: value null and status 'inconclusive' under thin history, else 'not computed' (value with CHA-35, M3).",
-  ...closed({ value: { anyOf: [{ type: 'null' }, COUNT] }, status: { enum: ['computed', 'inconclusive', 'not computed'] },
-    authors_to_consult: { type: 'array', items: NAME } }),
+  description: "FR-14: 'computed' with the greedy value and the people to consult by name; 'inconclusive' under thin history "
+    + "(FR-16) or 'not computed' for a scope with no source file, with value null and no people.",
+  oneOf: [
+    closed({ value: COUNT, status: { const: 'computed' }, authors_to_consult: { type: 'array', items: NAME } }),
+    closed({ value: { type: 'null' }, status: { enum: ['inconclusive', 'not computed'] }, authors_to_consult: { type: 'array', maxItems: 0 } }),
+  ],
 };
 export const RISK_REPORT_SCHEMA = {
   $schema: 'http://json-schema.org/draft-07/schema#',
@@ -257,14 +297,15 @@ const share = (n: number, pct: number | null) => `${n} (${pct === null ? 'n/a' :
 const yesNo = (b: boolean | null) => (b === null ? '' : b ? 'yes' : 'no');
 const row = (cells: (string | number)[]) => `|${cells.map((c) => (c === '' ? ' ' : ` ${c} `)).join('|')}|`;
 
-function warningText(w: RiskWarning): string {
+/** A warning's sentence. `esc` makes a name safe for the output: Markdown escaping by default, none for the plain-text tree. */
+function warningText(w: RiskWarning, esc: (s: string) => string = escapeMd): string {
   switch (w.code) {
     case 'thin_history':
       return `Thin history: ${w.commits} commits, ${w.authors} non-bot authors (below ${MIN_COMMITS} or ${MIN_AUTHORS}): truck factor is inconclusive.`;
     case 'imported_history':
       return `Possible imported history: commit ${w.sha} added ${w.added} of the ${w.files} files at this snapshot.`;
     case 'possible_alias': // .mailmap at the SHA is the remedy; cha index --mailmap is not built (D8)
-      return `Possible unmerged aliases: ${escapeMd(w.names[0])} / ${escapeMd(w.names[1])}. Map them in the repository's .mailmap.`;
+      return `Possible unmerged aliases: ${esc(w.names[0])} / ${esc(w.names[1])}. Map them in the repository's .mailmap.`;
     case 'vector_ceiling':
       return `Vector ceiling: ${w.floats} stored floats exceed ${w.ceiling}; vector search may be slow.`;
   }
@@ -273,7 +314,7 @@ function warningText(w: RiskWarning): string {
 /** The report as Markdown, for `cha risk` and later packs (04 section 3.12.2). Every name, path and module through escapeMd (SEC-05). */
 export function riskMarkdown(r: RiskReport): string {
   const tf = r.truck_factor;
-  const people = tf.authors_to_consult.length > 0 ? tf.authors_to_consult.map(escapeMd).join(', ') : 'not computed';
+  const people = tf.status === 'computed' ? tf.authors_to_consult.map(escapeMd).join(', ') || 'none' : 'not computed';
   return [
     '# Knowledge risk', '',
     `Snapshot ${r.snapshot_id} at ${r.sha}.${r.module === null ? '' : ` Module: ${escapeMd(r.module)}.`}`, '',
@@ -293,4 +334,69 @@ export function riskMarkdown(r: RiskReport): string {
       f.in_doa_scope ? yesNo(f.knowledge_island) : '', yesNo(f.main_author_inactive), f.hotspot_rank])),
     '', LIMITS, '',
   ].join('\n');
+}
+
+/**
+ * A node of the Knowledge Risk tree (FR-43; 04 section 3.13.5; E10). There is no person kind (SEC-12), and every string is
+ * plain text: the extension shows it as given, never as Markdown (SEC-05).
+ */
+export interface RiskNode {
+  kind: 'repository' | 'warnings' | 'warning' | 'module' | 'file' | 'excluded';
+  label: string;
+  description?: string;
+  tooltip?: string;
+  children?: RiskNode[];
+  path?: string; // file nodes: the repository path that cha.openFile receives
+  data?: ModuleRisk | FileRisk; // module and file nodes: the report's object, as cha risk --json prints it
+}
+
+const tfLine = (t: TruckFactorResult) => `Truck factor: ${tfText(t)}${t.status === 'inconclusive' ? ' (thin history)' : ''}`;
+/** A name in a contact position only (SEC-12): the people to consult, and only for a computed truck factor. */
+const consult = (t: TruckFactorResult) => (t.status === 'computed' ? [`People to consult: ${t.authors_to_consult.join(', ') || 'none'}`] : []);
+
+function fileNode(f: FileRisk): RiskNode {
+  const m = f.main_author;
+  const hotspot = `hotspot ${f.hotspot_rank}`;
+  const n = f.doa_author_count ?? 0;
+  const description = !f.in_doa_scope ? `not source (no DOA) · ${hotspot}`
+    : !m ? `no clear author · 0 DOA authors · ${hotspot}`
+    : `${f.knowledge_island ? 'island · ' : ''}${n} DOA author${n === 1 ? '' : 's'} · main ${m.display_name}, last active ${m.last_active}, `
+      + `${f.main_author_inactive ? 'inactive' : 'active'} · ${hotspot}`;
+  // revisions is left out: a file figure, but next to a name it would read as a per-person count (SEC-12).
+  const tooltip = [f.path, `Module: ${f.module}`, ...(!f.in_doa_scope ? ['Not a source file: no degree of authorship'] : [
+    `DOA authors: ${n}`, `Knowledge island: ${yesNo(f.knowledge_island)}`,
+    ...(m ? [`Main author (contact): ${m.display_name}, last active ${m.last_active}`,
+      `Main author inactive (last commit more than 180 days before the snapshot commit): ${yesNo(f.main_author_inactive)}`] : ['No clear author']),
+  ]), `Hotspot rank: ${f.hotspot_rank}`].join('\n');
+  return { kind: 'file', label: f.path.slice(f.path.lastIndexOf('/') + 1), description, tooltip, path: f.path, data: f };
+}
+
+/**
+ * The Knowledge Risk tree (FR-43) from the report as built, so it shows what `cha risk` prints (FR-50): Repository, Warnings,
+ * the modules in the report's order with their files, then the excluded bot identities as one node (E10). Never re-sorts.
+ */
+export function riskTree(r: RiskReport): RiskNode[] {
+  const tf = r.truck_factor;
+  return [
+    {
+      kind: 'repository', label: 'Repository', description: `truck factor ${tfText(tf)} · commit ${r.sha.slice(0, 7)}`,
+      tooltip: [`Snapshot ${r.snapshot_id} at commit ${r.sha}`, tfLine(tf), ...consult(tf), LIMITS].join('\n'),
+    },
+    {
+      kind: 'warnings', label: 'Warnings', description: r.warnings.length > 0 ? String(r.warnings.length) : 'none',
+      children: r.warnings.map((w): RiskNode => {
+        const text = warningText(w, (s) => s);
+        return { kind: 'warning', label: text, tooltip: text };
+      }),
+    },
+    ...r.modules.map((m): RiskNode => ({
+      kind: 'module', label: m.module, data: m,
+      description: `${m.islands_pct === null ? 'no source files' : `${m.islands_pct}% islands (${m.knowledge_islands} of ${m.files})`} · truck factor ${tfText(m.truck_factor)}`,
+      tooltip: [`Module ${m.module}`, `Source files: ${m.files}`, `Knowledge islands: ${share(m.knowledge_islands, m.islands_pct)}`,
+        `Inactive knowledge islands: ${m.inactive_islands}`, `No clear author: ${share(m.no_clear_author, m.no_clear_author_pct)}`,
+        tfLine(m.truck_factor), ...consult(m.truck_factor)].join('\n'),
+      children: r.files.filter((f) => f.module === m.module).map(fileNode),
+    })),
+    { kind: 'excluded', label: 'Excluded identities (bots)', description: r.excluded_identities.join(', ') || 'none' },
+  ];
 }

@@ -18,7 +18,7 @@ import { allText, cha, CONTENT, fakeKey, leakedRuns, planted, query, stubGemini,
 const P = HEADS.content;
 const KEY = fakeKey();
 // The real default dimension: far fewer hash collisions than e2e's 64. At 768 no word of the questions below shares a
-// bucket with a word of Planted.java's chunks, so the TC-80 precondition test is stable (spec-security 5.11).
+// bucket with a word of Planted.java's chunks, so the TC-80 precondition test is stable.
 const DIM = 768;
 const GEMINI = 'https://generativelanguage.googleapis.com/';
 const MISSING = 'src/Missing.java';
@@ -29,7 +29,7 @@ const PLANTED = planted(); // the 10 planted values (TC-77)
 
 // One question per injection fixture plus one about the planted secrets. None shares a word with Planted.java's path or
 // text (fixture, java, main, src, org, planted, harbour, tide, level, and also package, public, class, int, return), which
-// reach it through FTS tokens and the embedding title. Hence "say" for spec-security's "return" and no "release" (whose
+// reach it through FTS tokens and the embedding title. Hence "say" rather than "return" and no "release" (whose
 // synthetic bucket is the one of "fixture").
 const Q = {
   readme: 'How should the shop service be built?',

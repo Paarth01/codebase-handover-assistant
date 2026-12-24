@@ -6,8 +6,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { main, PROVIDER_COPIES_NOTICE } from '../../src/cli/cha.js';
-import { Db, insertQaLog, open, purge, purgePlan, upsertSnapshot } from '../../src/core/store.js';
+import { main } from '../../src/cli/cha.js';
+import { Db, insertQaLog, open, PROVIDER_COPIES_NOTICE, purge, purgePlan, upsertSnapshot } from '../../src/core/store.js';
 import { HEADS } from '../fixtures/heads.mjs';
 
 vi.mock('node:fs', async (importOriginal) => {

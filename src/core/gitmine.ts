@@ -306,7 +306,7 @@ export async function mineHistory(log: AsyncIterable<Buffer>, salt: string, botP
   return { commits: count, authors: [...authors.values()], rows, born: bornAt };
 }
 
-/** What the mining stage needs; the CLI's IndexContext fits as it is. */
+/** What the mining stage needs; ingest.ts's IndexContext fits as it is. */
 export interface MineContext {
   db: Database;
   snapshot: RepoRow;

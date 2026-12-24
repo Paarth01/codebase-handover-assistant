@@ -2,7 +2,7 @@
 // Every text bound for a model passes outbound() first: it is the single choke point.
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
-import { ChaError } from './config';
+import { ChaError, type Config } from './config';
 
 export interface SecretHit {
   ruleId: string;
@@ -100,6 +100,10 @@ export interface Policy {
   cloudBlocked: boolean;
   noticeAccepted: boolean;
 }
+
+/** The gate's inputs for one command. The CLI passes noticeAccepted true: it prints the egress notice instead (SEC-16c). */
+export const policyFor = (c: Pick<Config, 'provider' | 'geminiTier' | 'blockCloud'>, visibility: Policy['visibility'], noticeAccepted = true): Policy =>
+  ({ provider: c.provider, tier: c.geminiTier, visibility, cloudBlocked: c.blockCloud, noticeAccepted });
 
 /** 04 section 3.9.1: runs before any snapshot row exists and again before every model call. */
 export function gate(p: Policy): void {

@@ -5,7 +5,7 @@
 // words) and whose generated answers are SCRIPTED, never real Gemini output; they live in a temporary folder and are
 // replayed with no key and no network.
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -487,9 +487,27 @@ describe('cha ask input checks (FR-32, SEC-06)', () => {
     expect(JSON.parse(r.out)).toMatchObject({ error: { kind: 'policy', code: 'no_api_key' } });
     expect(calls).toHaveLength(0);
   });
+
+  it('TC-119 (C): a key in the repository\'s .vscode/settings.json is ignored; only GEMINI_API_KEY counts (SEC-17)', async () => {
+    const copy = join(dir, 'settings-repo');
+    cpSync(CONTENT, copy, { recursive: true });
+    mkdirSync(join(copy, '.vscode'), { recursive: true });
+    writeFileSync(join(copy, '.vscode', 'settings.json'), JSON.stringify({ 'cha.geminiApiKey': fakeKey(), 'cha.apiKey': fakeKey() }));
+    stubEmbedder();
+    calls = [];
+    const cwd = process.cwd();
+    process.chdir(copy);
+    try {
+      const r = await cha(['index', '--repo', copy, '--sha', P, '--visibility', 'public', '--db', join(dir, 'settings.sqlite'), '--json'],
+        { ...ENV(), CHA_LLM_MODE: 'record' });
+      expect(r.code).toBe(2);
+      expect(JSON.parse(r.out)).toMatchObject({ error: { kind: 'policy', code: 'no_api_key' } });
+    } finally { process.chdir(cwd); }
+    expect(calls).toHaveLength(0);
+  });
 });
 
-/** TC-68 (ask): the documented shape of `cha ask --json` (AskResult, answer.ts), kept here for Ajv (spec-answer G2). */
+/** TC-68 (ask): the documented shape of `cha ask --json` (AskResult, answer.ts), kept here for Ajv (04 section 5.3). */
 const ASK_OUTPUT_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['qa_id', 'snapshot', 'refused', 'claims', 'unsupported', 'refusal', 'notice'],
   properties: {

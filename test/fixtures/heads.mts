@@ -2,7 +2,7 @@
 // If one changes, the fixture builder changed: update it here deliberately, together with the counts it moves.
 export const HEADS = {
   history: 'af0eade17a4cfabd51b19075c25cc8045a2dda68',
-  content: '4bba8619b2f40de74861c61fbfba52a2f680071b', // P
+  content: 'c0f8a085610f53b00d18154e2f88ba2d868a6dc3', // P
   'repo-config': 'bf4facd17912bdc4eaa0658408ba2464f60e4129',
 };
 

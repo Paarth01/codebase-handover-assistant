@@ -28,7 +28,7 @@ export function vectorCeilingWarning(chunks: number, dim: number): { code: 'vect
   return floats > VECTOR_CEILING ? { code: 'vector_ceiling', floats, ceiling: VECTOR_CEILING } : undefined;
 }
 
-/** What the embedding stage needs; the CLI's IndexContext is a superset. */
+/** What the embedding stage needs; ingest.ts's IndexContext is a superset. */
 export interface EmbedContext {
   db: Database;
   snapshot: RepoRow;
