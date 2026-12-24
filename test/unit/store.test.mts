@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  assertFtsInSync, Db, ftsSearch, getChunks, getSnapshot, indexedLineCount, insertChunks, insertFiles, insertQaLog, latestReadySnapshot,
-  loadVectors, open, pendingChunks, replaceAuthorship, setEmbeddings, setStats, setStatus, shownAnswer, tx, upsertSnapshot,
+  acceptNotice, assertFtsInSync, Db, ftsSearch, getChunks, getSnapshot, indexedLineCount, insertChunks, insertFiles, insertQaLog,
+  latestReadySnapshot, loadVectors, noticeAcceptedAt, open, pendingChunks, replaceAuthorship, SCHEMA, setEmbeddings, setStats, setStatus, shownAnswer, tx,
+  upsertSnapshot,
   type AuthorshipRow, type ChunkRow, type Database, type FileRow, type NewSnapshot, type QaLogRow, type RepoRow,
 } from '../../src/core/store.js';
 
@@ -88,6 +89,20 @@ describe('open (04 section 4.5, CHA-11)', () => {
       writer.exec('ROLLBACK');
       writer.close();
     }
+  });
+
+  it('indexing opens in WAL mode with synchronous NORMAL; a read path keeps the file\'s journal mode and FULL (TC-125, gate B)', () => {
+    const pragmas = (d: Database) => ({ ...(d.prepare('PRAGMA journal_mode').get() as object), ...(d.prepare('PRAGMA synchronous').get() as object) });
+    expect(pragmas(db)).toEqual({ journal_mode: 'wal', synchronous: 1 });
+    db.close();
+    db = open(join(dir, 'repo.sqlite'), { create: false });
+    expect(pragmas(db)).toEqual({ journal_mode: 'wal', synchronous: 2 }); // WAL is a property of the file
+    db.close();
+    const legacy = new Db(join(dir, 'legacy.sqlite')); // a file indexed before WAL: rollback journal
+    legacy.exec(SCHEMA);
+    legacy.close();
+    db = open(join(dir, 'legacy.sqlite'), { create: false });
+    expect(pragmas(db)).toEqual({ journal_mode: 'delete', synchronous: 2 });
   });
 
   it('fails on a file that is not SQLite, and releases it', () => {
@@ -274,6 +289,19 @@ describe('embeddings (FR-07, 04 section 4.4)', () => {
     expect([...matrix]).toEqual(vectors.flatMap((v) => [...v.vector]));
   });
 
+  it('loads more than one 5,000-row page in key order, not row ID order, each chunk once (keyset paging, CHA-87)', async () => {
+    const snap = upsertSnapshot(db, SNAP);
+    const [fileId] = insertFiles(db, snap.id, [{ path: 'A.java', module: '(root)', language: 'java', size_bytes: 1, line_count: 9_999, skip_reason: null, in_index_prefix: 1 }]).values();
+    const n = 5_003; // row IDs ascend as the start lines descend, and every key shares its path, so the seek compares the later columns
+    insertChunks(db, snap.id, Array.from({ length: n }, (_, i) => chunk(fileId!, 'A.java', n - i, n - i, 'x')));
+    const rows = db.prepare('SELECT id, start_line FROM chunks ORDER BY path, start_line, end_line, kind').all() as { id: number; start_line: number }[];
+    setEmbeddings(db, snap, rows.map((r) => ({ id: r.id, vector: new Float32Array([r.start_line, 0, 0, 1]) })));
+    const { ids, matrix } = await loadVectors(db, snap.id, KEY);
+    expect([...ids]).toEqual(rows.map((r) => r.id));
+    expect(Array.from({ length: n }, (_, i) => matrix[i * 4])).toEqual(rows.map((r) => r.start_line));
+    expect(rows[0]!.id).toBeGreaterThan(rows.at(-1)!.id);
+  });
+
   it('a 768-dimension vector is a 3,072-byte BLOB that reads back exactly (TC-09 a)', async () => {
     const snap = upsertSnapshot(db, { ...SNAP, embed_dim: 768 });
     const [fileId] = insertFiles(db, snap.id, [{ path: 'A.java', module: '(root)', language: 'java', size_bytes: 1, line_count: 1, skip_reason: null, in_index_prefix: 1 }]).values();
@@ -301,7 +329,7 @@ describe('embeddings (FR-07, 04 section 4.4)', () => {
 });
 
 describe('authors and file authorship (FR-10, SEC-13)', () => {
-  it('replaces the snapshot rows in one transaction and derives revisions from non-bot changes', () => {
+  it('replaces the snapshot rows and derives revisions from non-bot changes', async () => {
     const { snap } = snapshotWithChunks();
     const h = (c: string) => c.repeat(64);
     const authors = [
@@ -313,27 +341,65 @@ describe('authors and file authorship (FR-10, SEC-13)', () => {
       { ...share, path: 'src/owner/Owner.java', email_hash: h('a'), created_file: 1, changes: 3 },
       { ...share, path: 'src/owner/Owner.java', email_hash: h('b'), changes: 2 },
     ];
-    replaceAuthorship(db, snap.id, [...authors], rows);
-    replaceAuthorship(db, snap.id, [...authors], rows); // a re-run rewrites, never duplicates
+    await replaceAuthorship(db, snap.id, [...authors], rows);
+    await replaceAuthorship(db, snap.id, [...authors], rows); // a re-run rewrites, never duplicates
     expect(db.prepare('SELECT id, display_name FROM authors ORDER BY id').all().map((r) => r.display_name)).toEqual(['Avery Lane', 'dependabot[bot]']);
     expect(count('SELECT count(*) AS n FROM file_authorship')).toBe(2);
     expect(db.prepare('SELECT path, revisions FROM files ORDER BY path').all())
       .toEqual([{ path: 'src/owner/Owner.java', revisions: 3 }, { path: 'src/vet/Vet.java', revisions: 0 }]);
   });
 
-  it('rejects an e-mail-like display name, and an unknown path without keeping partial rows', () => {
+  it('rejects an e-mail-like display name, and an unknown path without keeping that batch\'s rows (a re-run rewrites the rest)', async () => {
     const { snap } = snapshotWithChunks();
     const author = { display_name: 'x', email_hash: 'c'.repeat(64), is_bot: 0, first_commit_at: 1, last_commit_at: 1 } as const;
-    expect(() => replaceAuthorship(db, snap.id, [{ ...author, display_name: 'someone@fixture.invalid' }], [])).toThrow(/CHECK/);
-    expect(() => replaceAuthorship(db, snap.id, [author], [{
-      path: 'gone.java', email_hash: 'c'.repeat(64), created_file: 1, changes: 1, others_changes: 0, lines_added: 0, lines_deleted: 0, last_change_at: 1,
-    }])).toThrow(/unknown file or author/);
+    await expect(replaceAuthorship(db, snap.id, [{ ...author, display_name: 'someone@fixture.invalid' }], [])).rejects.toThrow(/CHECK/);
     expect(count('SELECT count(*) AS n FROM authors')).toBe(0);
+    await expect(replaceAuthorship(db, snap.id, [author], [{
+      path: 'gone.java', email_hash: 'c'.repeat(64), created_file: 1, changes: 1, others_changes: 0, lines_added: 0, lines_deleted: 0, last_change_at: 1,
+    }])).rejects.toThrow(/unknown file or author/);
+    // CHA-83 (NFR-17): the rows go in 500-row transactions, so the authors stay; the stage fails the snapshot, and its re-run
+    // deletes and rewrites them (derived data, unused until ready).
+    expect(count('SELECT count(*) AS n FROM file_authorship')).toBe(0);
+  });
+
+  it('writes more than 500 rows in 500-row batches: a failure in batch 2 keeps batch 1 only; a re-run writes every row once (B1-3)', async () => {
+    const { snap } = snapshotWithChunks();
+    const authors = Array.from({ length: 501 }, (_, i) => ({
+      display_name: `Author ${i}`, email_hash: i.toString(16).padStart(64, '0'), is_bot: 0, first_commit_at: i, last_commit_at: i,
+    }) as const);
+    const rows: AuthorshipRow[] = authors.flatMap((a) => ['src/owner/Owner.java', 'src/vet/Vet.java'].map((path) => ({
+      path, email_hash: a.email_hash, created_file: 0, changes: 1, others_changes: 0, lines_added: 0, lines_deleted: 0, last_change_at: 1,
+    }) as const));
+    expect(rows).toHaveLength(1002); // batches of 500, 500 and 2
+    const bad = rows.map((r, i) => (i === 700 ? { ...r, path: 'gone.java' } : r));
+    await expect(replaceAuthorship(db, snap.id, authors, bad)).rejects.toThrow(/gone\.java names an unknown file or author/);
+    expect(count('SELECT count(*) AS n FROM file_authorship')).toBe(500);
+    expect(count('SELECT max(author_id) - min(author_id) AS n FROM file_authorship')).toBe(249); // rows 0-499: authors 0-249, both files
+    await replaceAuthorship(db, snap.id, authors, rows);
+    expect(count('SELECT count(*) AS n FROM file_authorship')).toBe(1002);
+    expect(count('SELECT count(DISTINCT file_id || \':\' || author_id) AS n FROM file_authorship')).toBe(1002);
+    expect(db.prepare('SELECT path, revisions FROM files ORDER BY path').all())
+      .toEqual([{ path: 'src/owner/Owner.java', revisions: 501 }, { path: 'src/vet/Vet.java', revisions: 501 }]);
   });
 });
 
 describe('W0 shim', () => {
   it('Db is the node:sqlite class that open() uses', () => {
     expect(db).toBeInstanceOf(Db);
+  });
+});
+
+describe('egress notice acceptance (SEC-16c, 04 section 3.13.7)', () => {
+  const notices = () => (db.prepare('SELECT cloud_notice_at AS t FROM repos ORDER BY id').all() as { t: number | null }[]).map((r) => r.t);
+
+  it('is per database file: null until accepted, then the first acceptance on every row, and later snapshots are covered', () => {
+    expect(noticeAcceptedAt(db)).toBeNull(); // no row at all
+    upsertSnapshot(db, SNAP);
+    expect(noticeAcceptedAt(db)).toBeNull();
+    acceptNotice(db, 1000);
+    expect([noticeAcceptedAt(db), notices()]).toEqual([1000, [1000]]);
+    acceptNotice(db, 2000); // a second acceptance does not overwrite the first
+    upsertSnapshot(db, { ...SNAP, index_prefix: 'src' }); // its row keeps NULL; the max() read covers it (design F1 D3)
+    expect([noticeAcceptedAt(db), notices()]).toEqual([1000, [1000, null]]);
   });
 });

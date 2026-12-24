@@ -214,10 +214,20 @@ export function open(file: string, { create }: { create: boolean }): Database {
     db.exec('PRAGMA foreign_keys = ON');
     probeFts5(db);
     const { user_version: v } = db.prepare('PRAGMA user_version').get() as { user_version: number };
-    if (v !== 0 && v !== SCHEMA_VERSION) throw new ChaError('conflict', 'schema_mismatch', 'Purge and re-index');
+    // purgePlan refuses this file too (SEC-09: only user_version 1 is CHA's), so the advice is to delete it by hand.
+    // ponytail: until a schema 2 exists, any other version is a file CHA cannot tell from a foreign one; migrate then.
+    if (v !== 0 && v !== SCHEMA_VERSION) {
+      throw new ChaError('conflict', 'schema_mismatch', `Database ${file} has schema version ${v}, not ${SCHEMA_VERSION}: another CHA version `
+        + 'wrote it, and purge refuses it. Delete the file by hand, then index again.');
+    }
     // Only indexing may write the schema: a read path never adds CHA's tables to some other SQLite file.
     if (v === 0 && !create) throw new ChaError('not_found', 'not_indexed', 'Repository not indexed');
-    if (create) db.exec(SCHEMA); // idempotent; a read path (v = 1 here, tables unchanged since W0) writes nothing, so no write lock
+    // NFR-17 (TC-125, Week 4 gate B): with the default rollback journal and synchronous FULL, every COMMIT waited for disk
+    // flushes on the extension host's thread (up to about 350 ms on the Windows laptop). WAL with synchronous NORMAL flushes
+    // only at checkpoints: a power loss can drop the last commits (FR-08's re-run redoes them), never corrupt the file. WAL
+    // is a property of the file, so only indexing sets it; a read path writes at most one qa_log row and keeps FULL.
+    // SCHEMA is idempotent; a read path (v = 1 here, tables unchanged since W0) writes nothing, so no write lock.
+    if (create) db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ${SCHEMA}`);
     return db;
   } catch (e) {
     db.close();
@@ -466,6 +476,8 @@ const PACK_FILE = /^[A-Za-z0-9._-]+-v[0-9]+\.md$/;
  * regular file that opens read-only with user_version 1 and a repos table, the pack folder (if any) is a real folder (not
  * a link) holding only regular files named <name>-v<n>.md, and each journal path is a regular file. A hot journal is
  * rolled back first; any other SQLite error (a writer holding the file past the busy timeout) is rethrown as it is.
+ * ponytail: a writer blocks the check only in a file still in rollback-journal mode (indexed before WAL); a WAL file's writer
+ * never blocks a reader, so its -wal and -shm are listed and, on Windows, their delete fails with purge_incomplete.
  */
 export function purgePlan(dbFile: string): string[] {
   const stat = (p: string) => lstatSync(p, { throwIfNoEntry: false });
@@ -480,6 +492,7 @@ export function purgePlan(dbFile: string): string[] {
     const js = stat(p);
     if (js && !js.isFile()) throw refuse(`${p} is not a regular file`);
   }
+  const walBefore = stat(`${dbFile}-wal`) !== undefined;
   const isCha = (readOnly: boolean) => {
     const db = new Db(dbFile, { readOnly, timeout: 5_000 });
     try {
@@ -505,6 +518,9 @@ export function purgePlan(dbFile: string): string[] {
     }
   }
   if (!cha) throw refuse('not a CHA database (SQLite with user_version 1 and a repos table)');
+  // A read-only connection to a WAL file creates its -wal and -shm and, closing last, leaves them (SQLite). The file is CHA's
+  // now, so a read-write open, as every cha command makes, removes them again unless another connection holds the file.
+  if (!walBefore && stat(`${dbFile}-wal`)) isCha(false);
   const plan: string[] = [];
   const packs = dbFile.replace(/\.sqlite$/, '.packs');
   const ps = stat(packs);
@@ -619,15 +635,18 @@ export function setEmbeddings(db: Database, snapshot: RepoRow, rows: { id: numbe
   });
 }
 
-/** The snapshot's chunks that hold a vector (NFR-10 counts, NFR-18 ceiling). */
-export function embeddedCount(db: Database, snapshotId: number): number {
-  return (db.prepare('SELECT count(embedding) AS n FROM chunks WHERE repo_id = ?').get(snapshotId) as { n: number }).n;
+/** The snapshot's chunks and how many hold a vector (NFR-10 counts, NFR-18 ceiling, the embed stage's progress). */
+export function chunkCounts(db: Database, snapshotId: number): { chunks: number; embedded: number } {
+  return db.prepare('SELECT count(*) AS chunks, count(embedding) AS embedded FROM chunks WHERE repo_id = ?').get(snapshotId) as
+    { chunks: number; embedded: number };
 }
 
 /**
  * 04 sections 3.7 and 4.4: the snapshot's vectors as one contiguous row-major matrix plus chunk IDs, in the
- * fixed order path, start_line, end_line, kind. Reads pages of 5,000 rows and yields between them (NFR-17).
- * Fails with reindex_needed if any embedded chunk of the snapshot has other embedding settings (FR-07).
+ * fixed order path, start_line, end_line, kind. Reads pages of 5,000 rows and yields between them (NFR-17); each page seeks
+ * past the last row's key (unique per snapshot) in chunks_order, so the read is O(n), where OFFSET re-walked every row before
+ * it (CHA-87: 345-696 ms steps at 50,000 vectors). Fails with reindex_needed if any embedded chunk of the snapshot has other
+ * embedding settings (FR-07).
  */
 export async function loadVectors(db: Database, snapshotId: number, e: EmbeddingKey): Promise<{ ids: Int32Array; matrix: Float32Array }> {
   const { embedded, matching } = db.prepare(`SELECT count(embedding) AS embedded,
@@ -636,18 +655,25 @@ export async function loadVectors(db: Database, snapshotId: number, e: Embedding
   if (embedded !== matching) {
     throw new ChaError('conflict', 'reindex_needed', 'The embedding model, dimension or prefix version changed: re-index this repository.');
   }
-  const page = db.prepare(`SELECT id, embedding FROM chunks
+  const page = db.prepare(`SELECT id, embedding, path, start_line, end_line, kind FROM chunks
                            WHERE repo_id = ? AND embed_model = ? AND embed_dim = ? AND embed_prefix_version = ?
-                           ORDER BY path, start_line, end_line, kind LIMIT ? OFFSET ?`);
+                             AND (path, start_line, end_line, kind) > (?, ?, ?, ?)
+                           ORDER BY path, start_line, end_line, kind LIMIT ?`);
   const ids = new Int32Array(matching);
   const matrix = new Float32Array(matching * e.dim);
   const PAGE = 5_000;
-  for (let offset = 0; offset < matching; offset += PAGE) {
-    const rows = page.all(snapshotId, e.model, e.dim, e.prefixVersion, PAGE, offset) as { id: number; embedding: Uint8Array }[];
+  let after: (string | number)[] = ['', 0, 0, '']; // below every row's key: start_line >= 1
+  for (let offset = 0; offset < matching;) {
+    const rows = page.all(snapshotId, e.model, e.dim, e.prefixVersion, ...after, Math.min(PAGE, matching - offset)) as
+      { id: number; embedding: Uint8Array; path: string; start_line: number; end_line: number; kind: string }[];
+    if (rows.length === 0) break; // the rows changed since the count: what was read stays, as with any concurrent write
     rows.forEach((r, i) => {
       ids[offset + i] = r.id;
       matrix.set(new Float32Array(r.embedding.slice().buffer), (offset + i) * e.dim); // copy: no alignment assumption
     });
+    const last = rows.at(-1)!;
+    after = [last.path, last.start_line, last.end_line, last.kind];
+    offset += rows.length;
     await yieldToLoop();
   }
   return { ids, matrix };
@@ -661,31 +687,38 @@ export interface AuthorshipRow {
 }
 
 /**
- * Git mining output is derived data: deleted and rewritten for the snapshot in one transaction (04 section
- * 3.4.6). Pass authors in history order, oldest first, so lower author IDs mean "first seen" (3.6.2). Each
- * authorship row must name a `files` path and an author in `authors`. `files.revisions` becomes the file's
- * non-bot commits: each commit has one author, so that is the sum of non-bot authors' changes.
+ * Git mining output is derived data, unused until the snapshot is ready: deleted and rewritten for the snapshot (04
+ * section 3.4.6), the authorship rows in transactions of 500 with a yield between them (NFR-17, R-26 ladder: one
+ * transaction of 5,000 rows held the extension host for about 0.2 s in TC-125, CHA-83). A failure part-way fails the
+ * snapshot, and the re-run deletes and rewrites again (FR-08). Pass authors in history order, oldest first, so lower author
+ * IDs mean "first seen" (3.6.2). Each authorship row must name a `files` path and an author in `authors`. `files.revisions`
+ * becomes the file's non-bot commits: each commit has one author, so that is the sum of non-bot authors' changes.
  */
-export function replaceAuthorship(db: Database, snapshotId: number, authors: AuthorRow[], rows: AuthorshipRow[]): void {
+export async function replaceAuthorship(db: Database, snapshotId: number, authors: AuthorRow[], rows: AuthorshipRow[]): Promise<void> {
   tx(db, () => {
     db.prepare('DELETE FROM file_authorship WHERE repo_id = ?').run(snapshotId);
     db.prepare('DELETE FROM authors WHERE repo_id = ?').run(snapshotId);
     const author = db.prepare(`INSERT INTO authors (repo_id, display_name, email_hash, is_bot, first_commit_at, last_commit_at)
                                VALUES (?, ?, ?, ?, ?, ?)`);
     for (const a of authors) author.run(snapshotId, a.display_name, a.email_hash, a.is_bot, a.first_commit_at, a.last_commit_at);
-    const share = db.prepare(`INSERT INTO file_authorship (repo_id, file_id, author_id, created_file, changes, others_changes,
-                                                           lines_added, lines_deleted, last_change_at)
-                              SELECT f.repo_id, f.id, a.id, ?, ?, ?, ?, ?, ? FROM files f JOIN authors a ON a.repo_id = f.repo_id
-                              WHERE f.repo_id = ? AND f.path = ? AND a.email_hash = ?`);
-    for (const r of rows) {
-      const { changes } = share.run(r.created_file, r.changes, r.others_changes, r.lines_added, r.lines_deleted, r.last_change_at,
-        snapshotId, r.path, r.email_hash);
-      if (Number(changes) !== 1) throw new Error(`Authorship row for ${r.path} names an unknown file or author`);
-    }
-    db.prepare(`UPDATE files SET revisions = (SELECT coalesce(sum(fa.changes), 0) FROM file_authorship fa
-                  JOIN authors a ON a.id = fa.author_id WHERE fa.file_id = files.id AND a.is_bot = 0)
-                WHERE repo_id = ?`).run(snapshotId);
   });
+  const share = db.prepare(`INSERT INTO file_authorship (repo_id, file_id, author_id, created_file, changes, others_changes,
+                                                         lines_added, lines_deleted, last_change_at)
+                            SELECT f.repo_id, f.id, a.id, ?, ?, ?, ?, ?, ? FROM files f JOIN authors a ON a.repo_id = f.repo_id
+                            WHERE f.repo_id = ? AND f.path = ? AND a.email_hash = ?`);
+  for (let i = 0; i < rows.length; i += 500) {
+    await yieldToLoop();
+    tx(db, () => {
+      for (const r of rows.slice(i, i + 500)) {
+        const { changes } = share.run(r.created_file, r.changes, r.others_changes, r.lines_added, r.lines_deleted, r.last_change_at,
+          snapshotId, r.path, r.email_hash);
+        if (Number(changes) !== 1) throw new Error(`Authorship row for ${r.path} names an unknown file or author`);
+      }
+    });
+  }
+  db.prepare(`UPDATE files SET revisions = (SELECT coalesce(sum(fa.changes), 0) FROM file_authorship fa
+                JOIN authors a ON a.id = fa.author_id WHERE fa.file_id = files.id AND a.is_bot = 0)
+              WHERE repo_id = ?`).run(snapshotId);
 }
 
 /** One author's authorship inputs and DOA results on one file (04 section 4.2). */
@@ -703,7 +736,8 @@ export function shares(db: Database, snapshotId: number): Share[] {
 /**
  * Analysis output is derived data (04 section 3.4.6): in one transaction, clears the snapshot's DOA columns, then sets
  * the given rows. Rows not given (bots, files outside DOA scope) keep doa NULL, doa_norm NULL and is_doa_author 0.
- * ponytail: one transaction for every row, like replaceAuthorship; batch by 500 with a yield if NFR-17's stall test flags it.
+ * ponytail: one transaction for every row (about 60 ms in TC-125's 5,000-file analysis stage, CHA-83); batch by 500 with a
+ * yield, as replaceAuthorship does, if NFR-17's stall test flags the analysis stage on a larger repository.
  */
 export function setDoa(db: Database, snapshotId: number,
   rows: { file_id: number; author_id: number; doa: number; doa_norm: number; is_doa_author: 0 | 1 }[]): void {
@@ -749,4 +783,17 @@ export function sqliteProbe(file: string) {
     db.close();
     rmSync(file, { force: true });
   }
+}
+
+/**
+ * SEC-16c (04 section 3.13.7): when the egress notice was accepted for this database file's repository, or null. Read as the
+ * max over every row, so snapshots created after the acceptance are covered; Purge deletes the file and so asks again.
+ */
+export function noticeAcceptedAt(db: Database): number | null {
+  return (db.prepare('SELECT max(cloud_notice_at) AS t FROM repos').get() as { t: number | null }).t;
+}
+
+/** Records an acceptance on every snapshot without one (the extension's notice; the CLI keeps no memory, SEC-16c). */
+export function acceptNotice(db: Database, at = Date.now()): void {
+  db.prepare('UPDATE repos SET cloud_notice_at = ? WHERE cloud_notice_at IS NULL').run(at);
 }

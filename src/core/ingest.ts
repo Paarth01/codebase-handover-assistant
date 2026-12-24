@@ -3,7 +3,7 @@
 // The embedding stage, the only one that sends anything off the machine, is embed.ts. indexSnapshot runs every stage
 // in order for both front ends (FR-50).
 import { join, posix, resolve } from 'node:path';
-import { setImmediate as yieldToLoop } from 'node:timers/promises';
+import { setImmediate as yieldToLoop, setTimeout as nextTurn } from 'node:timers/promises';
 import { Language, Parser, Query, type Node, type Tree } from 'web-tree-sitter';
 import { analyse } from './analysis';
 import { ChaError, isFullSha, prefixVersion, safeRelPath, wildcardMatch, type Config } from './config';
@@ -12,7 +12,7 @@ import { blobReader, commitTimeMs, lsTree, repoRoot, resolveCommit, type TreeEnt
 import { mine } from './gitmine';
 import { gate, redact, type Policy } from './redact';
 import {
-  assertFtsInSync, getSnapshot, insertChunks, insertFiles, open, setStats, setStatus, upsertSnapshot, type ChunkRow, type Database,
+  acceptNotice, assertFtsInSync, getSnapshot, insertChunks, insertFiles, open, setStats, setStatus, upsertSnapshot, type ChunkRow, type Database,
   type FileRow, type RepoRow, type SkipReason, type Visibility,
 } from './store';
 
@@ -155,6 +155,20 @@ export interface StageContext {
   root: string;
   config: Pick<Config, 'moduleRoot' | 'indexPrefix' | 'vendorPatterns'>;
   stats: Record<string, unknown>;
+  signal?: AbortSignal; // Cancel: checked at every batch boundary (04 section 3.4.6)
+  progress?: (fraction: number) => void; // the running stage's share done, 0-1; set by runStages
+}
+
+const cancelled = () => new ChaError('cancelled', 'cancelled', 'Indexing was cancelled; a re-run resumes.');
+
+/**
+ * A batch boundary (04 sections 3.4.6 and 3.4.7; CHA-83): Cancel stops here, outside any transaction, and the stage reports
+ * its share done. ponytail: no explicit yield here; the file loops yield on each blob read (a cat-file stdout event). Add
+ * `await yieldToLoop()` in the callers if TC-125 ever flags inventory or chunk.
+ */
+function boundary(ctx: Pick<StageContext, 'signal' | 'progress'>, done: number, total: number): void {
+  if (ctx.signal?.aborted) throw cancelled();
+  ctx.progress?.(done / total);
 }
 
 /** A file the chunk stage reads: not skipped and under the index prefix. */
@@ -171,7 +185,8 @@ export async function inventory(ctx: StageContext): Promise<IndexedFile[]> {
   const rows: FileRow[] = [];
   const reader = blobReader(root);
   try {
-    for (const e of await lsTree(root, snapshot.sha)) {
+    const entries = await lsTree(root, snapshot.sha);
+    for (const [k, e] of entries.entries()) {
       let skip = pathSkip(e, config.vendorPatterns);
       let lineCount: number | null = null;
       if (!skip) {
@@ -185,6 +200,7 @@ export async function inventory(ctx: StageContext): Promise<IndexedFile[]> {
         path: e.path, module: moduleOf(e.path, config.moduleRoot), language: languageOf(e.path), size_bytes: e.size ?? 0,
         line_count: lineCount, skip_reason: skip, in_index_prefix: underPrefix(e.path, config.indexPrefix) ? 1 : 0,
       });
+      boundary(ctx, k + 1, entries.length);
     }
   } finally {
     reader.close();
@@ -388,7 +404,7 @@ export async function chunkFiles(ctx: Omit<StageContext, 'config'>, files: Index
   const pending: ChunkRow[] = [];
   const reader = blobReader(root);
   try {
-    for (const f of files) {
+    for (const [k, f] of files.entries()) {
       const text = decode(await reader.read(snapshot.sha, f.path));
       const lines = splitLines(text);
       const redacted = splitLines((await redact(text, f.path)).text);
@@ -408,6 +424,7 @@ export async function chunkFiles(ctx: Omit<StageContext, 'config'>, files: Index
         insertChunks(db, snapshot.id, pending.splice(0, BATCH_ROWS));
         await yieldToLoop();
       }
+      boundary(ctx, k + 1, files.length);
     }
     insertChunks(db, snapshot.id, pending);
   } finally {
@@ -431,6 +448,7 @@ export interface IndexRequest {
   config: Config;
   salt: string; // the author e-mail HMAC key (SEC-13): CHA_SALT in the CLI, SecretStorage in the extension
   wasm: WasmPaths;
+  noticeAt?: number; // SEC-16c: when the extension's egress notice was accepted, recorded before any model call (CHA-82 D2-A)
 }
 
 export interface IndexContext {
@@ -444,7 +462,8 @@ export interface IndexContext {
   files: IndexedFile[]; // set by the inventory stage, read by the chunk stage
   stats: Record<string, unknown>; // stages add counts; durations go to stats.stage_ms
   warnings: object[]; // confidence warnings (04 section 3.6.5)
-  signal?: AbortSignal; // checked between stages; mine and embedChunks also check it inside
+  signal?: AbortSignal; // Cancel: checked between stages and at every batch boundary (files, commits, embedding batches)
+  progress?: (fraction: number) => void; // the running stage's share done, 0-1; set by runStages
 }
 type Stage = (ctx: IndexContext) => void | Promise<void>;
 
@@ -457,22 +476,40 @@ const STAGES: [name: string, run: Stage][] = [
   ['embed', embedChunks],
 ];
 
-/** Stage name and the share of stages done, after each stage (stage-level; per batch with CHA-83). */
+/**
+ * The running stage and the overall share done, 0-100 (CHA-83): at each stage's start, at batch boundaries whenever the
+ * whole percent changes, and ('embed', 100) at the end. Stages weigh equally.
+ * ponytail: equal stage weights, so the percentage moves unevenly (embedding dominates live runs); weight by stats.stage_ms if
+ * the pace matters. Mining reports nothing inside the stage: the log's length is unknown until it is read.
+ */
 export type IndexProgress = (stage: string, percent: number) => void;
 
 /** The stages on a snapshot row that is not ready. On any error the row becomes failed with the code; a re-run resumes (FR-08). */
 async function runStages(ctx: IndexContext, onProgress?: IndexProgress): Promise<void> {
   const stageMs: Record<string, number> = {};
   ctx.stats.stage_ms = stageMs;
+  let last = '';
+  const report = (stage: string, pct: number) => { // only when the stage or the whole percent changes
+    if (`${stage}:${pct}` === last) return;
+    last = `${stage}:${pct}`;
+    onProgress?.(stage, pct);
+  };
   try {
     for (const [i, [name, run]] of STAGES.entries()) {
-      if (ctx.signal?.aborted) throw new ChaError('cancelled', 'cancelled', 'Indexing was cancelled; a re-run resumes.');
+      // NFR-17 (TC-125): a timer turn between stages, so one stage's last synchronous step (mine's tail) and the next stage's
+      // first (analysis, which is synchronous) never form one. Not setImmediate: a stage that ends in an I/O callback would
+      // run the next one in the same loop turn's check phase, before any timer or host message.
+      await nextTurn(0);
+      if (ctx.signal?.aborted) throw cancelled();
+      const at = (f: number) => Math.floor((100 * (i + Math.min(f, 1))) / STAGES.length);
+      ctx.progress = (f) => report(name, at(f));
+      report(name, at(0));
       const start = performance.now();
       await run(ctx);
       stageMs[name] = Math.round(performance.now() - start);
       setStats(ctx.db, ctx.snapshot.id, ctx.stats, ctx.warnings);
-      onProgress?.(name, Math.round((100 * (i + 1)) / STAGES.length));
     }
+    report(STAGES[STAGES.length - 1]![0], 100);
     setStatus(ctx.db, ctx.snapshot.id, 'ready');
   } catch (e) {
     setStatus(ctx.db, ctx.snapshot.id, 'failed', e instanceof ChaError ? e.code : 'internal_error');
@@ -501,6 +538,7 @@ export async function indexSnapshot(req: IndexRequest, policy: Policy, onProgres
   const root = await repoRoot(req.repo);
   if ((await resolveCommit(root, req.sha)) !== req.sha) throw new ChaError('invalid', 'sha_not_found', `${req.sha} is not a commit in ${root}.`);
   const commitTime = await commitTimeMs(root, req.sha);
+  if (signal?.aborted) throw cancelled(); // a Cancel during the git checks: no file and no row
   const key = resolve(req.dbFile);
   if (running.has(key)) throw new ChaError('conflict', 'index_running', 'This repository is being indexed already: wait for that run to end.');
   running.add(key);
@@ -514,6 +552,7 @@ export async function indexSnapshot(req: IndexRequest, policy: Policy, onProgres
         embed_prefix_version: prefixVersion(config.provider, config.embeddingModel),
         grammar_versions: GRAMMAR_VERSIONS, module_root: config.moduleRoot, index_prefix: config.indexPrefix,
       });
+      if (req.noticeAt !== undefined) acceptNotice(db, req.noticeAt); // on the row before the stages' first model call
       if (snapshot.status !== 'ready') {
         await runStages({ db, snapshot, root, config, salt: req.salt, policy, wasm: req.wasm, files: [], stats: {}, warnings: [], signal }, onProgress);
       }

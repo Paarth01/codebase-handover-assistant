@@ -64,8 +64,9 @@ export function fuse<T extends ChunkKey>(fts: T[], vec: T[]): Fused<T>[] {
  * come back too, for qa_log.redactions (SEC-10, Week 2 D19); `onRedactions` gets them before the embedding call, so a
  * caller still has them when that call fails. `ranked` is the whole fused list (both top-20 lists, with each chunk's
  * ranks), from which qa_log keeps what per-list hit@8 needs (CHA-43); `hits` is its top 8.
- * ponytail: vectors load from the database on every call; the extension (M3) caches one snapshot's matrix and drops it
- * on re-index, purge or deactivate (04 section 3.7).
+ * ponytail: vectors load from the database on every call, in the extension too (no vector cache: Week 3 E6, Week 4 F10).
+ * Caching one snapshot's matrix, dropped on re-index, purge or deactivate (04 section 3.7), is the upgrade path if CHA-87's
+ * loadVectors median exceeds 1 s.
  */
 export async function search(db: Database, snapshot: RepoRow, question: string, policy: Policy, signal?: AbortSignal,
     onRedactions?: (counts: Record<string, number>) => void):

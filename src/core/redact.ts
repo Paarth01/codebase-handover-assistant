@@ -105,6 +105,17 @@ export interface Policy {
 export const policyFor = (c: Pick<Config, 'provider' | 'geminiTier' | 'blockCloud'>, visibility: Policy['visibility'], noticeAccepted = true): Policy =>
   ({ provider: c.provider, tier: c.geminiTier, visibility, cloudBlocked: c.blockCloud, noticeAccepted });
 
+/** SEC-16c: the data terms the egress notice links (06 section 8.2 step 4 checks the page by hand). */
+export const GEMINI_TERMS = 'https://aistudio.google.com/docs/terms';
+/**
+ * SEC-16c (03 SEC-16): the one egress notice, the extension's modal and the CLI's standard error (the same words). The tier
+ * sentences restate 04 section 3.9.1 and 07 R-12; the student re-checks them against the live Gemini pages before M3.
+ */
+export const egressNotice = (tier: Config['geminiTier']): string =>
+  `Redacted chunk text and questions are sent to the Gemini API (declared tier ${tier}). ${tier === 'paid'
+    ? 'The paid tier keeps prompts for 55 days for abuse monitoring.'
+    : 'The unpaid tier may use inputs to improve Google products, and people may review them.'}`;
+
 /** 04 section 3.9.1: runs before any snapshot row exists and again before every model call. */
 export function gate(p: Policy): void {
   if (p.provider !== 'gemini') return; // Ollama: loopback enforced in config.ts

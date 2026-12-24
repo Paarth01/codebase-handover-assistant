@@ -4,8 +4,11 @@ import { crc32 } from 'node:zlib';
 // (type stripping) on a fresh checkout as well as through Vitest, esbuild and tsc. Plain node prints one
 // MODULE_TYPELESS_PACKAGE_JSON warning for it (package.json has no "type"); harmless.
 
-/** Deterministic PRNG so the fake secrets are reproducible without committing secret-shaped literals (06 section 3.1). */
-function mulberry32(seed: number) {
+/**
+ * Deterministic PRNG so the fake secrets are reproducible without committing secret-shaped literals (06 section 3.1).
+ * Floats in [0, 1). The peer-study analysis under eval/ reuses it for its recorded seeds (05 section 6.1), so its sequence is pinned.
+ */
+export function mulberry32(seed: number) {
   return () => {
     seed = (seed + 0x6d2b79f5) | 0;
     let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);

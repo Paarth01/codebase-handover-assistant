@@ -66,8 +66,9 @@ describe('store.purgePlan and store.purge (04 section 4.5)', () => {
   it('SEC-09: a hot journal left by a killed index is rolled back, then the database and its journal are purged', () => {
     open(db, { create: true }).close();
     // A writer killed inside a transaction that spilled its cache leaves a hot journal; a read-only open cannot read past it.
+    // Only a file still in rollback-journal mode (indexed before WAL) can have one, so the child switches it back first.
     const child = `const { DatabaseSync } = require('node:sqlite'); const d = new DatabaseSync(${JSON.stringify(db)});
-      d.exec('PRAGMA cache_size = 5; BEGIN; CREATE TABLE spill (x BLOB)');
+      d.exec('PRAGMA journal_mode = DELETE; PRAGMA cache_size = 5; BEGIN; CREATE TABLE spill (x BLOB)');
       const s = d.prepare('INSERT INTO spill VALUES (randomblob(4096))'); for (let i = 0; i < 500; i++) s.run();
       process.kill(process.pid, 'SIGKILL');`;
     spawnSync(process.execPath, ['-e', child]);
@@ -80,7 +81,7 @@ describe('store.purgePlan and store.purge (04 section 4.5)', () => {
     open(db, { create: true }).close();
     const writer = new Db(db);
     try {
-      writer.exec('BEGIN EXCLUSIVE');
+      writer.exec('PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE'); // a rollback-journal file: a WAL writer blocks no reader
       expect(() => purgePlan(db)).toThrow(expect.objectContaining({ errcode: 5 }) as Error); // SQLITE_BUSY after the busy timeout
     } finally {
       writer.close();

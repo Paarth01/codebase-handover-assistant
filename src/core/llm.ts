@@ -37,10 +37,18 @@ export function configure(cfg: Config, apiKey: string | undefined, mode: LlmMode
     // SEC-02 is not built at baseline (07 DL-22); CHA-55 adds the Ollama branch here.
     throw new ChaError('invalid', 'provider_not_built', 'cha.provider: ollama is not built in this version (SEC-02).');
   }
+  requireKey(mode, apiKey);
+  state = { cfg, key: apiKey, mode, dir: resolve(cassetteDir) };
+}
+
+/**
+ * SEC-17 (04 section 3.8): live and record need the caller's key, so the SDK's environment fallback never runs. configure()
+ * checks it; the extension also checks it before configure(), which clears the configuration a running command reads (R1).
+ */
+export function requireKey(mode: LlmMode, apiKey: string | undefined): void {
   if (mode !== 'replay' && !apiKey) {
     throw new ChaError('policy', 'no_api_key', 'No Gemini API key: run "CHA: Set Gemini API Key", or set GEMINI_API_KEY for the CLI.');
   }
-  state = { cfg, key: apiKey, mode, dir: resolve(cassetteDir) };
 }
 
 function configured() {

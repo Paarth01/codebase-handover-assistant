@@ -224,7 +224,10 @@ describe('embedding stage (CHA-19; TC-09, TC-15, SEC-03, SEC-10)', () => {
   });
 
   it('security: SEC-16(c): record and live print the egress notice and the cassette folder; replay sends nothing and prints no notice', () => {
-    expect(recorded.index.err).toContain('notice: redacted chunk text and questions are sent to the Gemini API');
+    expect(recorded.index.err).toContain('cha: notice: Redacted chunk text and questions are sent to the Gemini API (declared tier unpaid). '
+      + 'The unpaid tier may use inputs to improve Google products, and people may review them. Data terms: https://aistudio.google.com/docs/terms\n');
+    // The CLI keeps no memory of acceptance (03 SEC-16c): only the extension records repos.cloud_notice_at.
+    expect(query<{ t: number | null }>(recordDb, 'SELECT cloud_notice_at AS t FROM repos')).toEqual([{ t: null }]);
     expect(recorded.index.err).toContain(`cassettes in ${cassettes}`);
     expect(replayed.index.err).not.toContain('notice:');
     expect(replayed.index.err).toContain('CHA_LLM_MODE=replay');

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { escapeMd, gate, outbound, promptNonce, redact, wrap, wrapQuestion, type Excerpt, type Policy } from '../../src/core/redact.js';
+import {
+  egressNotice, escapeMd, gate, GEMINI_TERMS, outbound, promptNonce, redact, wrap, wrapQuestion, type Excerpt, type Policy,
+} from '../../src/core/redact.js';
 import { spikeSecretSamples } from '../../src/core/spikes.js';
 
 const PLACEHOLDER = /\[REDACTED:[^\]]+\]/g;
@@ -128,6 +130,16 @@ describe('gate and outbound (SEC-01, SEC-16, 04 section 3.9.1)', () => {
 
   it('names the missing local provider in the cloud-block message (SEC-16 while SEC-02 is not built)', () => {
     expect(() => gate({ ...ok, cloudBlocked: true })).toThrow(/No local provider is available in this build/);
+  });
+
+  it('SEC-16c: the one egress notice names the Gemini API, what is sent, the declared tier and what that tier means', () => {
+    for (const [tier, sentence] of [['unpaid', 'may use inputs to improve Google products'], ['paid', 'keeps prompts for 55 days']] as const) {
+      const text = egressNotice(tier);
+      expect(text).toMatch(/^Redacted chunk text and questions are sent to the Gemini API \(declared tier (unpaid|paid)\)\. /);
+      expect(text).toContain(`(declared tier ${tier})`);
+      expect(text).toContain(sentence);
+    }
+    expect(GEMINI_TERMS).toBe('https://aistudio.google.com/docs/terms');
   });
 
   it('security: outbound gates first, then redacts every text and sums the counts per rule', async () => {
