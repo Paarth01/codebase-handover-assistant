@@ -136,6 +136,9 @@ function renderNoRetrieval(sha: string, question: string, repoUrl: string | null
   ].join('\n');
 }
 
+/** NFR-03: whether `prompt`, plus RETRY_NOTE, is over `maxInputTokens` at CHARS_PER_TOKEN characters a token. */
+const overBudget = (prompt: string, maxInputTokens: number) => Math.ceil((prompt + RETRY_NOTE).length / CHARS_PER_TOKEN) > maxInputTokens;
+
 /**
  * NFR-03: the longest RRF-order prefix of `chunks` whose prompt, plus RETRY_NOTE, is within the budget. The nonce covers
  * the sent ranges only (DD-14), so each candidate prefix is rendered in full (at most 8). A chunk after the first one
@@ -150,7 +153,7 @@ export function buildPrompt<T extends Excerpt>(sha: string, question: string, ch
   let k = 0;
   for (; k < chunks.length; k++) {
     const next = render(sha, question, chunks.slice(0, k + 1));
-    if (Math.ceil((next + RETRY_NOTE).length / CHARS_PER_TOKEN) > maxInputTokens) break;
+    if (overBudget(next, maxInputTokens)) break;
     prompt = next;
   }
   return { prompt, sent: chunks.slice(0, k), dropped: chunks.slice(k) };
@@ -303,6 +306,10 @@ export async function askNoRetrieval(db: Database, snapshot: RepoRow, question: 
   try {
     const { text: q, counts: qCounts } = await redact(question, null); // SEC-03, as in answer()
     const { texts: [safe = ''], counts } = await outbound([renderNoRetrieval(snapshot.sha, q, opts.repoUrl ?? null)], opts.policy);
+    // NFR-03 on the prompt as sent; with no excerpts to drop, only the question can be cut, so nothing is sent (D14).
+    if (overBudget(safe, opts.config.maxInputTokens)) {
+      throw new ChaError('invalid', 'question_too_long', `The no_retrieval prompt is over CHA_MAX_INPUT_TOKENS (${opts.config.maxInputTokens}); shorten the question.`);
+    }
     row.prompt = safe;
     addCounts(row.redactions, qCounts);
     addCounts(row.redactions, counts);

@@ -43,16 +43,21 @@ async function read(): Promise<{ nodes: RiskNode[]; paths?: typeof shown; messag
   }
 }
 
+let loads = 0; // load() calls begun
 /**
- * The root nodes. The shared state changes only once a read is complete, so overlapping reloads (the view's and a
- * command's) never leave it half reset.
+ * The root nodes. The shared state changes only once a read is complete, and only for the newest one: VS Code asks again
+ * while a read is still out (a folder pick, an index start; its git call can outlast the next read's) and drops the older
+ * nodes, so the older read must not leave its paths or message either.
  * ponytail: riskReport runs synchronously on the host thread; fine on the fixtures and PetClinic, to be measured under
  * NFR-17's monitor on an OFBiz-sized repository (CHA-83), then batched or cached if needed.
  */
 async function load(): Promise<RiskNode[]> {
+  const n = ++loads;
   const r = await read();
-  shown = r.paths;
-  if (view) view.message = r.message;
+  if (n === loads) {
+    shown = r.paths;
+    if (view) view.message = r.message;
+  }
   return r.nodes;
 }
 

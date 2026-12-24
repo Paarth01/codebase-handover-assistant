@@ -209,6 +209,7 @@ describe('computeResults from qa_log rows alone (05 section 4.2; D20; NFR-10)', 
 describe('CHA-43 on hand-inserted runs: metric 4, per-list hit@8 and the blind grading sheet (TC-101)', () => {
   const CHA_RUN = 'grade_v1.cha.r1.20270101T000000Z.aaaaaa';
   const NR_RUN = 'grade_v1.no_retrieval.r1.20270101T000000Z.bbbbbb';
+  const BIG_RUN = 'grade_v1.cha.r2.20270101T000000Z.cccccc'; // complete, with a 1 MB answer
   let file: string;
   let dbFile: string;
   const set = () => loadQuestions(file);
@@ -268,6 +269,8 @@ describe('CHA-43 on hand-inserted runs: metric 4, per-list hit@8 and the blind g
       [NR_RUN, 'G4', nr({ raw_responses: [raw([], true)], refusal_reason: 'model_not_found' })],
       [NR_RUN, 'G5', nr({ raw_responses: [raw([{ text: 'no citations' }])], validation: [schemaInvalid], refusal_reason: 'no_valid_claims' })],
       ['zero-entries', 'G5', nr({ raw_responses: [raw([])], refusal_reason: 'no_valid_claims' })], // an incomplete run, too
+      ...['G1', 'G2', 'G3', 'G4', 'G5'].map((id): [string, string, Partial<QaLogRow>] =>
+        [BIG_RUN, id, { output: shown([id === 'G1' ? 'x'.repeat(1_000_000) : id, [at('A.java', 1, 1)]]) }]),
     ];
     for (const [run, id, o] of rows) insertQaLog(db, row(run, id, o));
     db.close();
@@ -333,8 +336,9 @@ describe('CHA-43 on hand-inserted runs: metric 4, per-list hit@8 and the blind g
     [sheet, key] = [readCsv(out('s.csv')), readCsv(out('k.csv'))];
     expect(sheet[0]).toEqual(['row', 'code', 'question_id', 'type', 'question', 'gold_answer', 'gold_facts', 'gold_evidence', 'answer',
       'accuracy', 'support', 'facts_present', 'notes']);
-    expect(key[0]).toEqual(['row', 'code', 'condition', 'eval_run', 'qa_id', 'question_id']);
+    expect(key[0]).toEqual(['row', 'code', 'condition', 'eval_run', 'qa_id', 'question_id', 'questions_sha256']);
     const [rows, keys] = [sheet.slice(1), key.slice(1)];
+    expect(keys.every((k) => k[6] === set().sha256)).toBe(true); // the revision graded against
     expect(rows.map((x) => x[0])).toEqual(Array.from({ length: 10 }, (_, i) => `r${String(i + 1).padStart(3, '0')}`));
     expect(keys.map((k) => [k[0], k[1], k[5]])).toEqual(rows.map((x) => [x[0], x[1], x[2]]));
     for (const leak of ['no_retrieval', CHA_RUN, NR_RUN, 'no_valid_claims', 'model_not_found', 'model_output_invalid', 'gen-x', 'embed-x']) {
@@ -408,7 +412,7 @@ describe('CHA-43 on hand-inserted runs: metric 4, per-list hit@8 and the blind g
     ['accuracy 3', (g: string[][]) => g.map((x) => (x[0] === 'r002' ? [...x.slice(0, 9), '3', ...x.slice(10)] : x)), 'r002: accuracy'],
     ['support maybe', (g: string[][]) => g.map((x) => (x[0] === 'r004' ? [...x.slice(0, 10), 'maybe', ...x.slice(11)] : x)), 'r004: support'],
     ['facts_present above the gold facts', (g: string[][]) => g.map((x) => (x[0] === 'r005' ? [...x.slice(0, 11), '4', ...x.slice(12)] : x)), 'r005: facts_present'],
-    ['a changed code', (g: string[][]) => g.map((x) => (x[0] === 'r006' ? [x[0], 'ZZZ', ...x.slice(2)] : x)), 'r006: code'],
+    ['a changed code', (g: string[][]) => g.map((x) => (x[0] === 'r006' ? [x[0], `${x[1]}Z`, ...x.slice(2)] : x)), 'r006: code'],
     ['a row the key lacks', (g: string[][]) => [...g, ['r099', ...g[1]!.slice(1)]], 'r099: not in the key'],
     ['no accuracy column', (g: string[][]) => g.map((x) => [...x.slice(0, 9), ...x.slice(10)]), 'no column accuracy'],
   ])('TC-101: %s is bad_grade_file naming the file and row, and writes nothing', async (_, change, message) => {
@@ -417,6 +421,27 @@ describe('CHA-43 on hand-inserted runs: metric 4, per-list hit@8 and the blind g
     expect(r.code).toBe(2);
     expect(JSON.parse(r.out)).toMatchObject({ error: { kind: 'invalid', code: 'bad_grade_file', message: expect.stringContaining(`bad.csv${message.startsWith('r') ? ' row ' : ': '}${message}`) as unknown } });
     expect(existsSync(out('bad.json'))).toBe(false);
+  });
+
+  it('TC-101: a key exported from another revision of the questions is bad_grade_file naming the key and row, and writes nothing', async () => {
+    mkdirSync(out('edited'));
+    const edited = join(out('edited'), 'grade_v1.jsonl'); // same stem, a gold fact changed
+    writeFileSync(edited, readFileSync(file, 'utf8').replace('fact b', 'fact b, edited'));
+    const r = await cha(['eval', '--questions', edited, '--import-grades', out('graded.csv'), '--key', out('k.csv'), '--out', out('edited.json'), '--json'], {});
+    expect(r.code).toBe(2);
+    expect(JSON.parse(r.out)).toMatchObject({ error: { code: 'bad_grade_file', message: expect.stringContaining('k.csv row r001: ') as unknown } });
+    expect(JSON.parse(r.out)).toMatchObject({ error: { message: expect.stringContaining('another revision of the questions') as unknown } });
+    expect(existsSync(out('edited.json'))).toBe(false);
+  });
+
+  it('SEC-06: an export over the 1 MB that --import-grades reads back is bad_argument and writes neither file', async () => {
+    const r = await grading(exportArgs(out('s3.csv'), out('k3.csv'), [BIG_RUN]));
+    expect(r.code).toBe(2);
+    expect(JSON.parse(r.out)).toMatchObject({ error: { code: 'bad_argument', message: expect.stringContaining('fewer questions') as unknown } });
+    expect([existsSync(out('s3.csv')), existsSync(out('k3.csv'))]).toEqual([false, false]);
+    const two = await grading(exportArgs(out('s4.csv'), out('k4.csv'), [CHA_RUN, BIG_RUN]));
+    expect(JSON.parse(two.out)).toMatchObject({ error: { code: 'bad_argument', message: expect.stringContaining('fewer --from-log') as unknown } });
+    expect([existsSync(out('s4.csv')), existsSync(out('k4.csv'))]).toEqual([false, false]);
   });
 
   it.each([

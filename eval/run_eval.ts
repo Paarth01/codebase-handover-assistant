@@ -385,7 +385,7 @@ export function baselineMismatch(metrics: Metrics, baseline: object): string | u
 
 const SHEET_COLUMNS = ['row', 'code', 'question_id', 'type', 'question', 'gold_answer', 'gold_facts', 'gold_evidence', 'answer',
   'accuracy', 'support', 'facts_present', 'notes'] as const;
-const KEY_COLUMNS = ['row', 'code', 'condition', 'eval_run', 'qa_id', 'question_id'] as const;
+const KEY_COLUMNS = ['row', 'code', 'condition', 'eval_run', 'qa_id', 'question_id', 'questions_sha256'] as const;
 /** Sheet answers with no claim to show; eval/rubric.md scores them. */
 export const STATES_NOT_IN_CODE = '[states: not in the code]';
 export const NO_USABLE_ANSWER = '[no usable answer]';
@@ -460,7 +460,8 @@ function sheetAnswer(r: EvalRow): string {
 /**
  * FR-37 export (TC-101): one sheet row per `ask`-path question per run, every run complete for the set (else
  * run_incomplete), each run under its own random code of three letters, rows shuffled (crypto Fisher-Yates). The sheet
- * holds no condition, eval_run, qa_id, refusal reason, model, time or token count; the key maps each row to them.
+ * holds no condition, eval_run, qa_id, refusal reason, model, time or token count; the key maps each row to them and
+ * names the question file's sha256, the revision graded against.
  */
 export function exportSheet(db: Database, set: QuestionSet, runs: string[]): { sheet: string; key: string; rows: number } {
   const byId = new Map(set.questions.map((q) => [q.id, q]));
@@ -487,7 +488,7 @@ export function exportSheet(db: Database, set: QuestionSet, runs: string[]): { s
   const sheet = lines.map(({ code, row, q }, i) => [name(i), code, q.id, q.type, q.question, q.gold_answer,
     numbered(q.gold_facts.map((f, k) => (q.key_facts.includes(k) ? `${f} [key]` : f))),
     [...q.evidence.map(ref), ...q.alt_evidence.map((s) => `alt ${ref(s)}`)].join('; '), sheetAnswer(row), '', '', '', '']);
-  const key = lines.map(({ code, run, row, q }, i) => [name(i), code, row.condition, run, row.id, q.id]);
+  const key = lines.map(({ code, run, row, q }, i) => [name(i), code, row.condition, run, row.id, q.id, set.sha256]);
   return { sheet: csv([[...SHEET_COLUMNS], ...sheet]), key: csv([[...KEY_COLUMNS], ...key]), rows: lines.length };
 }
 
@@ -502,9 +503,9 @@ export interface Grades { sheet_sha256: string; key_sha256: string; questions_sh
 
 /**
  * FR-37 import (TC-101): the graded sheet joined to its key by `row`, then rates per condition. Header names match exactly,
- * in any order, extra columns ignored; rows in any order. Every key row is graded exactly once with its code and
- * question_id; accuracy is 0, 1 or 2; support yes, no or blank; facts_present blank or 0 to the question's gold facts.
- * Anything else is bad_grade_file, naming the file and the row.
+ * in any order, extra columns ignored; rows in any order. Every key row names this question file's sha256 and is graded
+ * exactly once with its code and question_id; accuracy is 0, 1 or 2; support yes, no or blank; facts_present blank or 0
+ * to the question's gold facts. Anything else is bad_grade_file, naming the file and the row.
  */
 export function importGrades(set: QuestionSet, sheetFile: string, keyFile: string): Grades {
   const bad = (file: string, row: string | null, rule: string) =>
@@ -526,6 +527,9 @@ export function importGrades(set: QuestionSet, sheetFile: string, keyFile: strin
   const keyed = new Map<string, Record<(typeof KEY_COLUMNS)[number], string>>();
   for (const k of key.rows) {
     if (keyed.has(k.row)) throw bad(keyFile, k.row, 'listed twice');
+    if (k.questions_sha256 !== set.sha256) {
+      throw bad(keyFile, k.row, `questions_sha256 differs from ${set.stem}'s: the sheet was graded against another revision of the questions`);
+    }
     if (!(BUILT_CONDITIONS as readonly string[]).includes(k.condition)) throw bad(keyFile, k.row, `unknown condition ${k.condition}`);
     if (!questions.has(k.question_id)) throw bad(keyFile, k.row, `question ${k.question_id} is not in ${set.stem}`);
     keyed.set(k.row, k);

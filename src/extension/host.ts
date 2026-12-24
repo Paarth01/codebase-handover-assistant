@@ -29,6 +29,8 @@ export function log(line: string, level: 'info' | 'warn' | 'error' = 'info'): vo
 
 // ponytail: the folder chosen at Index, in memory only: one repository at a time, chosen again after a reload (04 section 11).
 let picked: string | undefined;
+/** The folder last picked at Index (several folders only): Index compares it to refresh the views after a new pick. */
+export const pickedFolder = (): string | undefined => picked;
 // ponytail: each folder's repository root, found once per session, so later commands (a status refresh, a forged webview ref:
 // TC-111) start no git process; a folder that becomes part of another repository needs a window reload.
 const roots = new Map<string, string>();
@@ -95,6 +97,12 @@ export const cloudBlocked = (): boolean => blockSetting() !== false;
 
 let running: number | undefined; // this window's index run, its percentage (set by CHA: Index Repository)
 let runConfig: Config | undefined; // the configuration that run gave llm.ts (R1)
+const asks = new Set<Config>(); // the configurations the Asks in flight gave llm.ts (R1)
+const EMBEDDING = ['embeddingModel', 'embeddingDimension'] as const;
+const differs = (a: Config, b: Config, keys: readonly (keyof Config)[]) => keys.some((k) => a[k] !== b[k]);
+/** R1 (startModel): an Ask in flight reads other embedding or generation settings than `config`, so no index may start. */
+export const askConflict = (config: Config): boolean => [...asks].some((a) => differs(a, config, [...EMBEDDING, 'generationModel']));
+export const ASK_RUNNING = 'An Ask with other model settings is running in this window: index again when it ends.';
 /** The percentage of this window's index run, undefined when none runs. While one runs, no view reads the database (T18). */
 export const indexingPct = (): number | undefined => running;
 export const setIndexing = (pct: number | undefined): void => {
@@ -154,20 +162,25 @@ export async function modelMode(): Promise<{ mode: 'replay'; dir: string }> {
 /**
  * 04 sections 3.8 and 3.13.7: configures llm.ts just before a command's model calls, after all its checks, with the key from
  * SecretStorage only (never GEMINI_API_KEY from this process). llm.ts holds one configuration per process, which a running
- * index reads at every embedding batch (R1). So an index configures it only once it holds this window's run (`index`), and
- * while that runs, a configuration with other embedding settings is refused.
- * ponytail: an index started while an Ask is in flight switches that Ask's remaining model calls, its query embedding
- * included; per-call configuration in llm.ts is the upgrade path.
+ * index reads at every embedding batch and an Ask through its query embedding and generation (R1). So an index configures
+ * it only once it holds this window's run (`index`). An Ask is refused (index_running) only when its embedding settings
+ * differ from the running index's; an index is refused (ask_running) when its embedding or generation settings differ from
+ * those of an Ask in flight (askConflict); any other pair runs side by side. Returns the Ask's release, called when it ends.
+ * ponytail: per-call configuration in llm.ts is the upgrade path, which would let every pair run side by side.
  */
-export async function startModel(config: Config, opts: { index?: boolean } = {}): Promise<void> {
-  if (opts.index) runConfig = config; // before any await: an Ask from here on is compared with it
+export async function startModel(config: Config, opts: { index?: boolean } = {}): Promise<() => void> {
   const [{ configure }, { ChaError }, { mode, dir }] = await Promise.all([import('../core/llm.js'), import('../core/config.js'), modelMode()]);
   const key = await context().secrets.get(API_KEY);
-  if (!opts.index && runConfig
-    && (runConfig.embeddingModel !== config.embeddingModel || runConfig.embeddingDimension !== config.embeddingDimension)) {
+  if (opts.index) {
+    if (askConflict(config)) throw new ChaError('conflict', 'ask_running', ASK_RUNNING);
+    runConfig = config;
+  } else if (runConfig && differs(runConfig, config, EMBEDDING)) {
     throw new ChaError('conflict', 'index_running', 'An index with other embedding settings is running in this window: ask again when it ends.');
   }
-  configure(config, key, mode, dir); // synchronous after the check, so no index starts in between
+  configure(config, key, mode, dir); // synchronous after the checks, so neither an index nor an Ask starts in between
+  if (opts.index) return () => undefined;
+  asks.add(config);
+  return () => asks.delete(config);
 }
 
 // By name, not instanceof: the tests load core from out/ next to the bundle's copy.

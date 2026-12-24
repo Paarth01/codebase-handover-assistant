@@ -136,6 +136,7 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
       if (dropped.has(m.requestId)) return;
       settle(m.requestId);
       result.replaceChildren();
+      host.setState(null); // A9: a restart must not bring back the answer this error replaced
       status.textContent = '';
       error.textContent = `Error: ${m.message}`;
       return;
@@ -155,6 +156,6 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
 });
 
 // A restart shows the last answer kept by setState (A9); `ready` asks the extension for the state and its latest result.
-const saved = host.getState() as Saved | undefined;
+const saved = host.getState() as Saved | null | undefined;
 if (saved?.view) render(saved.view);
 host.postMessage({ type: 'ready' });

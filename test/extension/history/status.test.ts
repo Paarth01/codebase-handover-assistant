@@ -66,8 +66,9 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     // model configuration; otherwise the running index's embedding stage asks for the other model and misses its cassette.
     await update('embeddingModel', 'cha-test-other-embedding');
     const second = await messages(() => vscode.commands.executeCommand('cha.index'));
-    // R1, the Ask half: an Ask with the other embedding model stops at the snapshot pick, before it configures llm.ts;
-    // if it configured first, the running index's embedding stage would miss its cassette and `await run` would fail.
+    // R1, the Ask half: an Ask with the other embedding model stops at the snapshot pick, before startModel, which would
+    // refuse it too; had it configured llm.ts, the running index's embedding stage would miss its cassette and `await run`
+    // would fail. The Index half (an Ask in flight) is content/index-ask.test.ts's R1 test.
     assert.equal(await api().askView.receive({ type: 'ask', requestId: 'r-during-index', question: 'Who owns the owner module?' }), undefined);
     await update('embeddingModel', undefined);
     assert.deepEqual(second.warning, ['An index is already running in this window: wait for it to end.']);

@@ -48,8 +48,8 @@ describe('host.ts: repository, settings, model start and messages (E3, E8)', () 
 
   it('startModel: replay only (E3), with an absolute cassette folder (04 section 3.8.1); no request', async () => {
     const config = parseConfig(readSettings());
-    await startModel(config); // replay with the recorder's folder, as the host was started
-    await withEnv({ CHA_CASSETTE_DIR: undefined }, () => startModel(config)); // <globalStorageUri>/cassettes
+    (await startModel(config))(); // replay with the recorder's folder, as the host was started; released at once
+    await withEnv({ CHA_CASSETTE_DIR: undefined }, async () => (await startModel(config))()); // <globalStorageUri>/cassettes
     for (const mode of ['live', 'record']) {
       await withEnv({ CHA_LLM_MODE: mode }, () => assert.rejects(startModel(config), { code: 'not_built', message: /CHA_LLM_MODE=replay/ }));
     }

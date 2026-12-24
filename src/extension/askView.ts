@@ -23,6 +23,13 @@ export interface AskViewApi {
 let current: vscode.WebviewView | undefined;
 let live = false; // the current view's script has posted `ready` since it last loaded (the accessor's ready())
 let latest: ToWebview | undefined; // the newest pending, answer or error, re-posted on `ready` (A9)
+// FR-42: refs resolve in the database of the newest answer shown, as a qa_log id is local to one database. Kept in
+// workspaceState, so the answer the view restores after a reload (A9) still opens.
+const ANSWER_DB = 'cha.answerDb';
+let memento: vscode.Memento | undefined;
+// The newest answer and the database it replaced: a cancel of it that arrives after it (the view then drops it and keeps
+// the answer before) puts that database back.
+let answered: { requestId: string; db: string | undefined } | undefined;
 let inflight: { requestId: string; controller: AbortController } | undefined;
 const readyWaiters: (() => void)[] = [];
 let snapshotWaiter: ((s: ViewSnapshot) => void) | undefined;
@@ -63,6 +70,7 @@ function html(w: vscode.Webview, media: vscode.Uri): string {
  */
 export function registerAskView(context: vscode.ExtensionContext, refresh: () => Promise<void>): vscode.Disposable {
   refreshStatus = refresh;
+  memento = context.workspaceState;
   const media = vscode.Uri.joinPath(context.extensionUri, 'media');
   return vscode.window.registerWebviewViewProvider('cha.ask', {
     resolveWebviewView(view) {
@@ -118,6 +126,11 @@ async function handle(raw: unknown): Promise<string | undefined> {
         inflight = undefined;
         latest = undefined; // a re-post on ready must not bring the cancelled request back
         log('event=ask_cancel');
+      } else if (answered?.requestId === m.requestId) { // already answered: the view drops it, so the binding and latest go too
+        void memento?.update(ANSWER_DB, answered.db);
+        answered = undefined;
+        latest = undefined;
+        log('event=ask_cancel');
       }
       return undefined;
     case 'open':
@@ -155,6 +168,7 @@ async function ask(requestId: string, question: string): Promise<void> {
   inflight = { requestId, controller };
   await show({ type: 'pending', requestId });
   let db: Database | undefined;
+  let release: (() => void) | undefined;
   try {
     const [config, store, redact, git, answer, { toAnswerView }] = await Promise.all([import('../core/config.js'),
       import('../core/store.js'), import('../core/redact.js'), import('../core/git.js'), import('../core/answer.js'), import('./protocol.js')]);
@@ -169,12 +183,14 @@ async function ask(requestId: string, question: string): Promise<void> {
     const policy = redact.policyFor(cfg, snapshot.visibility, true);
     redact.gate(policy); // before the qa_log row (D17)
     await git.resolveCommit(snapshot.repo_root, snapshot.sha); // D18: the validator reads the cited lines at the SHA
-    await startModel(cfg); // last (A3): a refused Ask never changes llm.ts, which a running index reads (R1)
+    release = await startModel(cfg); // last (A3): a refused Ask never changes llm.ts, which a running index reads (R1)
     const t0 = performance.now();
     const r = await answer.ask(db, snapshot, question, { config: cfg, policy, root: snapshot.repo_root, signal: controller.signal });
     log(`event=ask qa_id=${r.qa_id} refused=${r.refused} total_ms=${Math.round(performance.now() - t0)}`);
     if (inflight?.requestId !== requestId) return;
     inflight = undefined;
+    answered = { requestId, db: memento?.get<string>(ANSWER_DB) };
+    void memento?.update(ANSWER_DB, repo.dbFile); // the value is set at once; no await before show() sets latest
     await show({ type: 'answer', requestId, view: toAnswerView(r) });
   } catch (e) {
     const message = userMessage(e); // logs kind and code; empty for cancelled
@@ -182,6 +198,7 @@ async function ask(requestId: string, question: string): Promise<void> {
     inflight = undefined;
     await show({ type: 'error', requestId, message });
   } finally {
+    release?.(); // R1: from here on an index may configure llm.ts with other settings
     db?.close();
   }
 }
@@ -195,9 +212,10 @@ const parse = (s: string): unknown => {
 };
 
 /**
- * FR-42 (04 section 3.13.4): the ref, then the stored row of this repository's database, then the path: safe, indexed
- * at the snapshot and inside the work tree through any link (K9). Only then is the working-tree file opened, with the
- * cited lines selected. A failed check opens nothing and logs its reason, never the path. The webview never names a path.
+ * FR-42 (04 section 3.13.4): the ref, then the stored row in the database of the answer shown (never that of a repository
+ * picked since, whose ids name other rows), then the path: safe, indexed at the snapshot and inside the work tree through
+ * any link (K9). Only then is the working-tree file opened, with the cited lines selected. A failed check opens nothing
+ * and logs its reason, never the path. The webview never names a path.
  * Returns the reject reason, if any.
  */
 async function openRef(ref: string): Promise<string | undefined> {
@@ -210,8 +228,9 @@ async function openRef(ref: string): Promise<string | undefined> {
     const [{ citationTarget, parseRef, workingTreePath }, store, { safeRelPath }] = await Promise.all([import('./protocol.js'),
       import('../core/store.js'), import('../core/config.js')]);
     const r = parseRef(ref);
-    if (!r) return reject('unknown_ref');
-    db = store.open((await currentRepo()).dbFile, { create: false });
+    const dbFile = memento?.get<string>(ANSWER_DB);
+    if (!r || !dbFile) return reject('unknown_ref');
+    db = store.open(dbFile, { create: false });
     const row = store.shownAnswer(db, r.qaId);
     const t = row && citationTarget(parse(row.output), parse(row.validation), r);
     if (!row || !t) return reject('unknown_ref');

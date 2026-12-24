@@ -562,6 +562,17 @@ describe('askNoRetrieval: the no_retrieval baseline (CHA-43, FR-36, E13; TC-100 
     expect(rowCount()).toBe(before);
   });
 
+  it('NFR-03: a redacted prompt that with RETRY_NOTE is over the budget is question_too_long in its row, with no model call', async () => {
+    replies(reply(answer([], true)), reply(answer([], true)));
+    const { row } = await noRetrieval();
+    const fits = Math.ceil((row.prompt! + RETRY_NOTE).length / CHARS_PER_TOKEN); // the smallest budget that fits
+    const budget = (maxInputTokens: number) => ({ ...NR, config: { ...NR.config, maxInputTokens } });
+    await noRetrieval(QUESTION, budget(fits));
+    await expect(askNoRetrieval(db, snap, QUESTION, budget(fits - 1))).rejects.toMatchObject({ kind: 'invalid', code: 'question_too_long' });
+    expect(lastRow()).toMatchObject({ mode: 'no_retrieval', error: 'question_too_long', prompt: null, output: null, raw_responses: [], tokens_in: null });
+    expect(vi.mocked(generateJson)).toHaveBeenCalledTimes(2); // the two that fit
+  });
+
   it('rawClaims: the claims that pass the schema, citations as given; undefined for output that is not the schema', () => {
     const good = claim('found', cite(OWNER, 4, 4, FIND));
     expect(rawClaims(JSON.stringify(answer([good, claim('', cite(OWNER, 4, 4, FIND)), { text: 'no citations' }], true))))

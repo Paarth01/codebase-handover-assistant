@@ -332,6 +332,12 @@ function exportCommand(set: QuestionSet, dbFile: string, runs: string[], sheetVa
   } finally {
     db.close();
   }
+  // SEC-06: --import-grades and --key read at most MAX_USER_FILE bytes, so neither file is written when one is larger, the
+  // sheet counted with 8 bytes a row for its grades (accuracy, support, facts_present); notes are the grader's to fit.
+  if (Buffer.byteLength(out.sheet) + 8 * out.rows > MAX_USER_FILE || Buffer.byteLength(out.key) > MAX_USER_FILE) {
+    const fix = runs.length > 1 ? 'export fewer runs (fewer --from-log)' : 'export against a question file with fewer questions, and import with that same file';
+    throw badArgument(`The graded sheet or the key would be over 1 MB, which --import-grades cannot read back: ${fix}.`);
+  }
   writeFileSync(sheet, out.sheet, { flag: 'wx' });
   writeFileSync(key, out.key, { flag: 'wx' });
   return { sheet, key, rows: out.rows };

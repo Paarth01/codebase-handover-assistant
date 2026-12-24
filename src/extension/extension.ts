@@ -3,7 +3,8 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { RepoRow, Visibility } from '../core/store';
 import { abortAsk, askViewApi, postStatus, registerAskView, type AskViewApi } from './askView';
-import { currentRepo, indexingPct, initHost, log, modelMode, readSettings, readStatus, report, setIndexing, startModel, userMessage } from './host';
+import { ASK_RUNNING, askConflict, currentRepo, indexingPct, initHost, log, modelMode, pickedFolder, readSettings, readStatus, report, setIndexing,
+  startModel, userMessage } from './host';
 import { refreshRisk, registerRiskView, riskViewApi, type RiskViewApi } from './riskView';
 import { API_KEY, getOrCreateSalt, keyFromInput, STATUS_MENU, statusText, statusTooltip } from './state';
 
@@ -70,6 +71,7 @@ async function pickVisibility(): Promise<Visibility | undefined> {
  */
 async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRow | undefined> {
   let started = false;
+  const picked = pickedFolder(); // a new pick stays when the command stops before indexing, so the views follow it too
   try {
     const [{ ChaError, parseConfig }, { resolveCommit }, store, { gate, policyFor }, { indexSnapshot }] = await Promise.all([
       import('../core/config.js'), import('../core/git.js'), import('../core/store.js'), import('../core/redact.js'), import('../core/ingest.js')]);
@@ -79,6 +81,8 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     if (indexingPct() !== undefined) throw running();
     const repo = await currentRepo({ pick: true });
     const config = parseConfig(readSettings());
+    // R1: before the visibility prompt and the run's state; startModel checks again, after the awaits below.
+    if (askConflict(config)) throw new ChaError('conflict', 'ask_running', ASK_RUNNING);
     await modelMode(); // E3: replay only until CHA-82, refused before the visibility prompt
     const sha = await resolveCommit(repo.root, 'HEAD'); // FR-01: content is read at this SHA, never the work tree
     let visibility: Visibility | undefined;
@@ -118,8 +122,8 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     report(e);
     return undefined;
   } finally {
-    if (started) {
-      setIndexing(undefined);
+    if (started) setIndexing(undefined);
+    if (started || pickedFolder() !== picked) {
       await refreshStatus(); // the Ask view's state line too
       refreshRisk();
     }

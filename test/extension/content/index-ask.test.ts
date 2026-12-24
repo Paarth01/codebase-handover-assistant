@@ -4,7 +4,7 @@
 // (FR-50).
 import * as assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import * as vscode from 'vscode';
 import type { AskResult } from '../../../src/core/answer';
@@ -12,7 +12,7 @@ import { repoRoot } from '../../../src/core/git';
 import { Db, type Database, type RepoRow } from '../../../src/core/store';
 import type { ViewSnapshot } from '../../../src/extension/askView';
 import { repoKey } from '../../../src/extension/state';
-import { expected, fetchAttempts, freshSuite, logged, logText, ROOT, stub } from '../helpers';
+import { expected, fetchAttempts, freshSuite, logCount, logged, logText, ROOT, sql as sqlOf, stub } from '../helpers';
 
 interface Expected {
   heads: { content: string };
@@ -68,6 +68,33 @@ async function chaProcesses(fn: () => Promise<void>): Promise<number> {
   return n;
 }
 
+/**
+ * Holds the git calls (execFile: rev-parse, show) that `match` until release(), so a test acts while a command waits
+ * there. Every extension shares the module, as in chaProcesses.
+ */
+function holdGit(match: (args: string[], cwd: string) => boolean): { reached(): Promise<void>; release(): void } {
+  const real = childProcess.execFile as (...a: unknown[]) => unknown;
+  const held: (() => void)[] = [];
+  Object.assign(childProcess, {
+    execFile(this: unknown, ...a: unknown[]) {
+      const [, args, opts] = a as [string, unknown, { cwd?: string } | undefined];
+      if (!Array.isArray(args) || !match(args as string[], String(opts?.cwd ?? ''))) return real.apply(this, a);
+      held.push(() => void real.apply(this, a));
+      return undefined;
+    },
+  });
+  return {
+    async reached() {
+      for (let i = 0; i < 200 && held.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(held.length > 0, 'no git call was held');
+    },
+    release() {
+      Object.assign(childProcess, { execFile: real });
+      for (const call of held.splice(0)) call();
+    },
+  };
+}
+
 describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA-75, CHA-76)', () => {
   const api = freshSuite();
   const exp = expected<Expected>();
@@ -95,6 +122,24 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
   const receive = (msg: unknown) => api().askView.receive(msg);
   const closeEditors = () => vscode.commands.executeCommand('workbench.action.closeAllEditors');
   const sqliteFiles = () => (existsSync(api().globalStorageUri.fsPath) ? readdirSync(api().globalStorageUri.fsPath) : []).filter((f) => f.endsWith('.sqlite'));
+  const update = (key: string, value: unknown) => vscode.workspace.getConfiguration('cha').update(key, value, vscode.ConfigurationTarget.Global);
+
+  /** fn's result and every text the status bar item is given meanwhile: an own accessor over the item's, removed after. */
+  async function statusTexts<T>(fn: () => Promise<T>): Promise<[T, string[]]> {
+    const item = api().status;
+    let owner: object = item;
+    while (!Object.getOwnPropertyDescriptor(owner, 'text')) owner = Object.getPrototypeOf(owner) as object;
+    const real = Object.getOwnPropertyDescriptor(owner, 'text')!;
+    const texts: string[] = [];
+    Object.defineProperty(item, 'text', {
+      configurable: true, get: () => real.get!.call(item) as string, set: (t: string) => { texts.push(t); real.set!.call(item, t); },
+    });
+    try {
+      return [await fn(), texts];
+    } finally {
+      Reflect.deleteProperty(item, 'text');
+    }
+  }
 
   /** TC-126 automated part: no positive tabindex, one question box, at least Ask and Cancel, no links. */
   function accessible(s: ViewSnapshot): void {
@@ -232,6 +277,51 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
       assert.doesNotMatch(s.text, /Answer at commit/);
       assert.equal(qaRows(), rows);
     });
+
+    it('an error clears the kept answer too: a view reloaded with nothing to re-post shows no earlier answer (A9)', async () => {
+      const before = logText(api());
+      const asking = receive({ type: 'ask', requestId: 'r-cancel', question: '   ' });
+      await receive({ type: 'cancel', requestId: 'r-cancel' }); // so the extension keeps no latest result to re-post
+      await asking;
+      await logCount(api(), 'event=ask_cancel', before, 1);
+      await vscode.commands.executeCommand('workbench.action.closeSidebar');
+      await vscode.commands.executeCommand('cha.ask.focus');
+      await api().askView.ready();
+      assert.doesNotMatch((await api().askView.snapshot()).text, /Answer at commit/); // the TC-113 answer the error replaced
+    });
+
+    it('R1: an Index with other model settings than an Ask in flight is refused until it ends; one with the same runs alongside', async () => {
+      const refused = 'An Ask with other model settings is running in this window: index again when it ends.';
+      const gate = holdGit((args) => args.some((a) => a.startsWith(`${P}:`))); // the validator's reads, after the model calls
+      let asking: Promise<string | undefined> | undefined;
+      try {
+        asking = receive({ type: 'ask', requestId: 'r-r1', question: exp.questions.answer });
+        await gate.reached();
+        assert.equal((await withUi(undefined, index)).result?.status, 'ready');
+        for (const [key, value] of [['generationModel', 'cha-test-other-generation'], ['embeddingModel', 'cha-test-other-embedding']]) {
+          await update(key!, value);
+          await api().refreshStatus(); // after the change's own refresh, so the index's would run at once
+          try {
+            const [{ result, shown }, texts] = await statusTexts(() => withUi(undefined, index));
+            assert.deepEqual([result, shown.warning, shown.error], [undefined, [refused], []], key);
+            assert.deepEqual(texts.filter((t) => t.startsWith('CHA: indexing')), [], key); // refused before the run starts
+          } finally {
+            await update(key!, undefined);
+          }
+        }
+      } finally {
+        gate.release();
+      }
+      await asking;
+      assert.ok((await api().askView.snapshot()).text.includes(`Answer at commit ${P}`));
+      await update('generationModel', 'cha-test-other-generation');
+      try {
+        const { result, shown } = await withUi(undefined, index); // the Ask has ended
+        assert.deepEqual([result?.status, shown.warning, shown.error], ['ready', [], []]);
+      } finally {
+        await update('generationModel', undefined);
+      }
+    });
   });
 
   describe('CHA-76: open a citation (FR-42, SEC-06)', () => {
@@ -336,6 +426,95 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
       await logged(api(), /event=webview_reject type=unknown reason=unknown_type$/);
       assert.doesNotMatch(logText(api()), /outside\.txt|etc\/passwd|Missing\.java|openCitation/); // never the content
       assert.deepEqual(fetchAttempts(), []);
+    });
+  });
+
+  describe('another folder picked (a multi-root window, stubbed)', () => {
+    let restore = () => {};
+    /** The window's folders with `extra` added, as VS Code would list them; no folder event fires. */
+    function folders(extra: string): void {
+      const real = Object.getOwnPropertyDescriptor(vscode.workspace, 'workspaceFolders')!;
+      const list = [vscode.workspace.workspaceFolders![0]!, { uri: vscode.Uri.file(extra), name: 'extra', index: 1 }];
+      Object.defineProperty(vscode.workspace, 'workspaceFolders', { get: () => list, configurable: true });
+      restore = () => Object.defineProperty(vscode.workspace, 'workspaceFolders', real);
+    }
+    /** CHA: Index Repository with the folder pick answering the added folder; every other prompt is dismissed. */
+    async function indexPicking(): Promise<Shown> {
+      const unpick = stub('showWorkspaceFolderPick', () => Promise.resolve(vscode.workspace.workspaceFolders![1]));
+      try {
+        return (await withUi(undefined, index)).shown;
+      } finally {
+        unpick();
+      }
+    }
+    afterEach(async () => {
+      restore();
+      restore = () => {};
+      await api().refreshStatus();
+    });
+
+    it('stopped before indexing, the pick still shows in the status bar, the state line and the tree; the shown answer opens where it was answered', async () => {
+      const history = join(ROOT, '.fixtures', 'history');
+      folders(history);
+      let fired = 0;
+      const sub = api().risk.provider.onDidChangeTreeData!(() => fired++);
+      try {
+        // No database of the history repository here, so the visibility prompt comes, and is dismissed.
+        assert.deepEqual((await indexPicking()).info, ['Indexing cancelled: no visibility was declared.']);
+      } finally {
+        sub.dispose();
+      }
+      assert.equal(api().status.text, 'CHA: not indexed · cloud');
+      assert.match((await api().askView.snapshot()).text, /Not indexed: run CHA: Index Repository\. Model provider: cloud\./);
+      assert.ok(fired >= 1, `${fired} reloads`);
+      // FR-42: the citation's id belongs to the content repository's database, whatever is picked now.
+      await closeEditors();
+      const { shown } = await withUi(undefined, () => receive({ type: 'open', ref: `q${qaId(exp.questions.answer)}c0k0` }));
+      assert.deepEqual([shown.warning, shown.error], [[], []]);
+      const editor = vscode.window.activeTextEditor;
+      assert.ok(editor && same(join(root, OWNER), editor.document.uri.fsPath), editor?.document.uri.fsPath);
+    });
+
+    it('a cancel that arrives after its answer: refs resolve again where the answer the view still shows came from', async () => {
+      const history = join(ROOT, '.fixtures', 'history');
+      folders(history);
+      await indexPicking(); // no database yet: the visibility prompt is dismissed
+      // The content database under the history repository's name, so an Ask there answers from a second database.
+      const copy = join(api().globalStorageUri.fsPath, `${repoKey(await repoRoot(history))}.sqlite`);
+      copyFileSync(dbFile, copy);
+      try {
+        await receive({ type: 'ask', requestId: 'r-late', question: exp.questions.answer });
+        const id = (sqlOf(copy, (db) => db.prepare('SELECT max(id) AS id FROM qa_log').get()) as { id: number }).id;
+        assert.ok(id > sql((db) => (db.prepare('SELECT max(id) AS id FROM qa_log').get() as { id: number }).id)); // only in the copy
+        const ref = `q${id}c0k0`;
+        assert.equal((await withUi(undefined, () => receive({ type: 'open', ref }))).result, undefined);
+        // As when Cancel is pressed before the answer reaches the view: it drops the answer and keeps the one before.
+        await receive({ type: 'cancel', requestId: 'r-late' });
+        assert.equal(await receive({ type: 'open', ref }), 'unknown_ref'); // that one's database, content, has no such row
+      } finally {
+        await closeEditors();
+        rmSync(copy, { force: true });
+      }
+    });
+
+    it('a tree read overtaken by a newer one changes nothing when it ends', async () => {
+      const nowhere = join(ROOT, '.fixtures', 'no-such-folder'); // never a repository, so every read runs git for it
+      folders(nowhere);
+      assert.match((await indexPicking()).error.join('\n'), /not inside a git work tree/);
+      const gate = holdGit((args, cwd) => cwd !== '' && same(cwd, nowhere));
+      let older: vscode.ProviderResult<unknown>;
+      try {
+        older = api().risk.provider.getChildren();
+        await gate.reached();
+        restore(); // the one folder again
+        restore = () => {};
+        await api().risk.provider.getChildren();
+        assert.equal(api().risk.view()?.message, undefined);
+      } finally {
+        gate.release();
+      }
+      await older;
+      assert.equal(api().risk.view()?.message, undefined); // not the older read's bad_repo message
     });
   });
 
