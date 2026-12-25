@@ -6,7 +6,7 @@ import { basename, isAbsolute, join } from 'node:path';
 import * as vscode from 'vscode';
 import type { ChaError, Config } from '../core/config';
 import type { LlmMode } from '../core/llm';
-import { API_KEY, indexState, plain, repoKey, type Status } from './state';
+import { answerDue, API_KEY, indexState, plain, repoKey, type Rechecked, type Status } from './state';
 
 let ext: vscode.ExtensionContext | undefined;
 let channel: vscode.LogOutputChannel | undefined;
@@ -111,11 +111,35 @@ export const setIndexing = (pct: number | undefined): void => {
   if (pct === undefined) runConfig = undefined;
 };
 
+// FR-45, FR-47 (CHA-88): this window's newest recheck of a database (CHA: Recheck Citations or the HEAD hook), the HEAD whose
+// recheck failed (skipped by the hook until HEAD changes, UC-07 2a), and a count of answers and packs stored after HEAD left
+// their snapshot's commit or while a recheck ran (H6: a count, so one stored while a recheck runs is still due after it).
+// ponytail: in memory; after a reload the hook's first tick rechecks and sets it again (within about 7 s).
+let rechecked: Rechecked | undefined;
+let failedAt: string | undefined;
+let dues = 0;
+let rechecking = 0; // rechecks running in this window (recheck.ts runRecheck)
+/** runRecheck around core's recheck: an answer stored meanwhile may be missing from its rows, so it is due after it (H6). */
+export const recheckRunning = (on: boolean): void => {
+  rechecking += on ? 1 : -1;
+};
+export const recheckState = (): { last?: Rechecked; failedAt?: string; dues: number } => ({ last: rechecked, failedAt, dues });
+/** After a recheck (`failed`: the HEAD it failed at, the last result kept); undefined after Index and Purge clears both. */
+export const setRechecked = (r: Rechecked | undefined, failed?: string): void => {
+  rechecked = r;
+  failedAt = failed;
+};
+/** H6: an answer or pack on a snapshot whose commit HEAD has left (or stored while a recheck runs), so the next tick labels it too. */
+export const recheckDue = (snapshotSha: string): void => {
+  if (answerDue(rechecked, rechecking, snapshotSha)) dues++;
+};
+
 /**
  * E9 (FR-45): what the status bar and the Ask view show. The raw cha.provider (parseConfig refuses ollama) and the newest
  * snapshot row, not DD-15's pick; so after a change of the embedding settings it can say ready while the tree and Ask refuse
  * reindex_needed (a stated ceiling). Opens an existing database without writing to it (store.open with create false) and
- * closes it; never creates one (NFR-16).
+ * closes it; never creates one (NFR-16). A ready row reads `moved` once this window's newest recheck of the file ran at
+ * another HEAD (CHA-88).
  */
 export async function readStatus(): Promise<Status> {
   const pct = running; // as this read began: a read begun during an index shows it, and the refresh queued after shows the end
@@ -131,7 +155,7 @@ export async function readStatus(): Promise<Status> {
     const store = await import('../core/store.js');
     const db = store.open(dbFile, { create: false });
     try {
-      return { ...base, index: indexState(store.listSnapshots(db)[0]) };
+      return { ...base, index: indexState(store.listSnapshots(db)[0], undefined, rechecked?.dbFile === dbFile ? rechecked : undefined) };
     } finally {
       db.close();
     }

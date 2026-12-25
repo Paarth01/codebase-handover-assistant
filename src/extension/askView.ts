@@ -1,11 +1,14 @@
 // The Ask view (FR-41, FR-42; 04 sections 3.13.3, 3.13.4 and 5.2; Week 3 E7): the one webview (ADR-013), its message
-// handler, the latest result it re-posts on `ready`, and opening a citation from a stored answer. Every webview message is
+// handler, the latest result it re-posts on `ready`, opening a citation from a stored answer, and the stored answer re-posted
+// with its freshness after a recheck (CHA-88). Every webview message is
 // validated against a closed schema before anything happens (SEC-06); every repository or model string goes to the
 // webview as data and is rendered as text there (SEC-15). Core and the protocol module load on the first message (NFR-16).
 import { readFile } from 'node:fs/promises';
 import * as vscode from 'vscode';
+import type { AskResult } from '../core/answer';
 import type { Database } from '../core/store';
-import { acceptEgress, cloudBlocked, currentRepo, log, modelMode, readSettings, report, startModel, userMessage } from './host';
+import type { okClaims, storedFreshness, StoredFreshness } from '../core/validator';
+import { acceptEgress, cloudBlocked, currentRepo, log, modelMode, readSettings, recheckDue, report, startModel, userMessage } from './host';
 import type { ToWebview } from './protocol';
 import { indexSentence, plain, type Status } from './state';
 
@@ -26,13 +29,19 @@ let latest: ToWebview | undefined; // the newest pending, answer or error, re-po
 // FR-42: refs resolve in the database of the newest answer shown, as a qa_log id is local to one database. Kept in
 // workspaceState, so the answer the view restores after a reload (A9) still opens.
 const ANSWER_DB = 'cha.answerDb';
+// CHA-88 (H2): the shown answer's qa_id, so a recheck re-posts it with its freshness, after a reload too. Cleared with every
+// error shown, as the webview clears its saved answer then.
+const ANSWER_QA = 'cha.answerQa';
+// The shown answer's snapshot created_at, its identity with ANSWER_QA: a purge and re-index from another window or the CLI
+// restarts the qa_log ids, so a recheck must not show another question's row under the same id.
+const ANSWER_AT = 'cha.answerAt';
 const PURGED = 'cha.purgedNotice'; // set while a purge's notice waits for the view's next `ready` (forgetDatabase)
 const PURGED_NOTICE: ToWebview = { type: 'error', requestId: 'purged',
   message: 'The index this answer came from was purged, so its citations no longer open. Index the repository again to ask.' };
 let memento: vscode.Memento | undefined;
 // The newest answer and the database it replaced: a cancel of it that arrives after it (the view then drops it and keeps
 // the answer before) puts that database back.
-let answered: { requestId: string; db: string | undefined } | undefined;
+let answered: { requestId: string; db: string | undefined; qa: number | undefined; at: number | undefined } | undefined;
 let inflight: { requestId: string; controller: AbortController } | undefined;
 let openDbs = 0; // Asks holding their database open, from store.open to their finally (past a result or a cancel)
 const readyWaiters: (() => void)[] = [];
@@ -99,9 +108,10 @@ async function post(m: ToWebview): Promise<void> {
   if (current) await current.webview.postMessage(m);
 }
 
-/** Keeps a pending, answer or error as the latest result, then posts it. */
+/** Keeps a pending, answer or error as the latest result, then posts it. An error unbinds the answer a recheck re-posts. */
 async function show(m: ToWebview): Promise<void> {
   latest = m;
+  if (m.type === 'error') void memento?.update(ANSWER_QA, undefined);
   await post(m);
 }
 
@@ -136,6 +146,8 @@ async function handle(raw: unknown): Promise<string | undefined> {
         log('event=ask_cancel');
       } else if (answered?.requestId === m.requestId) { // already answered: the view drops it, so the binding and latest go too
         void memento?.update(ANSWER_DB, answered.db);
+        void memento?.update(ANSWER_QA, answered.qa);
+        void memento?.update(ANSWER_AT, answered.at);
         answered = undefined;
         latest = undefined;
         log('event=ask_cancel');
@@ -169,7 +181,7 @@ export const askHoldsDb = (): boolean => openDbs > 0;
  * `ready` re-posts, if it is hidden (design F6, Q11). A view that is not live also gets the PURGED marker in workspaceState,
  * so its next `ready` posts the notice after a window reload too (latest is in memory only).
  * ponytail: only this window's binding is cleared; a file deleted outside CHA, or purged from another window, leaves a stale
- * binding until the next answer (upgrade path: check the snapshot's created_at in openRef).
+ * binding until the next answer or recheck (showStored checks cha.answerAt; upgrade path: check it in openRef too).
  */
 export async function forgetDatabase(dbFile: string): Promise<void> {
   if (answered?.db === dbFile) answered = { ...answered, db: undefined };
@@ -232,10 +244,13 @@ async function ask(requestId: string, question: string): Promise<void> {
     const t0 = performance.now();
     const r = await answer.ask(db, snapshot, question, { config: cfg, policy, root: snapshot.repo_root, signal: controller.signal });
     log(`event=ask qa_id=${r.qa_id} refused=${r.refused} total_ms=${Math.round(performance.now() - t0)}`);
+    recheckDue(r.snapshot.sha); // H6: HEAD has left the snapshot's commit, so the hook labels this answer too
     if (inflight?.requestId !== requestId) return;
     inflight = undefined;
-    answered = { requestId, db: memento?.get<string>(ANSWER_DB) };
-    void memento?.update(ANSWER_DB, repo.dbFile); // the value is set at once; no await before show() sets latest
+    answered = { requestId, db: memento?.get<string>(ANSWER_DB), qa: memento?.get<number>(ANSWER_QA), at: memento?.get<number>(ANSWER_AT) };
+    void memento?.update(ANSWER_DB, repo.dbFile); // the values are set at once; no await before show() sets latest
+    void memento?.update(ANSWER_QA, r.qa_id);
+    void memento?.update(ANSWER_AT, snapshot.created_at);
     await show({ type: 'answer', requestId, view: toAnswerView(r) });
   } catch (e) {
     const message = userMessage(e); // logs kind and code; empty for cancelled
@@ -260,6 +275,57 @@ const parse = (s: string): unknown => {
 };
 
 /**
+ * FR-31: a row's stored freshness when it is a well-formed recheck of its own claims (validator.storedFreshness, the shape
+ * check the recheck itself trusts), else undefined: labels and a moved range come from nothing else.
+ */
+function rowFreshness(v: { okClaims: typeof okClaims; storedFreshness: typeof storedFreshness },
+  row: { validation: string; freshness: string | null }): StoredFreshness | undefined {
+  const claims = v.okClaims(parse(row.validation));
+  const sha = (parse(row.freshness ?? '') as { checked_sha?: unknown } | undefined)?.checked_sha;
+  return claims && typeof sha === 'string' ? v.storedFreshness(row.freshness, sha, claims) : undefined;
+}
+
+/**
+ * CHA-88 (H2, FR-41): shows a stored answer, with its latest freshness, as the view's answer: an `answer` message, so `latest`
+ * and the webview's saved state carry the labels across a hidden view and a reload. Binds it (cha.answerDb, cha.answerQa,
+ * cha.answerAt). Nothing while an Ask is in flight, whose result comes next. With `at` (the bound answer's snapshot
+ * created_at), a row of another snapshot means the file was purged and indexed again elsewhere: forgetDatabase's notice.
+ */
+export async function showStored(dbFile: string, qaId: number, at?: number): Promise<void> {
+  const [store, validator, { toAnswerView }] = await Promise.all([import('../core/store.js'), import('../core/validator.js'), import('./protocol.js')]);
+  if (inflight) return;
+  const db = store.open(dbFile, { create: false });
+  let row: ReturnType<typeof store.shownAnswer>;
+  let created: number | undefined;
+  try {
+    row = store.shownAnswer(db, qaId);
+    created = row && store.getSnapshot(db, row.repo_id).created_at;
+  } finally {
+    db.close();
+  }
+  if (at !== undefined && created !== at) return forgetDatabase(dbFile);
+  const output = row && parse(row.output) as Omit<AskResult, 'qa_id'> | undefined;
+  if (!row || !output) return;
+  const view = toAnswerView({ ...output, qa_id: qaId }, rowFreshness(validator, row));
+  // The same request when it re-posts the answer shown, so a view that dropped that request (a late cancel) drops this too.
+  const requestId = latest?.type === 'answer' && latest.view.qaId === qaId ? latest.requestId : `stored-${qaId}`;
+  void memento?.update(ANSWER_DB, dbFile); // set at once; no await before show() sets latest
+  void memento?.update(ANSWER_QA, qaId);
+  void memento?.update(ANSWER_AT, created);
+  await show({ type: 'answer', requestId, view });
+}
+
+/**
+ * After a recheck of `dbFile` (recheck.ts): the answer the view shows, re-posted with its new labels; nothing when the view
+ * shows another database's answer, a pending Ask or an error.
+ */
+export async function showFreshness(dbFile: string): Promise<void> {
+  const qa = memento?.get<number>(ANSWER_QA);
+  if (memento?.get<string>(ANSWER_DB) !== dbFile || qa === undefined || (latest && latest.type !== 'answer')) return;
+  await showStored(dbFile, qa, memento?.get<number>(ANSWER_AT));
+}
+
+/**
  * FR-42 (04 section 3.13.4): the ref, then the stored row in the database of the answer shown (never that of a repository
  * picked since, whose ids name other rows), then the path: safe, indexed at the snapshot and inside the work tree through
  * any link (K9). Only then is the working-tree file opened, with the cited lines selected. A failed check opens nothing
@@ -273,14 +339,14 @@ async function openRef(ref: string): Promise<string | undefined> {
   };
   let db: Database | undefined;
   try {
-    const [{ citationTarget, parseRef, workingTreePath }, store, { safeRelPath }] = await Promise.all([import('./protocol.js'),
-      import('../core/store.js'), import('../core/config.js')]);
+    const [{ citationTarget, parseRef, workingTreePath }, store, { safeRelPath }, validator] = await Promise.all([import('./protocol.js'),
+      import('../core/store.js'), import('../core/config.js'), import('../core/validator.js')]);
     const r = parseRef(ref);
     const dbFile = memento?.get<string>(ANSWER_DB);
     if (!r || !dbFile) return reject('unknown_ref');
     db = store.open(dbFile, { create: false });
     const row = store.shownAnswer(db, r.qaId);
-    const t = row && citationTarget(parse(row.output), parse(row.validation), r);
+    const t = row && citationTarget(parse(row.output), parse(row.validation), r, rowFreshness(validator, row)); // moved: the new range
     if (!row || !t) return reject('unknown_ref');
     if (!safeRelPath(t.path)) return reject('unsafe_path');
     const snap = store.getSnapshot(db, row.repo_id);
@@ -301,12 +367,13 @@ async function openRef(ref: string): Promise<string | undefined> {
     // unsaved text, else the file (a clean TextDocument can be a stale copy of a file changed on disk).
     // ponytail: unsaved text is re-encoded as UTF-8; a file VS Code decodes otherwise than CHA (latin1) may show false drift.
     if (lines && t.quoteNorm !== undefined) {
-      const { redactedLines, findQuote } = await import('../core/validator.js');
       const bytes = doc.isDirty ? Buffer.from(doc.getText(), 'utf8') : await readFile(w.abs);
-      const now = (await redactedLines(bytes, t.path)).slice(lines.start - 1, lines.end);
-      if (findQuote(now, t.quoteNorm).length === 0) {
+      const now = (await validator.redactedLines(bytes, t.path)).slice(lines.start - 1, lines.end);
+      if (validator.findQuote(now, t.quoteNorm).length === 0) {
         log(`event=open ref=${ref} result=drift`);
-        void vscode.window.showWarningMessage(`These lines differ from commit ${snap.sha.slice(0, 7)}, where the citation was verified.`);
+        // H7: the Recheck hint always (a HEAD read here would cost a git process per open).
+        void vscode.window.showWarningMessage(`These lines differ from commit ${(t.at ?? snap.sha).slice(0, 7)}, where the citation was `
+          + `${t.at ? 'rechecked' : 'verified'}. For committed changes, run CHA: Recheck Citations; uncommitted edits are not rechecked.`);
         return undefined;
       }
     }

@@ -1,6 +1,6 @@
 // CHA-79, the status bar (FR-45; TC-116 M3 parts) in the history workspace: every state reachable in W3, in sequence, the
-// key indicator and the click menu. `HEAD moved` (CHA-88) and Recheck (CHA-41) are M4; `failed` is set with SQL here, the
-// stub-failure path is CHA-86 (W4).
+// key indicator and the click menu. `HEAD moved` (CHA-88) and Recheck (CHA-41), M4, are tested in fresh/freshness.test.ts;
+// `failed` is set with SQL here, the stub-failure path is CHA-86 (W4).
 import * as assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
@@ -163,7 +163,7 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     assert.match(await settled(tooltip, /Gemini API key: not set\./), /Gemini API key: not set\./);
   });
 
-  it('click: a quick pick with Index, Switch Provider, Set and Clear API Key (no Recheck before FR-31), running the pick', async () => {
+  it('click: a quick pick with Index, Recheck Citations, Switch Provider, Set and Clear API Key (04 section 3.13.6), running the pick', async () => {
     const picks: string[][] = [];
     const restore = stub('showQuickPick', ((items: vscode.QuickPickItem[]) => {
       picks.push(items.map((i) => i.label));
@@ -171,7 +171,7 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     }) as never);
     const shown = await messages(() => vscode.commands.executeCommand(api().status.command as string)).finally(restore);
     assert.deepEqual(picks, [STATUS_MENU.map((m) => m.label)]);
-    assert.deepEqual(picks[0], ['Index Repository', 'Switch Provider', 'Set Gemini API Key', 'Clear Gemini API Key']);
+    assert.deepEqual(picks[0], ['Index Repository', 'Recheck Citations', 'Switch Provider', 'Set Gemini API Key', 'Clear Gemini API Key']);
     assert.deepEqual(shown.info, ['Gemini API key cleared.']); // the picked command ran
   });
 

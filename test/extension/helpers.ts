@@ -252,6 +252,33 @@ export async function indexHistory(): Promise<RepoRow> {
   }
 }
 
+/** Answers the next input boxes in order (undefined dismisses one), recording each box's title, until restore(). */
+export function inputs(...answers: (string | undefined)[]): { titles: string[]; restore(): void } {
+  const titles: string[] = [];
+  const restore = stub('showInputBox', (o?: vscode.InputBoxOptions) => {
+    titles.push(o?.title ?? '');
+    return Promise.resolve(answers.shift());
+  });
+  return { titles, restore };
+}
+
+/**
+ * CHA-89, CHA-78: the recorder's pack chain up to Generate, through the extension: the history workspace indexed, the refusal
+ * question asked in the Ask view (its leads raise one open question in owner), then CHA: Generate Handover Pack for owner.
+ * Returns Generate's result; fails on any message but the draft's information.
+ */
+export async function packHistory(api: TestApi): Promise<{ id: number; version: number; file: string }> {
+  await indexHistory();
+  await vscode.commands.executeCommand('cha.ask.focus');
+  await api.askView.ready();
+  const question = expected<{ questions: { refusal: string } }>().questions.refusal;
+  await withUi(undefined, () => api.askView.receive({ type: 'ask', requestId: 'r-pack-refusal', question }));
+  const { result, shown } = await withUi('owner', () =>
+    vscode.commands.executeCommand<{ id: number; version: number; file: string } | undefined>('cha.pack.generate'));
+  if (!result || shown.warning.length + shown.error.length > 0) throw new Error(`Generate failed: ${JSON.stringify({ result, shown })}`);
+  return result;
+}
+
 /** The CHA database of the workspace's repository: <globalStorageUri>/<repoKey(repoRoot)>.sqlite (04 section 3.13.1). */
 export async function workspaceDb(api: TestApi): Promise<{ root: string; dbFile: string }> {
   const root = await repoRoot(vscode.workspace.workspaceFolders![0]!.uri.fsPath);
@@ -273,7 +300,10 @@ export function sql<T>(dbFile: string, fn: (db: Database) => T, write = false): 
 const TABLES = ['repos', 'files', 'chunks', 'authors', 'file_authorship', 'deps', 'qa_log', 'packs', 'open_questions'];
 const VARY: Record<string, string[]> = {
   repos: ['created_at', 'updated_at', 'cloud_notice_at'], chunks: ['embedded_at'], authors: ['email_hash'], qa_log: ['created_at', 'latency_ms'],
+  packs: ['created_at', 'reviewed_at'], open_questions: ['created_at', 'status_changed_at'],
 };
+/** A pack banner's date (the first line's ` on YYYY-MM-DD`), which differs when a test runs on another day than the recorder. */
+export const packDate = (s: string): string => s.replace(/^([^\n]*?) on \d{4}-\d{2}-\d{2}/, '$1 on <date>');
 /**
  * Every CHA table's rows in insertion order without VARY's fields (BLOBs as hex, repos.stats without stage_ms), and the
  * chunks_fts count. Row counts are the array lengths, so one deepEqual compares the JSON results and the row counts.
@@ -290,6 +320,7 @@ export function parityRows(dbFile: string): Record<string, unknown[]> {
           delete stats.stage_ms;
           r.stats = stats;
         }
+        if (t === 'packs') for (const k of ['markdown', 'reviewed_markdown']) if (typeof r[k] === 'string') r[k] = packDate(r[k]);
         return r;
       });
     }
@@ -320,13 +351,15 @@ export const filesUnder = (dir: string, keep: (name: string) => boolean = () => 
 /**
  * 06 section 2.2 for the calling describe(): it starts with an empty CHA storage folder and leaves CHA's user settings and
  * storage as it found them. Tests change settings at the Global target only, so nothing is written into a fixture (C21).
- * Returns the accessor, available from the suite's first test on.
+ * The HEAD hook (CHA-88) is paused, so no background `git rev-parse` races a suite's process counts, held git calls or
+ * Purge; only the freshness suite (fresh/) runs it. Returns the accessor, available from the suite's first test on.
  */
 export function freshSuite(): () => TestApi {
   let api: TestApi | undefined;
   const saved = new Map<string, unknown>();
   before(async () => {
     api = await activate();
+    api.head.pause(true);
     rmSync(api.globalStorageUri.fsPath, { recursive: true, force: true });
     const cha = vscode.workspace.getConfiguration('cha');
     for (const key of Object.keys(manifest.contributes.configuration.properties)) {

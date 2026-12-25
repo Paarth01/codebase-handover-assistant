@@ -4,13 +4,17 @@ import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import type { RepoRow, Visibility } from '../core/store';
 import { abortAsk, askHoldsDb, askViewApi, forgetDatabase, postStatus, registerAskView, type AskViewApi } from './askView';
 import { acceptEgress, ASK_RUNNING, askConflict, cloudBlocked, currentRepo, indexingPct, initHost, log, modelMode, pickedFolder, prepareModel,
-  readSettings, readStatus, report, setIndexing, userMessage } from './host';
+  readSettings, readStatus, report, setIndexing, setRechecked, userMessage } from './host';
+import { abortPack, packBusy, registerPacks } from './packs';
+import { questionsViewApi, refreshQuestions, registerQuestionsView, type QuestionsViewApi } from './questionsView';
+import { armHead, headApi, registerRecheck } from './recheck';
 import { refreshRisk, registerRiskView, riskViewApi, type RiskViewApi } from './riskView';
 import { API_KEY, getOrCreateSalt, keyFromInput, plain, progressMessage, STATUS_MENU, statusText, statusTooltip } from './state';
 
-const emptyTree: vscode.TreeDataProvider<vscode.TreeItem> = {
-  getChildren: () => [],
-  getTreeItem: (item) => item,
+/** Both trees reload after Index (its start and end), Purge, and a settings or folder change (04:1175). */
+const refreshTrees = (): void => {
+  refreshRisk();
+  refreshQuestions();
 };
 
 /** What activate() returns in Test mode only (04 section 3.13.1; E8). Feature tracks add their handles here. */
@@ -23,6 +27,8 @@ export interface TestApi {
   refreshStatus(): Promise<void>;
   secrets: vscode.SecretStorage;
   workspaceState: vscode.Memento; // the Ask view's answer binding and purge marker (askView.ts)
+  head: { pause(on: boolean): void }; // CHA-88's HEAD hook, paused by freshSuite() (recheck.ts)
+  questions: QuestionsViewApi; // CHA-78's Open Questions tree (questionsView.ts)
 }
 
 let status: vscode.StatusBarItem | undefined;
@@ -39,6 +45,7 @@ function refreshStatus(): Promise<void> {
   statusQueue = statusQueue.then(async () => {
     try {
       const s = await readStatus();
+      armHead(s.index.kind === 'ready' || s.index.kind === 'moved'); // CHA-88: the HEAD hook polls only while a snapshot is ready
       if (status && s.index.kind === 'no_repo') status.hide();
       else if (status) {
         status.text = statusText(s);
@@ -121,7 +128,7 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     started = true;
     setIndexing(0);
     void refreshStatus();
-    refreshRisk();
+    refreshTrees();
     // Registered at once, so deactivate() or the block aborts the run, and waits for it, from the salt read on (A8).
     const abort = new AbortController();
     const indexing = (async () => {
@@ -161,10 +168,11 @@ async function indexRepository(context: vscode.ExtensionContext): Promise<RepoRo
     if (started) { // only the call that reserved the run: a refused second Index keeps the running one's handle (deactivate)
       indexRun = undefined;
       setIndexing(undefined);
+      setRechecked(undefined); // CHA-88: a new snapshot is rechecked afresh by the hook's next tick
     }
     if (started || pickedFolder() !== picked) {
       await refreshStatus(); // the Ask view's state line too
-      refreshRisk();
+      refreshTrees();
     }
   }
 }
@@ -186,6 +194,8 @@ async function purgeIndex(context: vscode.ExtensionContext): Promise<string[] | 
     const busy = () => {
       if (indexingPct() !== undefined) throw new ChaError('conflict', 'index_running', 'An index is running in this window: cancel it or let it end, then purge.');
       if (askHoldsDb()) throw new ChaError('conflict', 'ask_running', 'An Ask is running in this window: let it end, then purge.');
+      // CHA-89, CHA-78 (D5): a pack or question command, between its database work and its file write or UPDATE (packs.ts)
+      if (packBusy()) throw new ChaError('conflict', 'pack_running', 'A handover pack or open-question command is running in this window: let it end, then purge.');
     };
     busy();
     const repo = await currentRepo({ pick: true }); // several folders: which repository to purge
@@ -204,6 +214,7 @@ async function purgeIndex(context: vscode.ExtensionContext): Promise<string[] | 
     }
     busy(); // an index or Ask may have started while the modal was open
     const removed = store.purge(repo.dbFile); // synchronous: nothing else runs before it ends
+    setRechecked(undefined); // CHA-88: no `HEAD moved: n` from the purged file after a re-index
     log(`event=purge removed=${removed.length}`);
     await forgetDatabase(repo.dbFile);
     void vscode.window.showInformationMessage(`CHA: purged the index of ${plain(repo.root)}. ${store.PROVIDER_COPIES_NOTICE}`);
@@ -213,7 +224,7 @@ async function purgeIndex(context: vscode.ExtensionContext): Promise<string[] | 
     return undefined;
   } finally {
     await refreshStatus(); // the status bar and the Ask view's state line: not indexed (UC-10 step 3); also after a new folder pick
-    refreshRisk();
+    refreshTrees();
   }
 }
 
@@ -281,8 +292,8 @@ async function clearApiKey(secrets: vscode.SecretStorage): Promise<void> {
   void vscode.window.showInformationMessage('Gemini API key cleared.');
 }
 
-const BLOCKED_RUN = 'Cloud providers are now blocked for this workspace (cha.blockCloudProviders): CHA stopped its running Index or Ask '
-  + 'and sends nothing more. A request already sent cannot be recalled.';
+const BLOCKED_RUN = 'Cloud providers are now blocked for this workspace (cha.blockCloudProviders): CHA stopped its running Index, Ask or pack '
+  + 'generation and sends nothing more. A request already sent cannot be recalled.';
 
 /**
  * SEC-16a on running commands: the block switched on while this window indexes or asks aborts both, so no further embedding
@@ -294,8 +305,9 @@ function stopCloudRuns(): void {
   const index = indexRun !== undefined && !indexRun.abort.signal.aborted;
   indexRun?.abort.abort();
   const ask = abortAsk(BLOCKED_RUN);
-  if (!index && !ask) return;
-  log(`event=block action=abort index=${index} ask=${ask}`);
+  const pack = abortPack(); // CHA-89: a Generate, from its first await on
+  if (!index && !ask && !pack) return;
+  log(`event=block action=abort index=${index} ask=${ask} pack=${pack}`);
   void vscode.window.showWarningMessage(BLOCKED_RUN);
 }
 
@@ -317,18 +329,20 @@ export function activate(context: vscode.ExtensionContext): TestApi | undefined 
       if (pick) await vscode.commands.executeCommand(pick.command);
     }),
     registerAskView(context, refreshStatus),
+    registerRecheck(refreshStatus), // CHA-41's cha.recheck and CHA-88's HEAD hook (its interval's disposable)
     registerRiskView(),
-    vscode.window.registerTreeDataProvider('cha.questions', emptyTree),
+    registerQuestionsView(), // CHA-78's Open Questions tree and its commands
+    registerPacks(context, refreshQuestions), // CHA-89's Generate, Approve and Export Handover Pack
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('cha')) return;
       if (cloudBlocked()) stopCloudRuns();
       void refreshStatus();
-      refreshRisk();
+      refreshTrees();
     }),
     // currentRepo() depends on the folders: a second folder, or the picked one removed, changes what every view shows.
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       void refreshStatus();
-      refreshRisk();
+      refreshTrees();
     }),
     context.secrets.onDidChange((e) => {
       if (e.key === API_KEY) void refreshStatus();
@@ -350,7 +364,7 @@ export function activate(context: vscode.ExtensionContext): TestApi | undefined 
   return context.extensionMode === vscode.ExtensionMode.Test
     ? {
       globalStorageUri: context.globalStorageUri, logUri: context.logUri, askView: askViewApi, risk: riskViewApi, status, refreshStatus,
-      secrets: context.secrets, workspaceState: context.workspaceState,
+      secrets: context.secrets, workspaceState: context.workspaceState, head: headApi, questions: questionsViewApi,
     }
     : undefined;
 }
@@ -363,6 +377,8 @@ export function activate(context: vscode.ExtensionContext): TestApi | undefined 
  */
 export function deactivate(): Promise<unknown> | undefined {
   abortAsk();
+  abortPack(); // as Ask's: its settling is not awaited
+
   indexRun?.abort.abort();
   return indexRun?.done;
 }

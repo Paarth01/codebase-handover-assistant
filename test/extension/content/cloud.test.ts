@@ -6,7 +6,7 @@
 // Ask asks its own question, whose scripted claim names it, so no check reads an answer an earlier test left in the view.
 // #7 runs last: it deletes the SecretStorage key, and VS Code 1.151.1 read a key deleted and stored again at once as missing
 // for a moment (an Ask 85 ms later got no_api_key in 2 of 3 runs), so no test after it needs the key.
-// ponytail: pack files (TC-129's last place) are searched once packs exist (M4, CHA-38).
+// Pack files (TC-129's last place) are searched by history/packs.test.ts R3 (CHA-89).
 import * as assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -26,8 +26,8 @@ const KEY = `cha-test-key-${randomUUID()}`; // set through CHA: Set Gemini API K
 const HOST_KEY = `cha-test-key-${randomUUID()}`; // GEMINI_API_KEY in the host's environment, which CHA never reads (#7)
 const SEND = 'Send to Gemini';
 const BLOCKED = 'Cloud providers are blocked for this workspace. No local provider is available in this build (SEC-02 not built).';
-const BLOCKED_RUN = 'Cloud providers are now blocked for this workspace (cha.blockCloudProviders): CHA stopped its running Index or Ask '
-  + 'and sends nothing more. A request already sent cannot be recalled.';
+const BLOCKED_RUN = 'Cloud providers are now blocked for this workspace (cha.blockCloudProviders): CHA stopped its running Index, Ask or pack '
+  + 'generation and sends nothing more. A request already sent cannot be recalled.';
 const DECLINED = 'Data-egress notice not accepted.';
 const NO_KEY = 'No Gemini API key: run "CHA: Set Gemini API Key", or set GEMINI_API_KEY for the CLI.';
 const question = (n: number) => `Where is an owner found by id? case-${n}`;
