@@ -441,7 +441,14 @@ describe('open questions (CHA-39; FR-28, FR-29, SEC-12)', () => {
     expect(questions[3]!.question).toBe('src/owner/OwnerMapper.java is known mainly by Avery Lane. What are its known pitfalls, and who else can review changes?');
     expect(questions[1]!.question).toBe(`CHA could not answer "Who validates an owner?" from the code at ${HEADS.history.slice(0, 7)}. `
       + 'Where is this handled, or does it live outside this repository?');
-    expect(questions.some((q) => q.risk_kind === 'hotspot')).toBe(false); // CHA-37 is not built: no hotspot question
+    expect(questions.some((q) => q.risk_kind === 'hotspot')).toBe(false); // ranked (CHA-37), but no history file has 10 revisions (at most 6)
+    // The pack's table: priority first, then hotspot rank within a priority (04 3.12.3): the no-clear-author file (2), the two
+    // refusals (3), then the islands (4) as OwnerValidator 1, OwnerService 2, OwnerMapper 3; --questions keeps path order.
+    const rows = readFileSync(g.file, 'utf8').split('\n').filter((l) => / \| (risk: [\w\\]+|refusal) \| open \|$/.test(l))
+      .map((l) => l.split(' | ').slice(2, 4).join(' ')); // the kind is Markdown-escaped in the table (no\_clear\_author)
+    expect(rows).toEqual(['src/owner/OwnerDefaults.java risk: no\\_clear\\_author', 'src/owner/OwnerService.java refusal',
+      'src/vet/VetSchedule.java, src/owner/OwnerMapper.java refusal', 'src/owner/OwnerValidator.java risk: island',
+      'src/owner/OwnerService.java risk: island', 'src/owner/OwnerMapper.java risk: island']);
     const answered = ok('question', await pack(db, ['--question', String(questions[4]!.id), '--set', 'answered', '--text', 'Ask Blake.', '--role', 'KT lead']));
     const again = ok('generate', await pack(db, ['--module', 'owner']));
     expect(again.questions).toEqual({ created: 0, counts: { module: 'owner', open: 5, answered: 1, escalated: 0, dropped: 0 } });
@@ -452,16 +459,35 @@ describe('open questions (CHA-39; FR-28, FR-29, SEC-12)', () => {
       .toEqual([expect.stringContaining('"Where are   vet schedules  kept?"')]);
   });
 
-  it('TC-56 (b): riskQuestion on synthetic rows: a top-5 hotspot needs at least 10 revisions; "not computed" is never a hotspot', () => {
+  it('TC-56 (b): riskQuestion on synthetic rows: a top-5 hotspot needs at least 10 revisions', () => {
     const f = (over: Partial<FileRisk>): FileRisk => ({ path: 'src/a/A.java', module: 'a', in_doa_scope: true, doa_author_count: 2, main_author: { display_name: 'Avery Lane', last_active: '2026-01-30' },
-      knowledge_island: false, no_clear_author: false, main_author_inactive: false, hotspot_rank: 'not computed', revisions: 12, ...over });
+      knowledge_island: false, no_clear_author: false, main_author_inactive: false, hotspot_rank: 6, revisions: 12, ...over });
     expect(riskQuestion(f({ hotspot_rank: 3, revisions: 10 }), 'a')).toEqual({ module: 'a', source: 'risk', source_key: 'src/a/A.java', risk_kind: 'hotspot', priority: 5,
       question: 'src/a/A.java is one of the most-changed files in a (10 revisions). Why does it change so often, and what usually breaks?', file_paths: ['src/a/A.java'] });
     expect(riskQuestion(f({ hotspot_rank: 3, revisions: 9 }), 'a')).toBeUndefined();
-    expect(riskQuestion(f({ hotspot_rank: 6, revisions: 12 }), 'a')).toBeUndefined();
-    expect(riskQuestion(f({}), 'a')).toBeUndefined();
-    expect(riskQuestion(f({ in_doa_scope: false, doa_author_count: null, main_author: null, main_author_inactive: null }), 'a')).toBeUndefined();
+    expect(riskQuestion(f({ hotspot_rank: 5, revisions: 10 }), 'a')?.risk_kind).toBe('hotspot');
+    expect(riskQuestion(f({}), 'a')).toBeUndefined(); // rank 6
+    const notSource = { in_doa_scope: false, doa_author_count: null, main_author: null, main_author_inactive: null };
+    expect(riskQuestion(f(notSource), 'a')).toBeUndefined();
+    expect(riskQuestion(f({ ...notSource, hotspot_rank: 1 }), 'a')?.risk_kind).toBe('hotspot'); // every kept file is ranked (DL-38)
     expect(riskQuestion(f({ knowledge_island: true, doa_author_count: 1, hotspot_rank: 1 }), 'a')?.risk_kind).toBe('island'); // one question per file, the first kind
+  });
+
+  it('TC-56 (b), real-data half: CHA-37\'s ranks on the indexed history fixture give VetSchedule.java (2 DOA authors, rank 1) a hotspot question at 10 revisions, none at 9', async () => {
+    const F2 = 'src/vet/VetSchedule.java'; // 6 mined revisions: the stored count is raised, the rank is riskReport's
+    for (const revisions of [9, 10]) {
+      const db = copy(base.history, join(work, `r${revisions}.sqlite`));
+      withDb(db, (d) => d.prepare('UPDATE files SET revisions = ? WHERE path = ?').run(revisions, F2));
+      withDb(db, (d) => expect(riskReport(d, getSnapshot(d, 1), 'vet').files.find((x) => x.path === F2)).toMatchObject({ doa_author_count: 2, hotspot_rank: 1, revisions }));
+      const g = ok('generate', await pack(db, ['--module', 'vet']));
+      const { questions } = await questionsOf(db, 'vet');
+      expect(questions.map((q) => [q.priority, q.risk_kind, q.files])).toEqual([[4, 'island', ['src/vet/VetRepository.java']],
+        ...(revisions === 10 ? [[5, 'hotspot', [F2]]] : [])]);
+      if (revisions === 10) {
+        expect(questions[1]!.question).toBe(`${F2} is one of the most-changed files in vet (10 revisions). Why does it change so often, and what usually breaks?`);
+        expect(readFileSync(g.file, 'utf8')).toContain(` | ${F2} | risk: hotspot | open |`);
+      }
+    }
   });
 
   it('TC-56 (c): 400 days after the last commit every island is an inactive island, priority 1, naming the last-active date', () => {
@@ -755,7 +781,7 @@ describe('renderPack and file names (SEC-05, SEC-11, PACK_FILE)', () => {
       modules: [{ module, files: 1, knowledge_islands: 1, islands_pct: 100, inactive_islands: 0, no_clear_author: 0, no_clear_author_pct: 0,
         truck_factor: { value: null, status: 'inconclusive', authors_to_consult: [] } }],
       files: [{ path, module, in_doa_scope: true, doa_author_count: 1, main_author: { display_name: 'Na`me|\u0007x', last_active: '2026-01-01' },
-        knowledge_island: true, no_clear_author: false, main_author_inactive: false, hotspot_rank: 'not computed', revisions: 3 }],
+        knowledge_island: true, no_clear_author: false, main_author_inactive: false, hotspot_rank: 1, revisions: 3 }],
     };
     const evil = '![x](https://example.invalid/?d=1) <script>alert(1)</script>\nsecond | line\u001b[31m';
     const question: QuestionView = { id: 7, module, source: 'risk', risk_kind: 'island', priority: 4, question: `${path} is known mainly by Na\`me|\n x.`,

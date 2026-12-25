@@ -392,13 +392,13 @@ export function insertFiles(db: Database, snapshotId: number, rows: FileRow[]): 
   })));
 }
 
-export interface KeptFile { id: number; path: string; module: string; language: string | null; revisions: number }
+export interface KeptFile { id: number; path: string; module: string; language: string | null; revisions: number; line_count: number }
 /**
  * The snapshot's files without a skip reason, by path (NFR-04): the files git mining covers (FR-02) and the risk report
  * lists (FR-17), inside the index prefix or not.
  */
 export function keptFiles(db: Database, snapshotId: number): KeptFile[] {
-  return db.prepare('SELECT id, path, module, language, revisions FROM files WHERE repo_id = ? AND skip_reason IS NULL ORDER BY path')
+  return db.prepare('SELECT id, path, module, language, revisions, line_count FROM files WHERE repo_id = ? AND skip_reason IS NULL ORDER BY path')
     .all(snapshotId) as unknown as KeptFile[];
 }
 
@@ -1068,7 +1068,7 @@ export function insertQuestions(db: Database, rows: NewQuestion[], now: number):
 
 /**
  * The file's questions, or one module's: by module name, priority, then path for risk questions, then creation order (04 section
- * 3.12.3). ponytail: no hotspot-rank tie-break (the rank is not stored); sort by the report's rank at render time once CHA-37 sets one.
+ * 3.12.3). The hotspot rank is per snapshot and not stored, so only the pack's table adds it (pack.ts byHotspot, CHA-37); file-wide lists keep this order.
  */
 export function listQuestions(db: Database, module?: string): QuestionRow[] {
   return db.prepare(`SELECT * FROM open_questions WHERE (? IS NULL OR module = ?)

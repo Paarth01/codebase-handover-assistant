@@ -1,5 +1,5 @@
-// Knowledge-risk analysis (04 sections 3.6.1-3.6.7; FR-12 to FR-14, FR-16, FR-17, SEC-12): degree of authorship (DOA),
-// knowledge islands, truck factor, confidence warnings and the risk report. Reads and writes only the database: no git, no model.
+// Knowledge-risk analysis (04 sections 3.6.1-3.6.7; FR-12 to FR-17, SEC-12): degree of authorship (DOA), knowledge islands,
+// truck factor, churn hotspots, confidence warnings and the risk report. Reads and writes only the database: no git, no model.
 import { ChaError } from './config';
 import { escapeMd } from './redact';
 import { keptFiles, listAuthors, setDoa, shares, type Database, type KeptFile, type RepoRow, type Share } from './store';
@@ -158,7 +158,7 @@ export interface FileRisk {
   main_author: { display_name: string; last_active: string } | null; // last_active: UTC date of the author's last commit
   knowledge_island: boolean; no_clear_author: boolean;
   main_author_inactive: boolean | null; // null without a main author
-  hotspot_rank: number | 'not computed'; // CHA-37 (M4)
+  hotspot_rank: number; // FR-15 (CHA-37): 1 = most revisions in the module (hotspotRanks)
   revisions: number; // non-bot commits
 }
 export interface RiskReport {
@@ -175,6 +175,19 @@ const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0); // code-u
 export function moduleOrder(a: ModuleRisk, b: ModuleRisk): number {
   const [ta, tb] = [a.truck_factor.value ?? Infinity, b.truck_factor.value ?? Infinity]; // compared, never subtracted (Infinity - Infinity)
   return (b.islands_pct ?? -1) - (a.islands_pct ?? -1) || (ta < tb ? -1 : ta > tb ? 1 : 0) || byText(a.module, b.module);
+}
+
+/**
+ * FR-15 (04 section 3.6.4; CHA-37, DL-38): each file's churn-hotspot rank within its module, 1 first: revisions (non-bot commits)
+ * descending, then line count descending (proposed), then path in code-unit order, so every rank is distinct. The caller passes
+ * every kept file, so source and non-source files rank together and skipped ones (binary, vendored, ...) never do.
+ */
+export function hotspotRanks(files: { path: string; module: string; revisions: number; line_count: number }[]): Map<string, number> {
+  const ranks = new Map<string, number>();
+  for (const list of group(files, (f) => f.module).values()) { // group's lists are new arrays: the input is never re-sorted
+    list.sort((a, b) => b.revisions - a.revisions || b.line_count - a.line_count || byText(a.path, b.path)).forEach((f, i) => ranks.set(f.path, i + 1));
+  }
+  return ranks;
 }
 
 /**
@@ -209,6 +222,7 @@ export function riskReport(db: Database, snapshot: RepoRow, module?: string): Ri
     return { value: tf, status: 'computed', authors_to_consult: removed.map((id) => authors.get(id)!.display_name).sort(byText) };
   };
   const scopeIds = (list: KeptFile[]) => list.filter((f) => SOURCE_LANGUAGES.has(f.language ?? '')).map((f) => f.id);
+  const ranks = hotspotRanks(kept); // per module, so --module changes no rank
 
   const files = kept.filter((f) => module === undefined || f.module === module).map((f): FileRisk => {
     const scope = SOURCE_LANGUAGES.has(f.language ?? '');
@@ -221,7 +235,7 @@ export function riskReport(db: Database, snapshot: RepoRow, module?: string): Ri
       main_author: main ? { display_name: main.display_name, last_active: new Date(Math.min(main.last_commit_at, MAX_DAY)).toISOString().slice(0, 10) } : null,
       knowledge_island: scope && doaAuthors.length === 1, no_clear_author: scope && doaAuthors.length === 0,
       main_author_inactive: main ? snapshot.commit_time_ms - main.last_commit_at > INACTIVE_MS : null,
-      hotspot_rank: 'not computed', revisions: f.revisions,
+      hotspot_rank: ranks.get(f.path)!, revisions: f.revisions,
     };
   });
 
@@ -288,7 +302,8 @@ export const RISK_REPORT_SCHEMA = {
       main_author: { anyOf: [{ type: 'null' }, closed({ display_name: NAME, last_active: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' } })] },
       knowledge_island: { type: 'boolean' }, no_clear_author: { type: 'boolean' },
       main_author_inactive: { anyOf: [{ type: 'null' }, { type: 'boolean' }] },
-      hotspot_rank: { anyOf: [{ type: 'integer', minimum: 1 }, { const: 'not computed' }] }, revisions: COUNT,
+      hotspot_rank: { description: 'FR-15: rank within the module by revisions, then line count, then path; 1 first.', type: 'integer', minimum: 1 },
+      revisions: COUNT,
     }) },
   }),
 };

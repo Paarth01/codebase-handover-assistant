@@ -7,8 +7,8 @@ import { join, resolve } from 'node:path';
 import { Ajv } from 'ajv';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  analyse, confidenceWarnings, doa, fileAuthors, isDoaAuthor, moduleOrder, RISK_REPORT_SCHEMA, riskMarkdown, riskReport, riskTree, truckFactor,
-  withinOneEdit, type ModuleRisk, type RiskNode, type RiskReport, type RiskWarning,
+  analyse, confidenceWarnings, doa, fileAuthors, hotspotRanks, isDoaAuthor, moduleOrder, RISK_REPORT_SCHEMA, riskMarkdown, riskReport, riskTree,
+  truckFactor, withinOneEdit, type ModuleRisk, type RiskNode, type RiskReport, type RiskWarning,
 } from '../../src/core/analysis.js';
 import { parseConfig } from '../../src/core/config.js';
 import { mine } from '../../src/core/gitmine.js';
@@ -203,13 +203,49 @@ describe('truck factor (CHA-35, FR-14, E12; TC-22)', () => {
   });
 });
 
+describe('churn hotspots (CHA-37, FR-15, 04 section 3.6.4; TC-24)', () => {
+  it('TC-24 (a): per module, revisions descending; a revision tie goes to the larger file (proposed), an equal size to the path', () => {
+    const f = (path: string, module: string, revisions: number, line_count: number) => ({ path, module, revisions, line_count });
+    const list = [
+      f('a/Aaa.java', 'a', 7, 10), f('b/One.java', 'b', 1, 5), f('a/Bbb.java', 'a', 7, 300), // the tie: Bbb is larger, so it ranks first
+      f('a/Top.java', 'a', 9, 1), f('a/Ddd.java', 'a', 2, 50), f('a/Ccc.java', 'a', 2, 50), f('b/Two.java', 'b', 0, 900),
+    ];
+    const ranks = { 'a/Top.java': 1, 'a/Bbb.java': 2, 'a/Aaa.java': 3, 'a/Ccc.java': 4, 'a/Ddd.java': 5, 'b/One.java': 1, 'b/Two.java': 2 };
+    expect(Object.fromEntries(hotspotRanks(list))).toEqual(ranks);
+    expect(Object.fromEntries(hotspotRanks([...list].reverse()))).toEqual(ranks); // the input order changes nothing
+    expect(hotspotRanks([])).toEqual(new Map());
+  });
+
+  it('TC-24 (b): the history fixture in 06 section 3.2\'s order (owner F3, F1, F4, F5; vet F2, F6), every kept file ranked in its module', async () => {
+    const { snapshot } = await indexed();
+    const order = (module: string) => riskReport(db, snapshot).files.filter((f) => f.module === module)
+      .sort((a, b) => Number(a.hotspot_rank) - Number(b.hotspot_rank)).map((f) => [f.path, f.revisions, f.hotspot_rank]);
+    expect(order('owner')).toEqual([['src/owner/OwnerValidator.java', 6, 1], ['src/owner/OwnerService.java', 5, 2],
+      ['src/owner/OwnerMapper.java', 4, 3], ['src/owner/OwnerDefaults.java', 2, 4]]);
+    expect(order('vet')).toEqual([['src/vet/VetSchedule.java', 6, 1], ['src/vet/VetRepository.java', 2, 2]]);
+    expect(order('(root)')).toEqual([['README.md', 2, 1]]); // not source, still ranked (DL-38); .mailmap and vendor/ are skipped
+    expect(riskReport(db, snapshot, 'vet').files.map((f) => [f.path, f.hotspot_rank])) // per module, so --module changes no rank
+      .toEqual([['src/vet/VetRepository.java', 2], ['src/vet/VetSchedule.java', 1]]);
+    // A revision tie read from the database: the larger file (files.line_count) first, an equal size by path.
+    const set = (path: string, revisions: number, lines: number) =>
+      db.prepare('UPDATE files SET revisions = ?, line_count = ? WHERE repo_id = ? AND path = ?').run(revisions, lines, snapshot.id, path);
+    set('src/owner/OwnerMapper.java', 5, 10);
+    set('src/owner/OwnerService.java', 5, 900);
+    expect(order('owner').map((r) => r[0])).toEqual(['src/owner/OwnerValidator.java', 'src/owner/OwnerService.java', 'src/owner/OwnerMapper.java',
+      'src/owner/OwnerDefaults.java']);
+    set('src/owner/OwnerService.java', 5, 10);
+    expect(order('owner').map((r) => r[0])).toEqual(['src/owner/OwnerValidator.java', 'src/owner/OwnerMapper.java', 'src/owner/OwnerService.java',
+      'src/owner/OwnerDefaults.java']);
+  });
+});
+
 describe('risk report (CHA-24, FR-13, FR-17)', () => {
   const tfThin = { value: null, status: 'inconclusive', authors_to_consult: [] };
   const outside = { in_doa_scope: false, doa_author_count: null, main_author: null, knowledge_island: false, no_clear_author: false,
-    main_author_inactive: null, hotspot_rank: 'not computed' };
+    main_author_inactive: null };
   const owned = (n: number, name: string, lastActive: string) => ({ in_doa_scope: true, doa_author_count: n,
     main_author: { display_name: name, last_active: lastActive }, knowledge_island: n === 1, no_clear_author: false,
-    main_author_inactive: false, hotspot_rank: 'not computed' });
+    main_author_inactive: false });
   const ajv = new Ajv();
   const valid = ajv.compile(RISK_REPORT_SCHEMA);
 
@@ -225,14 +261,14 @@ describe('risk report (CHA-24, FR-13, FR-17)', () => {
         { module: 'vet', files: 2, knowledge_islands: 1, islands_pct: 50, inactive_islands: 0, no_clear_author: 0, no_clear_author_pct: 0, truck_factor: tfThin },
         { module: '(root)', files: 0, knowledge_islands: 0, islands_pct: null, inactive_islands: 0, no_clear_author: 0, no_clear_author_pct: null, truck_factor: tfThin },
       ],
-      files: [
-        { path: 'README.md', module: '(root)', ...outside, revisions: 2 }, // .mailmap is skipped (SEC-13)
-        { path: 'src/owner/OwnerDefaults.java', module: 'owner', ...outside, in_doa_scope: true, doa_author_count: 0, no_clear_author: true, revisions: 2 },
-        { path: 'src/owner/OwnerMapper.java', module: 'owner', ...owned(1, 'Avery Lane', '2026-01-26'), revisions: 4 },
-        { path: 'src/owner/OwnerService.java', module: 'owner', ...owned(1, 'Avery Lane', '2026-01-26'), revisions: 5 },
-        { path: 'src/owner/OwnerValidator.java', module: 'owner', ...owned(1, 'Casey Hart', '2026-01-30'), revisions: 6 },
-        { path: 'src/vet/VetRepository.java', module: 'vet', ...owned(1, 'Asha Rao', '2026-01-11'), revisions: 2 },
-        { path: 'src/vet/VetSchedule.java', module: 'vet', ...owned(2, 'Avery Lane', '2026-01-26'), revisions: 6 }, // 3.9798 > 3.8905
+      files: [ // hotspot_rank: TC-24 (b), 06 section 3.2
+        { path: 'README.md', module: '(root)', ...outside, hotspot_rank: 1, revisions: 2 }, // .mailmap is skipped (SEC-13)
+        { path: 'src/owner/OwnerDefaults.java', module: 'owner', ...outside, in_doa_scope: true, doa_author_count: 0, no_clear_author: true, hotspot_rank: 4, revisions: 2 },
+        { path: 'src/owner/OwnerMapper.java', module: 'owner', ...owned(1, 'Avery Lane', '2026-01-26'), hotspot_rank: 3, revisions: 4 },
+        { path: 'src/owner/OwnerService.java', module: 'owner', ...owned(1, 'Avery Lane', '2026-01-26'), hotspot_rank: 2, revisions: 5 },
+        { path: 'src/owner/OwnerValidator.java', module: 'owner', ...owned(1, 'Casey Hart', '2026-01-30'), hotspot_rank: 1, revisions: 6 },
+        { path: 'src/vet/VetRepository.java', module: 'vet', ...owned(1, 'Asha Rao', '2026-01-11'), hotspot_rank: 2, revisions: 2 },
+        { path: 'src/vet/VetSchedule.java', module: 'vet', ...owned(2, 'Avery Lane', '2026-01-26'), hotspot_rank: 1, revisions: 6 }, // 3.9798 > 3.8905
       ],
     });
     expect(valid(r), JSON.stringify(valid.errors)).toBe(true);
@@ -386,6 +422,9 @@ describe('risk report (CHA-24, FR-13, FR-17)', () => {
     const extraWarning = copy();
     (extraWarning.warnings[0] as unknown as Record<string, unknown>).names = ['Avery Lane', 'Casey Hart'];
     expect([withDoa, badPct, email, extraWarning, { ...copy(), complete: true }].map((x) => valid(x))).toEqual([false, false, false, false, false]);
+    const rank = (hotspot_rank: unknown) => { const c = copy(); (c.files[0] as unknown as Record<string, unknown>).hotspot_rank = hotspot_rank; return valid(c); };
+    expect(['not computed', 0, 1.5, '1', null].map(rank)).toEqual([false, false, false, false, false]); // CHA-37: always a rank from 1
+    expect(rank(7)).toBe(true);
   });
 
   it('Markdown: the M2 report as text, every name and path escaped (SEC-05, 04 section 3.10.7)', async () => {
@@ -397,12 +436,12 @@ describe('risk report (CHA-24, FR-13, FR-17)', () => {
     expect(md).toContain("- Possible unmerged aliases: Asha Rao / Asha Rae. Map them in the repository's .mailmap.");
     expect(md).toContain('Excluded identities (bots): dependabot\\[bot\\]');
     expect(md).toContain('| owner | 4 | 3 (75%) | 0 | 1 (25%) | inconclusive |');
-    expect(md).toContain('| src/owner/OwnerService.java | owner | 1 | Avery Lane | 2026-01-26 | yes | no | not computed |');
-    expect(md).toContain('| src/owner/OwnerDefaults.java | owner | 0 | none | | no | | not computed |');
+    expect(md).toContain('| src/owner/OwnerService.java | owner | 1 | Avery Lane | 2026-01-26 | yes | no | 2 |');
+    expect(md).toContain('| src/owner/OwnerDefaults.java | owner | 0 | none | | no | | 4 |');
     expect(md).toContain('Limits: git-only ownership');
     const full = riskMarkdown(riskReport(db, snapshot));
     expect(full).toContain('| \\(root\\) | 0 | 0 (n/a) | 0 | 0 (n/a) | inconclusive |');
-    expect(full).toContain('| README.md | \\(root\\) | n/a (not source) | | | | | not computed |');
+    expect(full).toContain('| README.md | \\(root\\) | n/a (not source) | | | | | 1 |');
     const other = riskMarkdown({ ...riskReport(db, snapshot), truck_factor: { value: null, status: 'not computed', authors_to_consult: [] },
       excluded_identities: [], warnings: [{ code: 'imported_history', sha: 'b'.repeat(40), added: 15, files: 16 }, { code: 'vector_ceiling', floats: 9, ceiling: 8 }] });
     expect(other).toContain('Truck factor (repository): not computed. People to consult: not computed.');
@@ -453,17 +492,17 @@ describe('Knowledge Risk tree (CHA-77; FR-43, SEC-12; TC-114, TC-88 and TC-58 tr
     expect([owner.data, vet.data, root.data]).toEqual(r.modules); // the report's own objects, in its order
     expect(owner.children!.map((f) => f.data)).toEqual(r.files.filter((f) => f.module === 'owner'));
     expect(owner.children!.map((f) => [f.label, f.path, f.description])).toEqual([
-      ['OwnerDefaults.java', 'src/owner/OwnerDefaults.java', 'no clear author · 0 DOA authors · hotspot not computed'],
-      ['OwnerMapper.java', 'src/owner/OwnerMapper.java', 'island · 1 DOA author · main Avery Lane, last active 2026-01-26, active · hotspot not computed'],
-      ['OwnerService.java', 'src/owner/OwnerService.java', 'island · 1 DOA author · main Avery Lane, last active 2026-01-26, active · hotspot not computed'],
-      ['OwnerValidator.java', 'src/owner/OwnerValidator.java', 'island · 1 DOA author · main Casey Hart, last active 2026-01-30, active · hotspot not computed'],
+      ['OwnerDefaults.java', 'src/owner/OwnerDefaults.java', 'no clear author · 0 DOA authors · hotspot 4'],
+      ['OwnerMapper.java', 'src/owner/OwnerMapper.java', 'island · 1 DOA author · main Avery Lane, last active 2026-01-26, active · hotspot 3'],
+      ['OwnerService.java', 'src/owner/OwnerService.java', 'island · 1 DOA author · main Avery Lane, last active 2026-01-26, active · hotspot 2'],
+      ['OwnerValidator.java', 'src/owner/OwnerValidator.java', 'island · 1 DOA author · main Casey Hart, last active 2026-01-30, active · hotspot 1'],
     ]);
-    expect(vet.children!.map((f) => f.description)).toEqual(['island · 1 DOA author · main Asha Rao, last active 2026-01-11, active · hotspot not computed',
-      '2 DOA authors · main Avery Lane, last active 2026-01-26, active · hotspot not computed']);
-    expect(root.children!.map((f) => [f.label, f.description])).toEqual([['README.md', 'not source (no DOA) · hotspot not computed']]);
+    expect(vet.children!.map((f) => f.description)).toEqual(['island · 1 DOA author · main Asha Rao, last active 2026-01-11, active · hotspot 2',
+      '2 DOA authors · main Avery Lane, last active 2026-01-26, active · hotspot 1']);
+    expect(root.children!.map((f) => [f.label, f.description])).toEqual([['README.md', 'not source (no DOA) · hotspot 1']]);
     expect(owner.children![2]!.tooltip!.split('\n')).toEqual(['src/owner/OwnerService.java', 'Module: owner', 'DOA authors: 1', 'Knowledge island: yes',
       'Main author (contact): Avery Lane, last active 2026-01-26',
-      'Main author inactive (last commit more than 180 days before the snapshot commit): no', 'Hotspot rank: not computed']);
+      'Main author inactive (last commit more than 180 days before the snapshot commit): no', 'Hotspot rank: 2']);
     expect(tree[1]!.description).toBe('2');
     expect(tree[1]!.children!.map((w) => w.label)).toEqual([ // plain text: no Markdown backslashes
       'Thin history: 30 commits, 5 non-bot authors (below 100 or 5): truck factor is inconclusive.',
@@ -517,7 +556,7 @@ describe('Knowledge Risk tree (CHA-77; FR-43, SEC-12; TC-114, TC-88 and TC-58 tr
     const { snapshot } = await indexed();
     const r = riskReport(db, { ...snapshot, commit_time_ms: day(11) + 181 * DAY }); // Asha Rao inactive (04 section 3.6.3)
     const vet = riskTree(r).find((n) => n.label === 'vet')!;
-    expect(vet.children![0]!.description).toBe('island · 1 DOA author · main Asha Rao, last active 2026-01-11, inactive · hotspot not computed');
+    expect(vet.children![0]!.description).toBe('island · 1 DOA author · main Asha Rao, last active 2026-01-11, inactive · hotspot 2');
     expect(vet.tooltip).toContain('Inactive knowledge islands: 1');
     const odd = riskTree({ ...r, warnings: [{ code: 'possible_alias', names: ['a_b*', '[c]'] }], excluded_identities: ['x[bot]', 'y[bot]'] });
     expect(odd[1]!.children![0]!.label).toBe("Possible unmerged aliases: a_b* / [c]. Map them in the repository's .mailmap.");
