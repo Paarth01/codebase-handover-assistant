@@ -10,7 +10,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { ChaError, exitCode } from '../src/core/config';
 import { mulberry32 } from '../src/core/secret-samples';
 import { open, type Database } from '../src/core/store';
-import { csv, goldCells, loadQuestions, parseCsv, percentile, SHEET_COLUMNS, type Question, type QuestionSet } from './run_eval';
+import { bootstrap, cohensKappa, csv, goldCells, loadQuestions, parseCsv, SHEET_COLUMNS, type Question, type QuestionSet } from './run_eval';
 import {
   blockOf, blockPath, CONDITIONS, DEFAULTS, errorLine, loadProtocol, participantArg, positionArg, readRecords, ROOT, SEQUENCES, setFile,
   SETS, sha256, studyArgs, TOOLS_COMMIT, type AnswerRecord, type Block, type Protocol, type Sequence, type StudyCondition, type StudyRecord,
@@ -45,30 +45,11 @@ export function median(xs: readonly number[]): number | null {
   return s.length % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
 }
 
-/** 05 section 6.3: resample with replacement from one seeded stream; the nearest-rank 2.5th and 97.5th percentiles. */
-export function bootstrap(values: readonly number[], stat: (xs: number[]) => number | null, resamples: number, seed: number):
-  { lo: number | null; hi: number | null } {
-  if (values.length === 0) return { lo: null, hi: null };
-  const rand = mulberry32(seed);
-  const stats: number[] = [];
-  for (let r = 0; r < resamples; r++) {
-    const s = stat(Array.from(values, () => values[Math.floor(rand() * values.length)]!));
-    if (s !== null) stats.push(s);
-  }
-  return { lo: percentile(stats, 2.5), hi: percentile(stats, 97.5) };
-}
-
-/** Unweighted Cohen's kappa over any categories (05:439, 05:879): null when there are no pairs or p_e is 1. */
-export function cohensKappa(pairs: readonly (readonly [string, string])[]):
-  { n: number; agree: number; p_o: number | null; p_e: number | null; kappa: number | null } {
-  const n = pairs.length;
-  if (n === 0) return { n, agree: 0, p_o: null, p_e: null, kappa: null };
-  const agree = pairs.filter(([a, b]) => a === b).length;
-  const share = (side: 0 | 1, c: string) => pairs.filter((p) => p[side] === c).length / n;
-  const p_e = [...new Set(pairs.flat())].reduce((sum, c) => sum + share(0, c) * share(1, c), 0);
-  const p_o = agree / n;
-  return { n, agree, p_o, p_e, kappa: p_e === 1 ? null : (p_o - p_e) / (1 - p_e) };
-}
+/**
+ * The seeded bootstrap (05 section 6.3) and unweighted Cohen's kappa (05:439, 05:879), moved to run_eval.ts so final_metrics.ts
+ * and judge.ts share them without this file's entry (F11).
+ */
+export { bootstrap, cohensKappa };
 
 /**
  * 05:878: per stratum (sorted), its rows sorted and shuffled from one seeded stream, keeping ceil(share x size); the kept

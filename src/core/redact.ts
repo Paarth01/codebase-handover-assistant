@@ -156,7 +156,7 @@ export function promptNonce(sha: string, question: string, excerpts: Excerpt[]):
 
 // 04 section 3.9.3 scrub. Every delimiter contains the nonce, so removing the nonce itself neutralises any
 // forged delimiter; general characters such as Java's `>>>` stay intact, so verbatim quotes still match.
-const scrub = (s: string, nonce: string) => s.replaceAll(nonce, '[nonce removed]');
+export const scrub = (s: string, nonce: string) => s.replaceAll(nonce, '[nonce removed]');
 
 /** 04 sections 3.9.3 and 3.10.3: each excerpt between nonce-bearing delimiters, every line prefixed `n| `. */
 export function wrap(excerpts: Excerpt[], nonce: string): string {

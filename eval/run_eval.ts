@@ -10,6 +10,7 @@ import { ask, askNoRetrieval, rawClaims, type AskOptions, type AskResult, type R
 import { ChaError, isFullSha, safeRelPath } from '../src/core/config';
 import { cassetteKey as canonicalSha256 } from '../src/core/llm';
 import type { Policy } from '../src/core/redact';
+import { mulberry32 } from '../src/core/secret-samples';
 import { evalRunRows, getSnapshot, indexedLineCount, type Database, type EvalRow, type RepoRow } from '../src/core/store';
 import type { Reason } from '../src/core/validator';
 
@@ -182,6 +183,38 @@ export function percentile(values: number[], p: number): number | null {
   if (values.length === 0) return null;
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.max(1, Math.ceil((p * sorted.length) / 100)) - 1]!;
+}
+
+/**
+ * 05 section 6.3: resample with replacement from one seeded stream; the nearest-rank 2.5th and 97.5th percentiles. Shared by
+ * study_analysis.ts (the study's intervals) and final_metrics.ts (05 section 6.7) from here, as cohensKappa is.
+ */
+export function bootstrap(values: readonly number[], stat: (xs: number[]) => number | null, resamples: number, seed: number):
+  { lo: number | null; hi: number | null } {
+  if (values.length === 0) return { lo: null, hi: null };
+  const rand = mulberry32(seed);
+  const stats: number[] = [];
+  for (let r = 0; r < resamples; r++) {
+    const s = stat(Array.from(values, () => values[Math.floor(rand() * values.length)]!));
+    if (s !== null) stats.push(s);
+  }
+  return { lo: percentile(stats, 2.5), hi: percentile(stats, 97.5) };
+}
+
+/**
+ * Unweighted Cohen's kappa over any categories (05:439, 05:879): null when there are no pairs or p_e is 1. Shared by
+ * study_analysis.ts (T19) and judge.ts (T6) from here, as percentile is: judge.ts is bundled into dist/cli.js, which must
+ * not take study_analysis.ts's entry point with it (design F11).
+ */
+export function cohensKappa(pairs: readonly (readonly [string, string])[]):
+  { n: number; agree: number; p_o: number | null; p_e: number | null; kappa: number | null } {
+  const n = pairs.length;
+  if (n === 0) return { n, agree: 0, p_o: null, p_e: null, kappa: null };
+  const agree = pairs.filter(([a, b]) => a === b).length;
+  const share = (side: 0 | 1, c: string) => pairs.filter((p) => p[side] === c).length / n;
+  const p_e = [...new Set(pairs.flat())].reduce((sum, c) => sum + share(0, c) * share(1, c), 0);
+  const p_o = agree / n;
+  return { n, agree, p_o, p_e, kappa: p_e === 1 ? null : (p_o - p_e) / (1 - p_e) };
 }
 
 type Status = 'answered' | 'refused' | 'error' | 'missing' | 'not_scored';
@@ -503,6 +536,42 @@ export interface ConditionGrades {
 /** The grades results file (05 section 4.7: recomputable from the committed sheet and key, which the hashes name). */
 export interface Grades { sheet_sha256: string; key_sha256: string; questions_sha256: string; conditions: Record<string, ConditionGrades> }
 
+/** A grade-file error naming the file and the row (FR-37's import and the judge's inputs, judge.ts). */
+export const badGradeFile = (file: string, row: string | null, rule: string) =>
+  new ChaError('invalid', 'bad_grade_file', `${basename(file)}${row === null ? '' : ` row ${row}`}: ${rule}.`);
+
+/** A CSV's named columns per row (exact header names, any order, extra columns ignored), cells trimmed, and its sha256. */
+export function readColumns<C extends string>(file: string, columns: readonly C[]) {
+  const bytes = readFileSync(file);
+  const [header = [], ...body] = parseCsv(bytes.toString('utf8'));
+  const at = columns.map((c) => header.map((h) => h.trim()).indexOf(c));
+  const missing = columns.filter((_, i) => at[i] === -1);
+  if (missing.length > 0) throw badGradeFile(file, null, `no column ${missing.join(', ')}`);
+  const cell = (s = '') => s.trim().replace(/^'(?=[=+\-@])/, ''); // undo csvField's formula guard
+  return {
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    rows: body.map((r) => Object.fromEntries(columns.map((c, i) => [c, cell(r[at[i]!])])) as Record<C, string>),
+  };
+}
+
+export type KeyRow = Record<(typeof KEY_COLUMNS)[number], string>;
+/** An FR-37 key: each row once, of this question file's sha256, a built condition and a question of the set. */
+export function readKey(set: QuestionSet, keyFile: string): { sha256: string; rows: KeyRow[]; byRow: Map<string, KeyRow> } {
+  const questions = new Set(set.questions.map((q) => q.id));
+  const key = readColumns(keyFile, KEY_COLUMNS);
+  const byRow = new Map<string, KeyRow>();
+  for (const k of key.rows) {
+    if (byRow.has(k.row)) throw badGradeFile(keyFile, k.row, 'listed twice');
+    if (k.questions_sha256 !== set.sha256) {
+      throw badGradeFile(keyFile, k.row, `questions_sha256 differs from ${set.stem}'s: the sheet was graded against another revision of the questions`);
+    }
+    if (!(BUILT_CONDITIONS as readonly string[]).includes(k.condition)) throw badGradeFile(keyFile, k.row, `unknown condition ${k.condition}`);
+    if (!questions.has(k.question_id)) throw badGradeFile(keyFile, k.row, `question ${k.question_id} is not in ${set.stem}`);
+    byRow.set(k.row, k);
+  }
+  return { ...key, byRow };
+}
+
 /**
  * FR-37 import (TC-101): the graded sheet joined to its key by `row`, then rates per condition. Header names match exactly,
  * in any order, extra columns ignored; rows in any order. Every key row names this question file's sha256 and is graded
@@ -510,33 +579,10 @@ export interface Grades { sheet_sha256: string; key_sha256: string; questions_sh
  * to the question's gold facts. Anything else is bad_grade_file, naming the file and the row.
  */
 export function importGrades(set: QuestionSet, sheetFile: string, keyFile: string): Grades {
-  const bad = (file: string, row: string | null, rule: string) =>
-    new ChaError('invalid', 'bad_grade_file', `${basename(file)}${row === null ? '' : ` row ${row}`}: ${rule}.`);
-  const read = <C extends string>(file: string, columns: readonly C[]) => {
-    const bytes = readFileSync(file);
-    const [header = [], ...body] = parseCsv(bytes.toString('utf8'));
-    const at = columns.map((c) => header.map((h) => h.trim()).indexOf(c));
-    const missing = columns.filter((_, i) => at[i] === -1);
-    if (missing.length > 0) throw bad(file, null, `no column ${missing.join(', ')}`);
-    const cell = (s = '') => s.trim().replace(/^'(?=[=+\-@])/, ''); // undo csvField's formula guard
-    return {
-      sha256: createHash('sha256').update(bytes).digest('hex'),
-      rows: body.map((r) => Object.fromEntries(columns.map((c, i) => [c, cell(r[at[i]!])])) as Record<C, string>),
-    };
-  };
+  const bad = badGradeFile;
   const questions = new Map(set.questions.map((q) => [q.id, q]));
-  const key = read(keyFile, KEY_COLUMNS);
-  const keyed = new Map<string, Record<(typeof KEY_COLUMNS)[number], string>>();
-  for (const k of key.rows) {
-    if (keyed.has(k.row)) throw bad(keyFile, k.row, 'listed twice');
-    if (k.questions_sha256 !== set.sha256) {
-      throw bad(keyFile, k.row, `questions_sha256 differs from ${set.stem}'s: the sheet was graded against another revision of the questions`);
-    }
-    if (!(BUILT_CONDITIONS as readonly string[]).includes(k.condition)) throw bad(keyFile, k.row, `unknown condition ${k.condition}`);
-    if (!questions.has(k.question_id)) throw bad(keyFile, k.row, `question ${k.question_id} is not in ${set.stem}`);
-    keyed.set(k.row, k);
-  }
-  const sheet = read(sheetFile, ['row', 'code', 'question_id', 'accuracy', 'support', 'facts_present'] as const);
+  const { byRow: keyed, ...key } = readKey(set, keyFile);
+  const sheet = readColumns(sheetFile, ['row', 'code', 'question_id', 'accuracy', 'support', 'facts_present'] as const);
   const graded = new Map<string, { accuracy: number; support: string; facts: number | null }>();
   for (const s of sheet.rows) {
     const k = keyed.get(s.row);

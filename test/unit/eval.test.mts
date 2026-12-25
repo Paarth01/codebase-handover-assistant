@@ -796,7 +796,7 @@ describe('cha eval on the content fixture, recorded then replayed (TC-96, TC-93,
     ['--from-log naming no run, as long as the longest eval_run (124 characters)', () => [...Q(), '--from-log', 'x'.repeat(124)], 'unknown_eval_run'],
     ['--baseline naming a folder', () => [...Q(), '--baseline', dir], 'bad_argument'],
     ['--baseline holding no JSON object', () => [...Q(), '--baseline', questions], 'bad_argument'],
-    ['--judge (M5, not declared)', () => [...Q(), '--judge'], 'bad_argument'],
+    ['--judge without --key and --labels (judge.test.mts: CHA-63)', () => [...Q(), '--judge'], 'bad_argument'],
     ['a positional argument', () => [...Q(), 'extra'], 'bad_argument'],
   ])('%s exits 2 with %s, before any request, row or file', async (_, extra, code) => {
     writeFileSync(join(dir, 'exists.json'), '{}\n');

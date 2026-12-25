@@ -135,7 +135,7 @@ describe('cha recheck on the freshness commits (TC-61 to TC-66)', () => {
     const r = await recheckCli(file, FRESH[0], ['--json']);
     expect(r.code, r.err).toBe(0);
     expect(gitCalls('diff')).toEqual([['diff', '--no-ext-diff', '--no-textconv', '-z', '--name-status', '-M', P, FRESH[0], '--']]);
-    expect(gitCalls('show')).toEqual([['show', '--no-ext-diff', '--no-textconv', `${FRESH[0]}:${OWNER}`]]);
+    expect(gitCalls('show')).toEqual([['show', '--no-ext-diff', '--no-textconv', `${FRESH[0]}:${OWNER}`, '--']]);
   });
 
   it.each([1, 2, 3, 4, 5, 6])('P+%i: every citation as 06 section 3.3 gives it, in the JSON and in qa_log', async (k) => {
@@ -193,7 +193,7 @@ describe('cha recheck on the freshness commits (TC-61 to TC-66)', () => {
     expect(b.checked_at).toBeGreaterThan(1);
     expect(JSON.parse(stored(file, ids.D).freshness!)).toMatchObject({ claims: [{ status: 'stale', citations: [at('D', FILE_DELETED)] }] });
     expect(stored(file, ids.G)).toEqual({ freshness: kept, stale: 1 });
-    expect(gitCalls('show')).toEqual([['show', '--no-ext-diff', '--no-textconv', `${FRESH[5]}:${USERS}`]]); // B only: D needs no read
+    expect(gitCalls('show')).toEqual([['show', '--no-ext-diff', '--no-textconv', `${FRESH[5]}:${USERS}`, '--']]); // B only: D needs no read
   });
 
   it('back at the snapshot commit P: every freshness is NULL and stale 0, with no diff and no show', async () => {
@@ -379,7 +379,7 @@ describe('okClaims, the shared citation mapping, and rows a recheck skips', () =
     expect(r.code, r.err).toBe(0);
     expect(r.out).toContain('\nskipped 2 rows whose stored citations could not be read\n');
     expect(r.out).toContain(`recheck at ${FRESH[5]}: 1 answers and 0 packs in 1 snapshots`);
-    expect(gitCalls('show').map((argv) => argv.at(-1))).toEqual([`${FRESH[5]}:${OWNER}`]);
+    expect(gitCalls('show').map((argv) => argv.at(-2))).toEqual([`${FRESH[5]}:${OWNER}`]);
     expect(query(file, 'SELECT id, freshness IS NULL AS unset FROM qa_log ORDER BY id'))
       .toEqual([{ id: good, unset: 0 }, { id: unsafe, unset: 1 }, { id: junk, unset: 1 }]);
   });
