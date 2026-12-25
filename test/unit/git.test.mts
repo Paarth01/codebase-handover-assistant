@@ -184,9 +184,25 @@ describe('git queries for the snapshot and the inventory (CHA-12, CHA-13)', () =
     expect(bytes.equals(await reader.read(HEADS.content, path))).toBe(true);
     reader.close();
     const shows = spawned().filter(([, argv]) => argv.includes('show'));
-    expect(shows.map(([, argv]) => argv.slice(4))).toEqual([['show', '--no-ext-diff', '--no-textconv', `${HEADS.content}:${path}`]]);
+    expect(shows.map(([, argv]) => argv.slice(4))).toEqual([['show', '--no-ext-diff', '--no-textconv', `${HEADS.content}:${path}`, '--']]);
     expect((await showBlob(RC, RC_HEAD, 'a.txt')).toString()).toBe('one\n// change 3\n'); // not the refs/replace blob (FR-01)
     expect(markers()).toEqual([]);
+  });
+
+  it('showBlob reads a path past Windows MAX_PATH: the trailing -- stops git stat-ing <sha>:<path> as a file name', async () => {
+    // Without --, git's ambiguity check lstat()s the object name; on Windows past 260 characters that dies with
+    // "failed to stat ... Filename too long" (exit 128). The commit is made with fast-import: no long path on disk.
+    const repo = realpathSync.native(mkdtempSync(join(tmpdir(), 'cha-git-')));
+    const path = `${'d'.repeat(110)}/${'f'.repeat(110)}.txt`;
+    try {
+      cp.execFileSync('git', ['init', '-q', repo]);
+      cp.execFileSync('git', ['-C', repo, 'fast-import', '--quiet'],
+        { input: `commit refs/heads/main\ncommitter t <t@t.invalid> 0 +0000\ndata 0\nM 100644 inline ${path}\ndata 3\nhi\n\n` });
+      const sha = cp.execFileSync('git', ['-C', repo, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim();
+      expect((await showBlob(repo, sha, path)).toString()).toBe('hi\n');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 
   it('changedFiles: one diff -z --name-status -M between two commits, keyed by the older path (04 section 3.11.4, verified W5)', async () => {

@@ -283,7 +283,7 @@ describe('checkCitation on the content fixture at P (06 TC-35 to TC-44, TC-79)',
     const src = snapshotSource(db, snap);
     expect(await checkCitation(at(PROPS, 20, 22, props(12, 14)), src, sent([PROPS, 1, 60]))).toEqual(r('quote_not_in_span'));
     expect(await checkCitation(at(PROPS, 12, 14, props(12, 14)), src, sent([PROPS, 1, 60]))).toMatchObject({ reason: 'ok' });
-    expect(shows().map((argv) => argv.slice(-4))).toEqual([['show', '--no-ext-diff', '--no-textconv', `${P}:${PROPS}`]]);
+    expect(shows().map((argv) => argv.slice(-5))).toEqual([['show', '--no-ext-diff', '--no-textconv', `${P}:${PROPS}`, '--']]);
     expect(spawned()).toHaveLength(1); // the path and range checks used the files table, not git
   });
 

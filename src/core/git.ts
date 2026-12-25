@@ -199,14 +199,15 @@ function requireSha(sha: string): void {
 }
 
 /**
- * One file's bytes at a commit, `git show <sha>:<path>` (ADR-009): the validator's re-read (FR-22), later the
- * open-citation check (FR-42) and recheck (FR-31). No `--` is needed: the object name starts with the validated hex SHA.
+ * One file's bytes at a commit, `git show <sha>:<path> --` (ADR-009): the validator's re-read (FR-22), later the
+ * open-citation check (FR-42) and recheck (FR-31). The object name starts with the validated hex SHA, so it is never an
+ * option; the trailing `--` stops git's ambiguity check from stat-ing it as a file, which dies past Windows MAX_PATH.
  * The path must be a safe relative repository path (callers check it first; this guard keeps `../` and `:./` forms out).
  */
 export async function showBlob(root: string, sha: string, path: string): Promise<Buffer> {
   requireSha(sha);
   if (!safeRelPath(path)) throw new Error(`Unreadable object name for ${JSON.stringify(path)}`);
-  return await git(root, ['show', `${sha}:${path}`]);
+  return await git(root, ['show', `${sha}:${path}`, '--']);
 }
 
 /** Committer time of the commit, in milliseconds (repos.commit_time_ms). */
