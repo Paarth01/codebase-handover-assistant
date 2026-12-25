@@ -269,7 +269,8 @@ node <tmp>/final_metrics.js --db <eval.sqlite> --questions eval/questions/eval_v
 npx esbuild eval/freshness.ts --bundle --platform=node --format=cjs --external:node:sqlite \
   --alias:web-tree-sitter=./node_modules/web-tree-sitter/web-tree-sitter.cjs --outfile=dist/freshness.js
 node dist/freshness.js plan --db <index.sqlite> --sha <s0> --clone <scratch clone> --out <folder> [--seed 1] [--per-type 10]
-git -C <scratch clone> fast-import --quiet --date-format=raw < <folder>/edits.fi   # cmd.exe or Git Bash, never PowerShell
+git -C <scratch clone> fast-import --quiet --date-format=raw < <folder>/edits.fi   # in plan's shell: cmd.exe or Git Bash, never PowerShell
+#   plan refuses a shell that sets GIT_DIR, GIT_COMMON_DIR or GIT_OBJECT_DIRECTORY: the import would follow them.
 node dist/freshness.js score --db <index.sqlite> --clone <scratch clone> --out <folder>
 #   prints the T12 line, the confusion matrices and any bugs; writes results.json. Delete the clone and edits.fi
 #   (it holds repository code) afterwards. Exit 0 whether T12 is met or missed.

@@ -1,7 +1,7 @@
 // CHA-50 final system metrics (07 CHA-50; 05 sections 4.1, 4.2 metrics 1-5 and 14-16, 4.6, 6.7, 9.1-9.2; NFR-01, NFR-02,
 // NFR-03, NFR-12, NFR-13). Every database is temporary, with hand-inserted qa_log and repos rows and fake model IDs; every
 // expectation is computed by hand. No model call, no key, no evaluation repository.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadPrices, main, summarise, summaryMarkdown, type Prices } from '../../eval/final_metrics.js';
 import { bootstrap, computeResults, loadQuestions } from '../../eval/run_eval.js';
 import { bootstrap as studyBootstrap } from '../../eval/study_analysis.js'; // unbundled under Vitest, so its main guard stays false here
+import { sha256 } from '../../eval/study_protocol.js';
 import { insertQaLog, open, setStats, upsertSnapshot, type Database, type QaLogRow } from '../../src/core/store.js';
 
 let root: string;
@@ -373,6 +374,19 @@ describe('F6 indexing table and T15 (NFR-02; 05 metric 16, Table 19)', () => {
       '--index', f.dbFile, '--out', outFile], out.stream, err.stream)).toBe(0);
     const s = JSON.parse(readFileSync(outFile, 'utf8')) as ReturnType<typeof summarise>;
     expect(s.indexing.map((r) => [r.no, r.db, r.evaluated])).toEqual([[1, 'final.sqlite', true], [2, 'final.sqlite', false]]);
+  });
+
+  it('main opens --db and --index read only: each file and its uncheckpointed WAL stay byte-identical (PR #94 review)', () => {
+    const f = f6();
+    f.db.exec('PRAGMA wal_autocheckpoint = 0'); // f.db stays open, so every write so far is still in the WAL
+    f.stats({});
+    const copies = ['a.sqlite', 'b.sqlite'].map((n) => join(f.dir, n));
+    for (const c of copies) for (const s of ['', '-wal']) copyFileSync(f.dbFile + s, c + s); // no -shm, as a crash leaves it
+    const bytes = () => copies.flatMap((c) => [c, `${c}-wal`].map((x) => sha256(readFileSync(x))));
+    const before = bytes();
+    const [out, err] = [sink(), sink()];
+    expect(main(['--db', copies[0]!, '--questions', f.file, '--from-log', RUN, '--seed', '3', '--index', copies[1]!], out.stream, err.stream), err.text).toBe(0);
+    expect(bytes()).toEqual(before); // a read-write close would have checkpointed each WAL into its file and deleted it
   });
 });
 

@@ -421,14 +421,15 @@ export function main(argv: string[], out: NodeJS.WritableStream = process.stdout
       if (!outFile.endsWith('.json') || !statSync(dirname(outFile), { throwIfNoEntry: false })?.isDirectory()) throw bad('--out must name a .json file in an existing folder.');
       if (lstatSync(outFile, { throwIfNoEntry: false })) throw new ChaError('invalid', 'file_exists', `${outFile} exists: it is never overwritten.`);
     }
-    const db = open(dbFile, { create: false });
+    // Read only, --index too: a read-write close checkpoints an index's WAL into the file (PR #94 review).
+    const db = open(dbFile, { create: false, readOnly: true });
     dbs.push(db);
     // One database file holds one repository (store.ts upsertSnapshot); real paths, so a link or 8.3 name into it is seen too.
     if (outFile !== undefined && listSnapshots(db).some((s) => inside(realish(outFile), realish(s.repo_root)))) {
       throw bad('--out must not be inside the evaluation repository (05 section 3.7).');
     }
     const index = indexFiles.map((file) => {
-      const d = open(file, { create: false });
+      const d = open(file, { create: false, readOnly: true });
       dbs.push(d);
       return { db: d, file };
     });

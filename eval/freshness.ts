@@ -5,12 +5,13 @@
 // clone. `score` checks every edit branch against the plan, rechecks each edit commit with the core recheck() (the function behind
 // `cha recheck`) on a temporary copy of the index, and computes precision, recall and reason accuracy (05:535; any miss is a bug).
 // No model call, key or network. The tool runs only git.ts's read-only commands, so it cannot commit or push: the import is the
-// student's one command, in a clone the guard accepts. Not bundled by esbuild.mjs; build a one-off bundle into dist/ (git-ignored),
-// so study_protocol's ROOT is the CHA checkout (the flags mirror esbuild.mjs):
+// student's one command, in a clone the guard accepts, from a shell plan accepts (no GIT_DIR, GIT_COMMON_DIR or GIT_OBJECT_DIRECTORY,
+// which the import would follow; PR #94 review). Not bundled by esbuild.mjs; build a one-off bundle into dist/ (git-ignored), so
+// study_protocol's ROOT is the CHA checkout (the flags mirror esbuild.mjs):
 //   npx esbuild eval/freshness.ts --bundle --platform=node --format=cjs --external:node:sqlite
 //     --alias:web-tree-sitter=./node_modules/web-tree-sitter/web-tree-sitter.cjs --outfile=dist/freshness.js
 //   node dist/freshness.js plan --db <index.sqlite> --sha <s0> --clone <scratch clone> --out <folder> [--seed <n>] [--per-type <n>]
-//   git -C <scratch clone> fast-import --quiet --date-format=raw < <folder>/edits.fi      (cmd.exe or Git Bash, never PowerShell)
+//   git -C <scratch clone> fast-import --quiet --date-format=raw < <folder>/edits.fi      (where plan ran: cmd.exe or Git Bash, never PowerShell)
 //   node dist/freshness.js score --db <index.sqlite> --clone <scratch clone> --out <folder>
 // llm.ts and web-tree-sitter are bundled through ingest.ts and pack.ts, but no model call or parser start is reachable from here.
 import { createHash } from 'node:crypto';
@@ -395,7 +396,7 @@ export async function plan(o: { db: string; sha: string; clone: string; out: str
   say(`plan: ${edits.length} edits (seed ${o.seed}, ${o.perType} per type) from ${pool.eligible} eligible citations of ${pool.eligible_claims} claims`);
   for (const w of warnings) say(`warning: ${w}`);
   say(`plan ${resolve(planFile)}`);
-  say(`next, in cmd.exe or Git Bash (not PowerShell): git -C "${top}" fast-import --quiet --date-format=raw < "${resolve(streamFile)}"`);
+  say(`next, in this shell (cmd.exe or Git Bash, not PowerShell): git -C "${top}" fast-import --quiet --date-format=raw < "${resolve(streamFile)}"`);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -451,6 +452,14 @@ export async function scoreRun(o: { db: string; clone: string; out: string }, sa
     } finally {
       db.close();
     }
+    // recheck() takes every ready snapshot: on the copy, those not at s0 (outside the plan's pool) are marked failed, so another
+    // snapshot's diff (its commit may be absent from the clone) cannot stop T12, and r.counts cover s0's snapshots only (PR #94 review).
+    const w = new Db(copy);
+    try {
+      w.prepare("UPDATE repos SET status = 'failed', error = 'not at s0: left out of the freshness recheck' WHERE status = 'ready' AND sha <> ?").run(p.s0);
+    } finally {
+      w.close();
+    }
     for (const [i, e] of p.edits.entries()) {
       const r = await recheck(copy, shas[i]!, { root: top });
       const t = e.target;
@@ -465,8 +474,12 @@ export async function scoreRun(o: { db: string; clone: string; out: string }, sa
         precondition: e.precondition, counts: r.counts });
     }
   } catch (err) {
-    rmSync(partialFile, { force: true }); // absent or an earlier one (refuseUnlessPartial); a new file is never written through a link
-    writeFileSync(partialFile, `${JSON.stringify({ version: 1, tool: 'freshness', complete: false, edits: results }, null, 2)}\n`, { flag: 'wx' });
+    try { // a failed write is a warning: the scoring error and its exit code are kept (PR #94 review)
+      rmSync(partialFile, { force: true }); // absent or an earlier one (refuseUnlessPartial); a new file is never written through a link
+      writeFileSync(partialFile, `${JSON.stringify({ version: 1, tool: 'freshness', complete: false, edits: results }, null, 2)}\n`, { flag: 'wx' });
+    } catch (writeErr) {
+      say(`warning: partial result not written: ${writeErr instanceof Error ? writeErr.message : String(writeErr)}`);
+    }
     throw err;
   } finally {
     rmSync(work, { recursive: true, force: true, maxRetries: 5 });
@@ -514,7 +527,7 @@ const integer = (v: string | undefined, fallback: number, min: number, max: numb
 };
 
 /** `plan` or `score`; errors on stderr as `freshness: <code>: <message>`; exit 0 (T12 met or missed alike), 2 or 1. */
-export async function main(argv: string[], out: NodeJS.WritableStream = process.stdout): Promise<number> {
+export async function main(argv: string[], out: NodeJS.WritableStream = process.stdout, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const say = (s: string) => { out.write(`${s}\n`); };
   try {
     const [sub, ...rest] = argv;
@@ -524,6 +537,12 @@ export async function main(argv: string[], out: NodeJS.WritableStream = process.
       if (!isFullSha(sha)) throw new ChaError('invalid', 'bad_sha', '--sha must be the snapshot\'s full lowercase commit SHA.');
       const seed = integer(v.seed, 1, 0, 4_294_967_295, '--seed');
       const perType = integer(v['per-type'], 10, 1, 1_000, '--per-type');
+      // git.ts drops these for the tool's own commands, but the student's fast-import would follow them (an empty one too) away from
+      // the scratch clone (PR #94 review): refused before anything is written. Windows' process.env matches any case.
+      const redirects = ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY'].filter((k) => env[k] !== undefined);
+      if (redirects.length > 0) {
+        throw new ChaError('invalid', 'git_env', `Unset ${redirects.join(', ')} in this shell first: the fast-import step would follow them instead of the scratch clone.`);
+      }
       await plan({ db, sha, clone, out: dir, seed, perType }, say);
     } else if (sub === 'score') {
       const v = studyArgs(rest, PATHS);

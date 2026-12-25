@@ -508,8 +508,9 @@ function importCommand(set: QuestionSet, sheetValue: string, keyValue: string | 
  * FR-38 (05 section 4.3; CHA-63): the judge on the `cha` answers an FR-37 key names, against claim-level labels. Every check
  * comes before the egress notice and any model call (04 section 5.4). Record or replay only: every prompt sent is then in a
  * cassette (SEC-10), and replay regenerates the results with no key (05:453). The results file is new (wx), also when the
- * run is incomplete. In record, each prompt is also appended, before its call, to a sent log beside the results file (new,
- * wx), with the run id and the answer, so a failed cassette write or an interrupted run still leaves it attributable.
+ * run is incomplete; an --out made during the run fails file_exists, its results kept as <stem>.<run id>.json. In record,
+ * each prompt is also appended, before its call, to a sent log beside the results file (new, wx), with the run id and the
+ * answer, so a failed cassette write or an interrupted run still leaves it attributable.
  */
 async function judgeCommand(set: QuestionSet, questionsFile: string, dbFile: string, v: { key?: string; labels?: string[]; out?: string },
     env: NodeJS.ProcessEnv): Promise<{ judged: JudgeResults; file: string }> {
@@ -575,7 +576,16 @@ async function judgeCommand(set: QuestionSet, questionsFile: string, dbFile: str
     constants: CONSTANTS, answers, not_judged: input.not_judged, ignored_label_rows: input.ignored_label_rows, agreement: agreed,
     faithfulness: faithfulness(answers, agreed), complete: agreed.errors === 0,
   };
-  writeFileSync(file, `${JSON.stringify(judged, null, 2)}\n`, { flag: 'wx' });
+  const body = `${JSON.stringify(judged, null, 2)}\n`;
+  try {
+    writeFileSync(file, body, { flag: 'wx' });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    // --out appeared during the run: keep the verdict beside it, never over it (PR #94 review).
+    const kept = file.replace(/\.json$/, `.${runId}.json`);
+    writeFileSync(kept, body, { flag: 'wx' });
+    throw new ChaError('conflict', 'file_exists', `${file} appeared during the run and is never overwritten: its results are kept in ${kept}.`);
+  }
   return { judged, file };
 }
 
@@ -714,7 +724,8 @@ function printGrading(r: { sheet: string; key: string; rows: number } | { grades
 function printJudge(r: JudgeResults, file: string, json: boolean): void {
   const a = r.agreement;
   const count = (s: string) => r.answers.filter((x) => x.status === s).length;
-  const answers = { sent: a.failures_all.of, judged: count('judged'), failures: count('failure'), errors: a.errors };
+  // The total, not a count sent: an errored answer may still have been sent (a failed cassette write; PR #94 review).
+  const answers = { total: r.answers.length, judged: count('judged'), failures: count('failure'), errors: a.errors };
   if (json) {
     const kappa = Object.fromEntries(a.thresholds.map((t) => [String(t.t), t.kappa]));
     process.stdout.write(jsonLine({ results: file, complete: r.complete, verdict: a.verdict, reasons: a.reasons, answers, kappa, faithfulness: r.faithfulness }));
@@ -722,7 +733,7 @@ function printJudge(r: JudgeResults, file: string, json: boolean): void {
     const [t5, t7] = [a.thresholds[0]!, a.thresholds[1]!];
     const nj = r.not_judged;
     process.stdout.write(clean(`${[
-      `judge ${r.run.judge_model}: ${answers.sent} answers sent, ${answers.judged} judged, ${answers.failures} failures, ${answers.errors} errors; `
+      `judge ${r.run.judge_model}: ${answers.total} answers: ${answers.judged} judged, ${answers.failures} failures, ${answers.errors} errors; `
         + `not judged: ${nj.no_retrieval} no_retrieval, ${nj.refused} refused, ${nj.duplicates} duplicates`,
       `agreement on ${a.answers} labelled answers: kappa ${f3(t5.kappa)} at t=0.5 (p_o ${f3(t5.p_o)}, p_e ${f3(t5.p_e)}), ${f3(t7.kappa)} at t=0.7`,
       a.verdict === 'usable' ? 'judge usable' : `judge unusable: ${a.reasons.join(', ')}`,

@@ -205,11 +205,13 @@ export function probeFts5(db: Database): void {
 
 /**
  * Opens one database file (04 section 4.5). Only indexing passes `create: true`; every other path refuses a
- * missing file. A file this code cannot use is closed again before the error leaves, so no handle leaks.
+ * missing file. A file this code cannot use is closed again before the error leaves, so no handle leaks. `readOnly`
+ * (never with create) is for a tool that must leave the file and its WAL byte-identical: a read-write close checkpoints
+ * the WAL into the file (PR #94 review). foreign_keys and probeFts5's temp table work on a read-only connection.
  */
-export function open(file: string, { create }: { create: boolean }): Database {
+export function open(file: string, { create, readOnly = false }: { create: true; readOnly?: false } | { create: false; readOnly?: boolean }): Database {
   if (!create && !existsSync(file)) throw new ChaError('not_found', 'not_indexed', 'Repository not indexed');
-  const db = new Db(file, { timeout: 5_000 }); // busy timeout (proposed); allowExtension stays false
+  const db = new Db(file, { readOnly, timeout: 5_000 }); // busy timeout (proposed); allowExtension stays false
   try {
     db.exec('PRAGMA foreign_keys = ON');
     probeFts5(db);

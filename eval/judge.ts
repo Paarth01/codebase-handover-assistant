@@ -267,8 +267,8 @@ export interface Agreement {
   answers: number; // labelled judged answers: n of kappa
   // 05:421: more than 10% failing of either is too_many_failures. The labelled share guards kappa; the all-answers share
   // guards metric 8, which averages every judged answer and would otherwise be a mean over the answers that parsed.
-  failures: Share; // over labelled answers sent (judged or failed)
-  failures_all: Share; // over every answer sent
+  failures: Share; // over labelled answers judged or failed (errors excluded)
+  failures_all: Share; // over every answer judged or failed (errors excluded)
   errors: number;
   thresholds: (Kappa & { t: number; table: { yes_yes: number; yes_no: number; no_yes: number; no_no: number } })[];
   claims: Record<Label, Record<Verdict, number>>; // claim-level, human by judge, over the labelled judged answers (diagnosis only)

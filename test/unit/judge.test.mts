@@ -486,7 +486,7 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     const usable = await cha(judgeArgs({ out: join(dir, 'usable.json') }), REPLAY());
     expect(usable.code, usable.err).toBe(0);
     const lines = usable.out.trimEnd().split('\n');
-    expect(lines[0]).toBe('judge fixture-judge-model: 32 answers sent, 32 judged, 0 failures, 0 errors; not judged: 2 no_retrieval, 2 refused, 0 duplicates');
+    expect(lines[0]).toBe('judge fixture-judge-model: 32 answers: 32 judged, 0 failures, 0 errors; not judged: 2 no_retrieval, 2 refused, 0 duplicates');
     expect(lines[1]).toMatch(/^agreement on 32 labelled answers: kappa 0\.861 at t=0\.5 \(p_o 0\.938, p_e 0\.549\), \S+ at t=0\.7$/);
     expect(lines.slice(2)).toEqual(['judge usable', 'faithfulness (metric 8): mean 0.656 over 32 answers', `results ${join(dir, 'usable.json')}`]);
 
@@ -504,7 +504,7 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
       type: 'object', additionalProperties: false, required: ['results', 'complete', 'verdict', 'reasons', 'answers', 'kappa', 'faithfulness'],
       properties: {
         results: { type: 'string' }, complete: { type: 'boolean' }, verdict: { enum: ['usable', 'unusable'] }, reasons: { type: 'array', items: { type: 'string' } },
-        answers: { type: 'object', additionalProperties: false, required: ['sent', 'judged', 'failures', 'errors'], properties: { sent: n, judged: n, failures: n, errors: n } },
+        answers: { type: 'object', additionalProperties: false, required: ['total', 'judged', 'failures', 'errors'], properties: { total: n, judged: n, failures: n, errors: n } },
         kappa: { type: 'object', additionalProperties: false, required: ['0.5', '0.7'], properties: { '0.5': k, '0.7': k } },
         faithfulness: { anyOf: [{ type: 'null' }, { type: 'object', required: ['answers', 'mean'] }] },
       },
@@ -557,6 +557,7 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     expect(r.code).toBe(1);
     const res = results(out);
     expect([calls.length, res.answers.map((a) => [a.status, a.error])]).toEqual([32, times(32, ['error', 'internal_error'])]); // answered, not saved
+    expect(r.out).toContain('32 answers: 0 judged, 0 failures, 32 errors'); // never "0 answers sent" (PR #94 review)
     const sent = sentLog(out);
     expect(sent.records.map((x) => [x.run_id, x.row, x.qa_id, x.prompt])).toEqual(res.answers.map((a, i) => [res.run.run_id, a.row, a.qa_id, calls[i]!.texts[0]]));
   });
@@ -579,6 +580,15 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     release(new Error('interrupted')); // not retried: J05 is an error and the run goes on
     expect((await run).code).toBe(1);
     expect([results(out).run.run_id, results(out).answers[4]!.error]).toEqual([sent.header.run_id, 'provider_error']);
+  });
+
+  it('an --out made during the run is never overwritten: file_exists, exit 1, the results kept as <stem>.<run id>.json (PR #94 review)', async () => {
+    const out = join(dir, 'raced.json');
+    stubGemini({ onCall: () => { if (!existsSync(out)) writeFileSync(out, 'theirs'); }, generate: (p) => scripted(p) });
+    const r = await cha([...judgeArgs({ out }), '--json'], RECORD(join(dir, 'raced-cassettes')));
+    expect([r.code, (JSON.parse(r.out) as { error: { code: string } }).error.code, readFileSync(out, 'utf8')]).toEqual([1, 'file_exists', 'theirs']);
+    const kept = results(join(dir, `raced.${sentLog(out).header.run_id as string}.json`));
+    expect([kept.complete, kept.agreement.verdict, kept.answers.length]).toEqual([true, 'usable', 32]);
   });
 
   /** A key of J03's row and an identical copy of it in another eval run (a pooled temperature-0 repeat): r001, r002. */

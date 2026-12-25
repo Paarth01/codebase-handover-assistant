@@ -4,7 +4,7 @@
 // as recheck.test.mts), stored claims from the real validator, a scratch copy of the fixture repository per test. No evaluation
 // repository, no key, no network: a recheck calls no model.
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -392,7 +392,7 @@ describe('what plan and score never write: the index, and a results.partial.json
     expect(bytes()).toEqual(before); // a read-write close would have checkpointed the WAL into the file and deleted it
   }, 120_000);
 
-  it('a link to the index (hard or symbolic), or --db naming results.partial.json, is refused before scoring; an earlier one is replaced', async () => {
+  it('a link to the index (hard or symbolic), or --db naming results.partial.json, is refused before scoring; an earlier one is replaced; a failed write keeps the scoring error', async () => {
     const db = copy();
     await fill(db);
     const clone = scratch('partial-clone');
@@ -425,6 +425,39 @@ describe('what plan and score never write: the index, and a results.partial.json
     expect(query(db, 'SELECT count(*) AS n FROM repos')).toEqual([{ n: 1 }]); // still a database
     for (let i = 0; i < 2; i++) expect(codeOf(await scoreWith(db))).toEqual([2, 'plan_mismatch']); // the second replaces the first's file
     expect(json<{ tool: string; complete: boolean }>(partial)).toMatchObject({ tool: 'freshness', complete: false });
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) { // a folder it cannot write (POSIX, not root): a warning, the error kept
+      const earlier = sha256(readFileSync(partial));
+      chmodSync(out, 0o555);
+      try {
+        const r = await scoreWith(db);
+        expect(codeOf(r), r.err).toEqual([2, 'plan_mismatch']);
+        expect(r.out).toContain('warning: partial result not written: ');
+      } finally {
+        chmodSync(out, 0o755);
+      }
+      expect(sha256(readFileSync(partial))).toBe(earlier);
+    }
+  }, 120_000);
+
+  it('a ready snapshot at another commit, absent from the scratch clone, stays out of the copy\'s recheck; the index keeps it ready', async () => {
+    const db = copy();
+    await answer(db, [[A]]);
+    const elsewhere = await answer(db, [[C]]);
+    withDb(db, (d) => { // PR #94 review: its diff to an edit commit would fail
+      const id = d.prepare(`INSERT INTO repos (repo_root, sha, commit_time_ms, visibility, embed_model, embed_dim, embed_prefix_version,
+        grammar_versions, status, created_at, updated_at) SELECT repo_root, ?, commit_time_ms, visibility, embed_model, embed_dim,
+        embed_prefix_version, grammar_versions, 'ready', created_at, updated_at FROM repos`).run('e'.repeat(40)).lastInsertRowid;
+      d.prepare('UPDATE qa_log SET repo_id = ? WHERE id = ?').run(id, elsewhere);
+    });
+    const clone = scratch('elsewhere-clone');
+    const out = join(dir, 'elsewhere-out');
+    const planned = await run('plan', '--db', db, '--sha', P, '--clone', clone, '--out', out, '--per-type', '1');
+    expect(planned.code, planned.err).toBe(0);
+    importEdits(clone, out);
+    const scored = await run('score', '--db', db, '--clone', clone, '--out', out);
+    expect(scored.code, scored.err).toBe(0);
+    expect(json<ResultsFile>(join(out, 'results.json'))).toMatchObject({ t12: 'met', bugs: [] });
+    expect(query(db, 'SELECT status FROM repos ORDER BY id')).toEqual([{ status: 'ready' }, { status: 'ready' }]);
   }, 120_000);
 });
 
@@ -475,6 +508,19 @@ describe('the scratch-clone guard and argument checks (TC-141 (b)): exit 2, noth
       expect(r.err, out).toContain(`is inside ${where}:`);
       expect(existsSync(out), out).toBe(false);
     }
+  });
+
+  it('refuses a shell whose GIT_DIR, GIT_COMMON_DIR or GIT_OBJECT_DIRECTORY the fast-import step would follow (PR #94 review)', async () => {
+    const out = freshOut();
+    const e = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const argv = ['plan', '--db', db, '--sha', P, '--clone', scratch('guard-env'), '--out', out];
+      expect(await main(argv, process.stdout, { GIT_DIR: CONTENT, GIT_OBJECT_DIRECTORY: '' })).toBe(2);
+      expect(String(e.mock.calls[0]?.[0])).toMatch(/^freshness: git_env: Unset GIT_DIR, GIT_OBJECT_DIRECTORY in this shell first/);
+    } finally {
+      e.mockRestore();
+    }
+    expect(existsSync(out)).toBe(false);
   });
 
   it.each([
