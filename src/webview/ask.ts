@@ -30,6 +30,7 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, classN
 function opener(label: string, className: string, ref: string): HTMLButtonElement {
   const b = el('button', label, className);
   b.type = 'button';
+  b.dataset.ref = ref; // a re-posted answer gives focus back to the same citation
   b.addEventListener('click', () => host.postMessage({ type: 'open', ref }));
   return b;
 }
@@ -55,7 +56,9 @@ function render(v: AnswerView): void {
       const cites = el('ul');
       for (const x of c.citations) {
         const cite = el('li');
-        cite.append(opener(x.label, 'cite', x.ref), el('span', ` ${x.verdict}`, 'verdict'), el('pre', x.excerpt.join('\n')));
+        cite.append(opener(x.label, 'cite', x.ref), el('span', ` ${x.verdict}`, 'verdict'));
+        if (x.freshness) cite.append(el('span', ` · ${x.freshness}`, 'verdict')); // FR-31 in words (NFR-20)
+        cite.append(el('pre', x.excerpt.join('\n')));
         cites.append(cite);
       }
       li.append(el('p', c.text, 'claim'), cites);
@@ -72,6 +75,7 @@ function render(v: AnswerView): void {
       parts.push(el('h3', 'Unsupported claims (removed by the validator)'), removed);
     }
   }
+  if (v.recheck) parts.push(el('p', v.recheck, 'notice'));
   parts.push(el('p', v.notice, 'notice'));
   result.replaceChildren(...parts);
 }
@@ -81,6 +85,7 @@ function render(v: AnswerView): void {
 let current: string | undefined;
 const dropped = new Set<string>();
 let n = 0;
+let shownQa: number | undefined; // the answer rendered: a recheck re-posts it (CHA-88), which is no new answer (NFR-20)
 
 function settle(requestId: string): void {
   if (requestId !== current) return;
@@ -126,18 +131,27 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
       return;
     case 'answer': {
       if (dropped.has(m.requestId)) return;
+      const again = m.requestId !== current && m.view.qaId === shownQa; // a re-post of the shown answer, not the reply asked for
       settle(m.requestId);
       error.textContent = '';
+      // A recheck re-posts the shown answer (CHA-88): a keyboard user keeps the citation they were on, and the status line
+      // announces the recheck, or says the labels are gone, never a new answer (NFR-20).
+      const focused = result.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.ref : undefined;
       render(m.view);
+      shownQa = m.view.qaId;
+      if (focused) Array.from(result.querySelectorAll('button')).find((b) => b.dataset.ref === focused)?.focus();
       host.setState({ requestId: m.requestId, view: m.view } satisfies Saved);
       const unsupported = m.view.unsupported.length;
-      status.textContent = m.view.refusal ? m.view.refusal.message
-        : `Answer ready: ${m.view.claims.length} claims, ${unsupported} unsupported.`;
+      const line = m.view.refusal ? (again ? status.textContent ?? '' : m.view.refusal.message)
+        : m.view.recheck ?? (again ? `Citations as verified at commit ${m.view.sha.slice(0, 7)}.`
+          : `Answer ready: ${m.view.claims.length} claims, ${unsupported} unsupported.`);
+      if (status.textContent !== line) status.textContent = line; // the same line set again could be announced again
       return;
     }
     case 'error':
       if (dropped.has(m.requestId)) return;
       settle(m.requestId);
+      shownQa = undefined;
       result.replaceChildren();
       host.setState(null); // A9: a restart must not bring back the answer this error replaced
       status.textContent = '';
@@ -160,5 +174,8 @@ window.addEventListener('message', (event: MessageEvent<ToWebview>) => {
 
 // A restart shows the last answer kept by setState (A9); `ready` asks the extension for the state and its latest result.
 const saved = host.getState() as Saved | null | undefined;
-if (saved?.view) render(saved.view);
+if (saved?.view) {
+  render(saved.view);
+  shownQa = saved.view.qaId;
+}
 host.postMessage({ type: 'ready' });

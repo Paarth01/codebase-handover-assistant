@@ -3,8 +3,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { blobReader, commitTimeMs, findGit, git, GitError, gitStream, lsTree, repoRoot, resolveCommit, showBlob } from '../../src/core/git.js';
-import { CONTENT_COMMIT_1, HEADS } from '../fixtures/heads.mjs';
+import { blobReader, changedFiles, commitTimeMs, findGit, git, GitError, gitStream, lsTree, repoRoot, resolveCommit, showBlob } from '../../src/core/git.js';
+import { CONTENT_COMMIT_1, FRESH, HEADS } from '../fixtures/heads.mjs';
 
 // Git spy: every process git.ts starts is recorded (06 section 2: "the git spy").
 vi.mock('node:child_process', async (importOriginal) => {
@@ -63,6 +63,8 @@ describe('git hardened against repository-local configuration (TQ-14, TC-133, SE
     await git(root, ['log', '-p', RC_HEAD]);
     await git(root, ['diff', '-z', '--name-status', '-M', `${RC_HEAD}~2`, RC_HEAD]);
     await git(root, ['diff', `${RC_HEAD}~2`, RC_HEAD]);
+    // TC-133, the recheck's reads (FR-31): changedFiles between two commits, then showBlob at the newer one
+    expect([...(await changedFiles(root, await resolveCommit(root, `${RC_HEAD}~2`), RC_HEAD)).entries()]).toEqual([['a.txt', { kind: 'modified' }]]);
     for await (const chunk of gitStream(root, [...MINING, RC_HEAD])) expect(chunk.length).toBeGreaterThan(0);
     // Mining's own form: inside the git directory, with the .mailmap pinned to the SHA (gitmine.ts)
     for await (const chunk of gitStream(join(RC, '.git'), [...MINING, RC_HEAD], [`mailmap.blob=${RC_HEAD}:.mailmap`, 'mailmap.file='])) {
@@ -185,6 +187,30 @@ describe('git queries for the snapshot and the inventory (CHA-12, CHA-13)', () =
     expect(shows.map(([, argv]) => argv.slice(4))).toEqual([['show', '--no-ext-diff', '--no-textconv', `${HEADS.content}:${path}`]]);
     expect((await showBlob(RC, RC_HEAD, 'a.txt')).toString()).toBe('one\n// change 3\n'); // not the refs/replace blob (FR-01)
     expect(markers()).toEqual([]);
+  });
+
+  it('changedFiles: one diff -z --name-status -M between two commits, keyed by the older path (04 section 3.11.4, verified W5)', async () => {
+    const OWNER = 'src/main/java/org/fixture/owner/OwnerController.java';
+    const JAVA = 'src/main/java/org/fixture';
+    expect(await changedFiles(CONTENT, HEADS.content, FRESH[5])).toEqual(new Map([
+      [`${JAVA}/broken/Broken.java`, { kind: 'deleted' }],
+      [OWNER, { kind: 'modified' }],
+      [`${JAVA}/text/Tabs.java`, { kind: 'renamed', newPath: `${JAVA}/text/Tabbed.java` }],
+      ['src/main/python/fixture/users.py', { kind: 'modified' }],
+      ['src/main/resources/application.properties', { kind: 'modified' }],
+    ]));
+    expect(spawned().map(([, argv]) => argv.slice(4))).toEqual([
+      ['diff', '--no-ext-diff', '--no-textconv', '-z', '--name-status', '-M', HEADS.content, FRESH[5], '--']]);
+    expect(await changedFiles(CONTENT, FRESH[0], HEADS.content)).toEqual(new Map([[OWNER, { kind: 'modified' }]])); // backwards too
+    expect(await changedFiles(CONTENT, HEADS.content, HEADS.content)).toEqual(new Map());
+    expect(await changedFiles(CONTENT, CONTENT_COMMIT_1, HEADS.content)).toEqual(new Map()); // A (added) is never cited: skipped
+  });
+
+  it('changedFiles: a short SHA is bad_sha before git starts; a commit the clone lacks is sha_not_found (git exit 128)', async () => {
+    await expect(changedFiles(CONTENT, 'HEAD', FRESH[0])).rejects.toMatchObject({ code: 'bad_sha' });
+    await expect(changedFiles(CONTENT, HEADS.content, 'fresh')).rejects.toMatchObject({ code: 'bad_sha' });
+    expect(spawned()).toEqual([]);
+    await expect(changedFiles(HISTORY, HEADS.content, FRESH[0])).rejects.toMatchObject({ kind: 'invalid', code: 'sha_not_found' });
   });
 
   it('showBlob refuses a short SHA or an unsafe path before starting git, and a missing path is a GitError', async () => {

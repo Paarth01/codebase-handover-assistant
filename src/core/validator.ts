@@ -1,10 +1,10 @@
 // Deterministic citation checks (04 section 3.11; FR-21, FR-22, FR-23, SEC-06). No model call, no filesystem path join:
 // paths are looked up in `files` and content is read with `git show <sha>:<path>`, redacted exactly as at indexing.
-import { ChaError, safeRelPath } from './config';
-import { GitError, showBlob } from './git';
+import { ChaError, isFullSha, safeRelPath } from './config';
+import { changedFiles, GitError, resolveCommit, showBlob, type Change } from './git';
 import { decode, splitLines } from './ingest';
 import { redact, type Excerpt } from './redact';
-import { indexedLineCount, type Database, type RepoRow } from './store';
+import { freshnessRows, indexedLineCount, listSnapshots, open, setFreshness, type Database, type FreshnessRow, type RepoRow } from './store';
 
 // 04 section 8.6 (all proposed). Prompt rule 2 (answer.ts) states the same numbers to the model.
 export const MIN_QUOTE = 10; // non-whitespace characters (FR-22)
@@ -153,4 +153,202 @@ export function snapshotSource(db: Database, snapshot: RepoRow, root = snapshot.
       return got;
     },
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// FR-31 freshness recheck (04 section 3.11.4; CHA-41): stored citations re-checked at a newer commit, always relative to the
+// snapshot SHA, never chained. No model call.
+
+export type CitationStatus = 'valid' | 'moved' | 'stale';
+export type Freshness = { status: 'valid' } | { status: 'moved'; new_start: number; new_end: number }
+  | { status: 'stale'; reason: 'span_changed'; occurrences: number } | { status: 'stale'; reason: 'file_moved'; new_path: string }
+  | { status: 'stale'; reason: 'file_deleted' };
+export type CitationFreshness = { path: string; start_line: number; end_line: number } & Freshness;
+export interface ClaimFreshness { status: CitationStatus; citations: CitationFreshness[] }
+/**
+ * qa_log.freshness and packs.freshness: the latest recheck only. NULL means "as verified at the snapshot SHA".
+ * ponytail: no history (04 section 11); a rechecks table is the upgrade, a schema change (user_version 2 and a migration).
+ */
+export interface StoredFreshness { checked_sha: string; checked_at: number; claims: ClaimFreshness[] }
+/** One citation of an ok claim as qa_log.validation stores it (answer.ts): the cited range and the quote's normalised text and lines. */
+export interface StoredCitation { path: string; start: number; end: number; quoteNorm: string; quoteStart: number; quoteEnd: number }
+
+const isLine = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 1;
+const parsed = (text: string | null): unknown => {
+  try {
+    return text === null ? undefined : JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
+type Loose = Record<string, unknown> | null | undefined;
+
+/**
+ * The ok claims of a qa_log.validation array, in order, each with its citations: the claims the answer showed (answer.ts keeps
+ * the ok claims in order). packs.claims holds only the ok entries and reads the same. Failed entries are dropped first,
+ * unchecked: they lack quoteNorm and may cite any raw model path. Undefined for a malformed ok entry: no citations, a path
+ * that is not a safe relative path, a line that is not a positive integer, an empty quoteNorm.
+ */
+export function okClaims(validation: unknown): StoredCitation[][] | undefined {
+  if (!Array.isArray(validation)) return undefined;
+  const claims: StoredCitation[][] = [];
+  for (const entry of validation as Loose[]) {
+    if (entry?.ok !== true) continue;
+    const cites = entry.citations as Loose[];
+    if (!Array.isArray(cites) || cites.length === 0 || !cites.every((c) => typeof c?.path === 'string' && safeRelPath(c.path)
+      && isLine(c.start) && isLine(c.end) && typeof c.quoteNorm === 'string' && c.quoteNorm !== '' && isLine(c.quoteStart) && isLine(c.quoteEnd))) {
+      return undefined;
+    }
+    claims.push((cites as unknown as StoredCitation[]).map(({ path, start, end, quoteNorm, quoteStart, quoteEnd }) =>
+      ({ path, start, end, quoteNorm, quoteStart, quoteEnd })));
+  }
+  return claims;
+}
+
+/** A stored citation as checkCitation takes it, for re-validating stored claims (packs-core TC-54); norm is idempotent. */
+export const asCitation = (c: StoredCitation): Citation => ({ path: c.path, start_line: c.start, end_line: c.end, quote: c.quoteNorm });
+
+/** Worst first: stale, then moved, then valid. */
+export const worst = (s: CitationStatus[]): CitationStatus => (s.includes('stale') ? 'stale' : s.includes('moved') ? 'moved' : 'valid');
+
+/**
+ * 04 section 3.11.4's recheckCitation: the decision uses the recorded quote lines, not the cited range. Only a modified
+ * file is read. A moved range keeps its length; one that would leave the file, or no longer hold the quote, is stale.
+ * git's T (now a symlink or submodule) is span_changed with no read: `git show` of a submodule fails.
+ */
+export async function recheckCitation(c: StoredCitation, change: Change | undefined, readNew: (p: string) => Promise<string[]>): Promise<Freshness> {
+  if (!change) return { status: 'valid' };
+  if (change.kind === 'deleted') return { status: 'stale', reason: 'file_deleted' };
+  if (change.kind === 'renamed') return { status: 'stale', reason: 'file_moved', new_path: change.newPath };
+  if (change.kind === 'type') return { status: 'stale', reason: 'span_changed', occurrences: 0 };
+  const lines = await readNew(c.path);
+  const hits = findQuote(lines, c.quoteNorm);
+  if (hits.length === 1) {
+    const [a, b] = [hits[0]![0] + 1, hits[0]![1] + 1];
+    const d = a - c.quoteStart;
+    if (d === 0 && b === c.quoteEnd) return { status: 'valid' };
+    const [s, e] = [c.start + d, c.end + d];
+    if (s >= 1 && e <= lines.length && s <= a && b <= e) return { status: 'moved', new_start: s, new_end: e };
+  }
+  return { status: 'stale', reason: 'span_changed', occurrences: hits.length };
+}
+
+const citationFits = (x: Loose, c: StoredCitation): boolean => {
+  if (x?.path !== c.path || x.start_line !== c.start || x.end_line !== c.end) return false;
+  if (x.status === 'valid') return true;
+  if (x.status === 'moved') return isLine(x.new_start) && isLine(x.new_end);
+  return x.status === 'stale' && (x.reason === 'file_deleted' || (x.reason === 'span_changed' && Number.isInteger(x.occurrences))
+    || (x.reason === 'file_moved' && typeof x.new_path === 'string' && safeRelPath(x.new_path)));
+};
+
+/**
+ * A row's stored freshness when it is a well-formed result at `sha` for these claims (their paths and ranges, each claim its
+ * worst status); undefined otherwise, so a tampered or older-format value is recomputed, never trusted.
+ */
+export function storedFreshness(text: string | null, sha: string, claims: StoredCitation[][]): StoredFreshness | undefined {
+  const f = parsed(text) as Loose;
+  const got = f?.claims as Loose[] | undefined;
+  const fits = f?.checked_sha === sha && Number.isInteger(f.checked_at) && Array.isArray(got) && got.length === claims.length
+    && claims.every((cs, j) => {
+      const cites = got[j]?.citations as Loose[] | undefined;
+      return Array.isArray(cites) && cites.length === cs.length && cs.every((c, k) => citationFits(cites[k], c))
+        && got[j]!.status === worst(cites.map((x) => x!.status as CitationStatus));
+    });
+  return fits ? (f as unknown as StoredFreshness) : undefined;
+}
+
+export interface RecheckResult {
+  checked_sha: string;
+  snapshots: number[]; // the ready snapshots rechecked, oldest first
+  counts: { citations: number; valid: number; moved: number; stale: number; span_changed: number; file_moved: number; file_deleted: number };
+  answers: { qa_id: number; snapshot: number; stale: boolean; claims: ClaimFreshness[] }[];
+  packs: { pack_id: number; snapshot: number; module: string; version: number; status: string; stale: boolean; claims: ClaimFreshness[] }[];
+  skipped: number; // rows whose stored claims are malformed, left as they are
+}
+
+/**
+ * FR-31 (04 section 3.11.4), the one core function behind cha recheck, CHA: Recheck Citations and the HEAD hook (FR-50): the
+ * answers and packs of every ready snapshot (FR-08) in the file, at `newSha`. The database is open only in the synchronous read
+ * and write phases, never across an await (E6). Every git read comes before the write, so a failure (an unknown commit, a
+ * clone that lacks the snapshot commit, a git timeout) writes nothing. One diff per snapshot and one read per changed path,
+ * only when a row needs them; a row already checked at `newSha` is reused, and only rows whose values change are written.
+ * `checked_at` is when the recheck started (`now`), and setFreshness never writes over a row a later-started recheck already
+ * wrote, so an older recheck that ends last (another process's included) cannot undo a newer one.
+ * ponytail: a row checked at a commit is never recomputed there (deterministic for a pair of commits); add --force if the
+ * redaction rules ever change without a re-index. The ordering rides on stored checked_at values: a newer recheck that leaves a
+ * row as it was (reused, or NULL at the snapshot SHA) leaves no later time on it, so an older one still running can write that
+ * row; a per-file recheck sequence or lock is the upgrade if that race shows up.
+ */
+export async function recheck(dbFile: string, newSha: string, opts: { root?: string; now?: number } = {}): Promise<RecheckResult> {
+  if (!isFullSha(newSha)) throw new ChaError('invalid', 'bad_sha', 'The commit must be a full lowercase hexadecimal SHA (40 or 64 digits) (FR-01).');
+  const started = opts.now ?? Date.now(); // checked_at: taken before the read, so setFreshness can order overlapping rechecks
+  let snaps: RepoRow[];
+  let rows: FreshnessRow[][];
+  let db = open(dbFile, { create: false });
+  try {
+    const all = listSnapshots(db).reverse();
+    snaps = all.filter((s) => s.status === 'ready');
+    const newest = all.at(-1);
+    if (!newest) throw new ChaError('not_found', 'not_indexed', 'Repository not indexed: run cha index first.');
+    if (snaps.length === 0) { // pickSnapshot's wording
+      throw new ChaError('conflict', 'not_ready', `Snapshot ${newest.id} is ${newest.status}${newest.error ? ` (${newest.error})` : ''}, `
+        + 'not ready: re-run cha index to complete it.');
+    }
+    rows = snaps.map((s) => freshnessRows(db, s.id));
+  } finally {
+    db.close();
+  }
+  const root = opts.root ?? snaps[0]!.repo_root; // one repository per file (upsertSnapshot)
+  if ((await resolveCommit(root, newSha)) !== newSha) throw new ChaError('invalid', 'sha_not_found', `${newSha} is not a commit in ${root}.`);
+
+  const result: RecheckResult = { checked_sha: newSha, snapshots: snaps.map((s) => s.id), answers: [], packs: [], skipped: 0,
+    counts: { citations: 0, valid: 0, moved: 0, stale: 0, span_changed: 0, file_moved: 0, file_deleted: 0 } };
+  const writes: Parameters<typeof setFreshness>[1] = [];
+  const reads = new Map<string, Promise<string[]>>(); // the same redaction as at indexing (04 section 3.9)
+  const readNew = (p: string): Promise<string[]> => {
+    let got = reads.get(p);
+    if (!got) reads.set(p, (got = showBlob(root, newSha, p).then((bytes) => redactedLines(bytes, p))));
+    return got;
+  };
+  for (const [i, snap] of snaps.entries()) {
+    const atSnapshot = snap.sha === newSha;
+    let diff: Promise<Map<string, Change>> | undefined;
+    for (const row of rows[i]!) {
+      const claims = okClaims(parsed(row.claims));
+      if (!claims) {
+        result.skipped++;
+        continue;
+      }
+      const kept = atSnapshot ? undefined : storedFreshness(row.freshness, newSha, claims);
+      let out = kept?.claims;
+      if (!out) {
+        const changes = atSnapshot ? new Map<string, Change>() : await (diff ??= changedFiles(root, snap.sha, newSha));
+        out = [];
+        for (const cs of claims) {
+          const citations: CitationFreshness[] = [];
+          for (const c of cs) citations.push({ path: c.path, start_line: c.start, end_line: c.end, ...await recheckCitation(c, changes.get(c.path), readNew) });
+          out.push({ status: worst(citations.map((x) => x.status)), citations });
+        }
+      }
+      const freshness = atSnapshot ? null : kept ? row.freshness : JSON.stringify({ checked_sha: newSha, checked_at: started, claims: out } satisfies StoredFreshness);
+      const stale = out.some((c) => c.status === 'stale');
+      if (freshness !== row.freshness || Number(stale) !== row.stale) writes.push({ kind: row.kind, id: row.id, created_at: row.created_at, freshness, stale: stale ? 1 : 0 });
+      for (const x of out.flatMap((c) => c.citations)) {
+        result.counts.citations++;
+        result.counts[x.status]++;
+        if (x.status === 'stale') result.counts[x.reason]++;
+      }
+      if (row.kind === 'answer') result.answers.push({ qa_id: row.id, snapshot: snap.id, stale, claims: out });
+      else result.packs.push({ pack_id: row.id, snapshot: snap.id, module: row.module!, version: row.version!, status: row.status!, stale, claims: out });
+    }
+  }
+  if (writes.length > 0) {
+    db = open(dbFile, { create: false }); // a purge meanwhile: not_indexed, nothing written; a re-created row: the created_at guard
+    try {
+      setFreshness(db, writes, started);
+    } finally {
+      db.close();
+    }
+  }
+  return result;
 }

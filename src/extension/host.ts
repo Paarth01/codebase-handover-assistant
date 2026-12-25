@@ -6,7 +6,7 @@ import { basename, isAbsolute, join } from 'node:path';
 import * as vscode from 'vscode';
 import type { ChaError, Config } from '../core/config';
 import type { LlmMode } from '../core/llm';
-import { API_KEY, indexState, plain, repoKey, type Status } from './state';
+import { answerDue, API_KEY, indexState, plain, repoKey, type Rechecked, type Status } from './state';
 
 let ext: vscode.ExtensionContext | undefined;
 let channel: vscode.LogOutputChannel | undefined;
@@ -98,11 +98,13 @@ export const cloudBlocked = (): boolean => blockSetting() !== false;
 
 let running: number | undefined; // this window's index run, its percentage (set by CHA: Index Repository)
 let runConfig: Config | undefined; // the configuration that run gave llm.ts (R1)
-const asks = new Set<Config>(); // the configurations the Asks in flight gave llm.ts (R1)
+// The configurations the Asks and Generates in flight gave llm.ts, with their abort signals (R1)
+const asks = new Map<Config, AbortSignal | undefined>();
 const EMBEDDING = ['embeddingModel', 'embeddingDimension'] as const;
+const MODEL = [...EMBEDDING, 'generationModel'] as const;
 const differs = (a: Config, b: Config, keys: readonly (keyof Config)[]) => keys.some((k) => a[k] !== b[k]);
 /** R1 (startModel): an Ask in flight reads other embedding or generation settings than `config`, so no index may start. */
-export const askConflict = (config: Config): boolean => [...asks].some((a) => differs(a, config, [...EMBEDDING, 'generationModel']));
+export const askConflict = (config: Config): boolean => [...asks.keys()].some((a) => differs(a, config, MODEL));
 export const ASK_RUNNING = 'An Ask with other model settings is running in this window: index again when it ends.';
 /** The percentage of this window's index run, undefined when none runs. While one runs, no view reads the database (T18). */
 export const indexingPct = (): number | undefined => running;
@@ -111,11 +113,35 @@ export const setIndexing = (pct: number | undefined): void => {
   if (pct === undefined) runConfig = undefined;
 };
 
+// FR-45, FR-47 (CHA-88): this window's newest recheck of a database (CHA: Recheck Citations or the HEAD hook), the HEAD whose
+// recheck failed (skipped by the hook until HEAD changes, UC-07 2a), and a count of answers and packs stored after HEAD left
+// their snapshot's commit or while a recheck ran (H6: a count, so one stored while a recheck runs is still due after it).
+// ponytail: in memory; after a reload the hook's first tick rechecks and sets it again (within about 7 s).
+let rechecked: Rechecked | undefined;
+let failedAt: string | undefined;
+let dues = 0;
+let rechecking = 0; // rechecks running in this window (recheck.ts runRecheck)
+/** runRecheck around core's recheck: an answer stored meanwhile may be missing from its rows, so it is due after it (H6). */
+export const recheckRunning = (on: boolean): void => {
+  rechecking += on ? 1 : -1;
+};
+export const recheckState = (): { last?: Rechecked; failedAt?: string; dues: number } => ({ last: rechecked, failedAt, dues });
+/** After a recheck (`failed`: the HEAD it failed at, the last result kept); undefined after Index and Purge clears both. */
+export const setRechecked = (r: Rechecked | undefined, failed?: string): void => {
+  rechecked = r;
+  failedAt = failed;
+};
+/** H6: an answer or pack on a snapshot whose commit HEAD has left (or stored while a recheck runs), so the next tick labels it too. */
+export const recheckDue = (snapshotSha: string): void => {
+  if (answerDue(rechecked, rechecking, snapshotSha)) dues++;
+};
+
 /**
  * E9 (FR-45): what the status bar and the Ask view show. The raw cha.provider (parseConfig refuses ollama) and the newest
  * snapshot row, not DD-15's pick; so after a change of the embedding settings it can say ready while the tree and Ask refuse
  * reindex_needed (a stated ceiling). Opens an existing database without writing to it (store.open with create false) and
- * closes it; never creates one (NFR-16).
+ * closes it; never creates one (NFR-16). A ready row reads `moved` once this window's newest recheck of the file ran at
+ * another HEAD (CHA-88).
  */
 export async function readStatus(): Promise<Status> {
   const pct = running; // as this read began: a read begun during an index shows it, and the refresh queued after shows the end
@@ -131,7 +157,9 @@ export async function readStatus(): Promise<Status> {
     const store = await import('../core/store.js');
     const db = store.open(dbFile, { create: false });
     try {
-      return { ...base, index: indexState(store.listSnapshots(db)[0]) };
+      const snaps = store.listSnapshots(db);
+      return { ...base, index: indexState(snaps[0], undefined, rechecked?.dbFile === dbFile ? rechecked : undefined),
+        anyReady: snaps.some((s) => s.status === 'ready') };
     } finally {
       db.close();
     }
@@ -187,33 +215,38 @@ export async function acceptEgress(config: Config, root: string): Promise<boolea
  * index reads at every embedding batch and an Ask through its query embedding and generation (R1). So an index configures
  * it only once it holds this window's run (`index`). An Ask is refused (index_running) only when its embedding settings
  * differ from the running index's; an index is refused (ask_running) when its embedding or generation settings differ from
- * those of an Ask in flight (askConflict); any other pair runs side by side. Every await comes first: the returned start
- * checks, reserves and configures synchronously, so Index calls it in the same block that publishes its progress, and an
- * Ask or index can start in between neither. start(true) is the index's; start() returns the Ask's release.
+ * those of an Ask in flight (askConflict); an Ask or Generate is refused (model_running) when they differ from another Ask's
+ * or Generate's in flight that is not aborted (an aborted one sends nothing more); any other pair runs side by side. Every
+ * await comes first: the returned start checks, reserves and configures synchronously, so Index calls it in the same block
+ * that publishes its progress, and an Ask or index can start in between neither. start(true) is the index's; start(false,
+ * signal) returns an Ask's or Generate's release.
  * ponytail: per-call configuration in llm.ts is the upgrade path, which would let every pair run side by side.
  */
-export async function prepareModel(config: Config): Promise<(index?: boolean) => () => void> {
+export async function prepareModel(config: Config): Promise<(index?: boolean, signal?: AbortSignal) => () => void> {
   const [{ configure, requireKey }, { ChaError }, { mode, dir }] = await Promise.all([import('../core/llm.js'), import('../core/config.js'), modelMode()]);
   const key = await context().secrets.get(API_KEY);
   // R1: configure() clears llm.ts before its checks, and a running index or Ask reads it; its one refusal possible here (no key
   // in live or record; parseConfig refused ollama) comes first, so a refused start never touches it.
   requireKey(mode, key);
-  return (index) => {
+  return (index, signal) => {
     if (index && askConflict(config)) throw new ChaError('conflict', 'ask_running', ASK_RUNNING);
     if (!index && runConfig && differs(runConfig, config, EMBEDDING)) {
       throw new ChaError('conflict', 'index_running', 'An index with other embedding settings is running in this window: ask again when it ends.');
+    }
+    if (!index && [...asks].some(([a, s]) => !s?.aborted && differs(a, config, MODEL))) {
+      throw new ChaError('conflict', 'model_running', 'An Ask or handover pack with other model settings is running in this window: try again when it ends.');
     }
     configure(config, key, mode, dir);
     if (index) { // reserved only once configured: a start that throws leaves no run behind
       runConfig = config;
       return () => undefined;
     }
-    asks.add(config);
+    asks.set(config, signal);
     return () => asks.delete(config);
   };
 }
-/** An Ask's model start (prepareModel): configures llm.ts and returns the release it calls when it ends. */
-export const startModel = async (config: Config): Promise<() => void> => (await prepareModel(config))();
+/** An Ask's or Generate's model start (prepareModel): configures llm.ts and returns the release it calls when it ends. */
+export const startModel = async (config: Config, signal?: AbortSignal): Promise<() => void> => (await prepareModel(config))(false, signal);
 
 // By name, not instanceof: the tests load core from out/ next to the bundle's copy.
 const isChaError = (e: unknown): e is ChaError => e instanceof Error && e.name === 'ChaError';

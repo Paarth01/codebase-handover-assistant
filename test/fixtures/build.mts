@@ -366,11 +366,90 @@ export function buildLarge(): string {
   return makeRepo(join(FIXTURES_DIR, 'large'), [], {}, (git) => { git(['fast-import', '--quiet', '--date-format=raw'], {}, lines.join('\n')); });
 }
 
+// Commit 1 is unchanged from CHA-08 v0, so its SHA stays valid for tests that pin it; commit 2 is P.
+const CONTENT_STEPS: Step[] = [[ROBIN, 'add', OWNER_PATH], [ROBIN, 'import', 'the rest of the content fixture']];
+
+/** P+6's OwnerController.java: countOwners moves from P's 8-10 to 19-21 (+11), and id()'s lines occur twice (TC-66). */
+const OWNER_P6 = `package org.fixture.owner;
+
+public class OwnerController {
+    // freshness fixture P+1: five lines inserted above findOwnerById
+    private static final int FIRST = 1;
+    private static final int SECOND = 2;
+    private static final int THIRD = 3;
+
+    public Owner findOwnerById(int id) {
+        return null;
+    }
+}
+
+class Owner {
+    public String name() {
+        return "fixture";
+    }
+
+    public int countOwners() {
+        return 0;
+    }
+
+    public int id() {
+        return 1;
+    }
+
+    public int id() {
+        return 1;
+    }
+}
+// freshness fixture P+5: appended below every cited span
+`;
+
+/**
+ * 06 section 3.3's freshness commits P+1 to P+6 (FR-31; TC-61 to TC-66, TC-118), on branch `fresh` from P, written by one
+ * `git fast-import`, so `main`, HEAD and the work tree stay at P (mining reads only the snapshot SHA's history). One day apart
+ * from 2026-01-03, after commit 2 (P). P+1 inserts 5 lines above findOwnerById (4-6 -> 9-11); P+2 edits a quoted line of
+ * users.py; P+3 renames text/Tabs.java to text/Tabbed.java (R100); P+4 deletes broken/Broken.java; P+5 edits
+ * application.properties line 1 and appends a line to OwnerController.java; P+6 is OWNER_P6.
+ */
+function addFreshCommits(git: Git): void {
+  const [name, email] = ROBIN;
+  const P = git(['rev-parse', 'HEAD']).trim();
+  const at = (path: string) => git(['show', `${P}:${path}`]);
+  const owner = OWNER_CONTROLLER.split('\n');
+  const p1 = [...owner.slice(0, 3), '    // freshness fixture P+1: five lines inserted above findOwnerById', '    private static final int FIRST = 1;',
+    '    private static final int SECOND = 2;', '    private static final int THIRD = 3;', '', ...owner.slice(3)].join('\n');
+  const props = 'src/main/resources/application.properties';
+  const users = 'src/main/python/fixture/users.py';
+  const modify = (path: string, text: string) => `M 100644 inline ${path}\ndata ${Buffer.byteLength(text)}\n${text}`;
+  const commits: [what: string, ops: string[]][] = [
+    ['five lines inserted above findOwnerById', [modify(OWNER_PATH, p1)]],
+    ['a quoted line of users.py edited', [modify(users, at(users).replace('"unknown"', '"nobody"'))]],
+    ['text/Tabs.java renamed to text/Tabbed.java', [`R ${JAVA}/text/Tabs.java ${JAVA}/text/Tabbed.java`]],
+    ['broken/Broken.java deleted', [`D ${JAVA}/broken/Broken.java`]],
+    ['application.properties line 1 edited, a line appended to OwnerController.java', [
+      modify(props, at(props).replace('fixture.setting.1=value-1\n', 'fixture.setting.1=value-one\n')),
+      modify(OWNER_PATH, `${p1}// freshness fixture P+5: appended below every cited span\n`)]],
+    ['OwnerController.java rearranged', [modify(OWNER_PATH, OWNER_P6)]],
+  ];
+  const stream = commits.flatMap(([what, ops], i) => {
+    const when = `${1767430800 + i * 86_400} +0000`; // 2026-01-03T09:00:00Z + i days
+    const message = `fixture commit P+${i + 1}: ${what}\n`;
+    return ['commit refs/heads/fresh', `author ${name} <${email}> ${when}`, `committer ${name} <${email}> ${when}`,
+      `data ${Buffer.byteLength(message)}`, message, ...(i === 0 ? [`from ${P}`] : []), ...ops];
+  });
+  git(['fast-import', '--quiet', '--date-format=raw'], {}, stream.join('\n'));
+}
+
+/**
+ * `.fixtures/fresh` (TC-118): the content fixture's commits and branch `fresh`, built the same way, so P and FRESH are
+ * identical, with no uncommitted edit. Returns P. Built by the extension tests' recorder only (as buildLarge).
+ */
+export function buildFresh(): string {
+  return makeRepo(join(FIXTURES_DIR, 'fresh'), CONTENT_STEPS, contentFiles(), addFreshCommits);
+}
+
 export function buildAll(): Record<string, string> {
   mkdirSync(FIXTURES_DIR, { recursive: true });
-  // Commit 1 is unchanged from CHA-08 v0, so its SHA stays valid for tests that pin it; commit 2 is P.
-  const content = makeRepo(join(FIXTURES_DIR, 'content'),
-    [[ROBIN, 'add', OWNER_PATH], [ROBIN, 'import', 'the rest of the content fixture']], contentFiles());
+  const content = makeRepo(join(FIXTURES_DIR, 'content'), CONTENT_STEPS, contentFiles(), addFreshCommits);
   // Line 2 is blank at P, so the edit lies outside every symbol chunk; the line count stays the same.
   writeFileSync(join(FIXTURES_DIR, 'content', OWNER_PATH), OWNER_CONTROLLER.replace('\n\n', `\n${UNCOMMITTED_EDIT}\n`));
   return {

@@ -1,6 +1,6 @@
 // CHA-79, the status bar (FR-45; TC-116 M3 parts) in the history workspace: every state reachable in W3, in sequence, the
-// key indicator and the click menu. `HEAD moved` (CHA-88) and Recheck (CHA-41) are M4; `failed` is set with SQL here, the
-// stub-failure path is CHA-86 (W4).
+// key indicator and the click menu. `HEAD moved` (CHA-88) and Recheck (CHA-41), M4, are tested in fresh/freshness.test.ts;
+// `failed` is set with SQL here, the stub-failure path is CHA-86 (W4).
 import * as assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
@@ -123,6 +123,32 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     assert.equal(await text(), `CHA: ready @${short} · cloud`);
   });
 
+  it('CHA-88: the HEAD hook stays armed while an older ready snapshot remains under a newer failed one, never while the newest indexes', async () => {
+    assert.equal(await text(), `CHA: ready @${short} · cloud`);
+    assert.equal(api().head.armed(), true);
+    setRow('failed', 'cancelled'); // no ready snapshot left
+    assert.equal(await text(), 'CHA: failed · cloud');
+    assert.equal(api().head.armed(), false);
+    setRow('ready', null);
+    const newer = (status: string, error: string | null) => sql(dbFile, (db) => db.prepare(`INSERT INTO repos (repo_root, sha, commit_time_ms,
+      visibility, embed_model, embed_dim, embed_prefix_version, grammar_versions, module_root, index_prefix, status, error, created_at,
+      updated_at) SELECT repo_root, sha, commit_time_ms, visibility, embed_model, embed_dim, embed_prefix_version, grammar_versions,
+      module_root, 'newer/', ?, ?, created_at + 1, updated_at FROM repos`).run(status, error), true);
+    const drop = () => sql(dbFile, (db) => db.prepare("DELETE FROM repos WHERE index_prefix = 'newer/'").run(), true);
+    try {
+      newer('failed', 'cancelled');
+      assert.equal(await text(), 'CHA: failed · cloud'); // the newer index's failure stays visible
+      assert.equal(api().head.armed(), true); // and the older ready snapshot is still rechecked
+      drop();
+      newer('indexing', null);
+      assert.equal(await text(), 'CHA: indexing · cloud');
+      assert.equal(api().head.armed(), false);
+    } finally {
+      drop();
+    }
+    assert.equal(await text(), `CHA: ready @${short} · cloud`);
+  });
+
   it('a database CHA cannot read: failed with the reason, not the re-index advice (F4); another writer locks a rollback-journal file only: indexing (R2)', async () => {
     sql(dbFile, (db) => db.exec('PRAGMA user_version = 99'), true);
     try {
@@ -163,7 +189,7 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     assert.match(await settled(tooltip, /Gemini API key: not set\./), /Gemini API key: not set\./);
   });
 
-  it('click: a quick pick with Index, Switch Provider, Set and Clear API Key (no Recheck before FR-31), running the pick', async () => {
+  it('click: a quick pick with Index, Recheck Citations, Switch Provider, Set and Clear API Key (04 section 3.13.6), running the pick', async () => {
     const picks: string[][] = [];
     const restore = stub('showQuickPick', ((items: vscode.QuickPickItem[]) => {
       picks.push(items.map((i) => i.label));
@@ -171,7 +197,7 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     }) as never);
     const shown = await messages(() => vscode.commands.executeCommand(api().status.command as string)).finally(restore);
     assert.deepEqual(picks, [STATUS_MENU.map((m) => m.label)]);
-    assert.deepEqual(picks[0], ['Index Repository', 'Switch Provider', 'Set Gemini API Key', 'Clear Gemini API Key']);
+    assert.deepEqual(picks[0], ['Index Repository', 'Recheck Citations', 'Switch Provider', 'Set Gemini API Key', 'Clear Gemini API Key']);
     assert.deepEqual(shown.info, ['Gemini API key cleared.']); // the picked command ran
   });
 

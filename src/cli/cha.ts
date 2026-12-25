@@ -15,19 +15,30 @@ import { ask, retrieveOnly, type AskResult } from '../core/answer';
 import { repoRoot, resolveCommit } from '../core/git';
 import { indexSnapshot, type WasmPaths } from '../core/ingest';
 import { configure } from '../core/llm';
+import {
+  approve, checkGenerate, exportReviewed, generate, listQuestions, questionCounts, setQuestion, showPack, TRANSITIONS,
+  type Generated, type PackView, type QuestionCounts, type QuestionStatus, type QuestionView,
+} from '../core/pack';
 import { egressNotice, escapeMd, gate, GEMINI_TERMS, policyFor } from '../core/redact';
 import type { Fused } from '../core/retrieval';
 import { runSpikes } from '../core/spikes';
 import {
   open, pickSnapshot, PROVIDER_COPIES_NOTICE, purge, purgePlan, requireAnalysed, type RepoRow, type StoredChunk,
 } from '../core/store';
+import { recheck, type RecheckResult } from '../core/validator';
 
-const PLANNED = ['pack', 'recheck'];
 const USAGE = `usage: cha <command> [options]
   cha index --repo <path> --sha <full sha> --visibility public|private --db <file.sqlite>
             [--module-root <dir>] [--index-prefix <dir>] [--mailmap <file>] [--json]
   cha ask "<question>" [--retrieve-only] --db <file.sqlite> [--snapshot <id>] [--repo <path>] [--json]
   cha risk --db <file.sqlite> [--module <name>] [--snapshot <id>] [--json]
+  cha pack --module <name> --db <file.sqlite> [--snapshot <id>] [--repo <path>] [--json]
+  cha pack --approve <pack_id> --file <draft.md> --role "<role>" --db <file.sqlite> [--json]
+  cha pack --export <pack_id> --out <file.md> --db <file.sqlite> [--json]
+  cha pack --show <pack_id> --db <file.sqlite> [--json]
+  cha pack --questions [--module <name>] --db <file.sqlite> [--json]
+  cha pack --question <id> --set open|answered|escalated|dropped --text "<text>" --role "<role>" --db <file.sqlite> [--json]
+  cha recheck --db <file.sqlite> --sha <full sha> [--repo <path>] [--json]
   cha eval --db <file.sqlite> --questions <file.jsonl> [--run <n>] [--from-log <eval_run>] [--condition cha|no_retrieval]
            [--snapshot <id>] [--out <file.json>] [--baseline <file.json>] [--json]
   cha eval --db <file.sqlite> --questions <file.jsonl> --export-sheet <sheet.csv> --key <key.csv>
@@ -35,7 +46,7 @@ const USAGE = `usage: cha <command> [options]
   cha eval --questions <file.jsonl> --import-grades <sheet.csv> --key <key.csv> [--out <file.json>] [--json]
   cha purge --db <file.sqlite> --yes [--json]
   cha spike
-Not built yet: ${PLANNED.join(', ')} and index --mailmap. Configuration comes from CHA_* environment
+Not built yet: index --mailmap. Configuration comes from CHA_* environment
 variables (04 section 5.3); GEMINI_API_KEY holds the key for live and record modes.`;
 
 // dist/cli.js sits next to web-tree-sitter.wasm, one folder below grammars/ (04 R9). Tests pass node_modules paths.
@@ -196,6 +207,131 @@ function riskCommand(args: string[], env: NodeJS.ProcessEnv): RiskReport {
   } finally {
     db.close();
   }
+}
+
+/**
+ * FR-31, R5: every ready snapshot's stored answers and packs rechecked at a newer commit, in core (FR-50). No model is called,
+ * so there is no model configuration, gate, notice or key; --repo names a clone holding both commits.
+ */
+async function recheckCommand(args: string[]): Promise<RecheckResult> {
+  const { values: v } = parseArgs({
+    args, strict: true, allowPositionals: false,
+    options: { db: { type: 'string' }, sha: { type: 'string' }, repo: { type: 'string' }, json: { type: 'boolean' } },
+  });
+  const sha = required(v.sha, '--sha');
+  if (!isFullSha(sha)) {
+    throw new ChaError('invalid', 'bad_sha', '--sha must be a full lowercase hexadecimal commit SHA (40 or 64 digits); '
+      + 'branch names, tags and short SHAs are refused (FR-01).');
+  }
+  const dbFile = dbPath(v.db);
+  const repoDir = v.repo === undefined ? undefined : resolve(v.repo);
+  if (repoDir !== undefined && !isDirectory(repoDir)) throw badArgument('--repo must be an existing directory: a clone holding both commits.');
+  return recheck(dbFile, sha, { root: repoDir === undefined ? undefined : await repoRoot(repoDir) });
+}
+
+const ID = /^[1-9]\d{0,8}$/;
+
+/** Runs fn on the database file, closed afterwards (read paths: the file must exist, 04 section 4.5). */
+function inDb<T>(dbFile: string, fn: (db: ReturnType<typeof open>) => T): T {
+  const db = open(dbFile, { create: false });
+  try {
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+
+type PackOutput =
+  | { action: 'generate'; r: Generated }
+  | { action: 'approve'; r: ReturnType<typeof approve> }
+  | { action: 'export'; r: ReturnType<typeof exportReviewed>; out: string }
+  | { action: 'show'; r: ReturnType<typeof showPack> }
+  | { action: 'questions'; questions: QuestionView[]; counts: QuestionCounts[] }
+  | { action: 'question'; r: ReturnType<typeof setQuestion> };
+
+/**
+ * FR-27 to FR-30 (04 section 5.3): exactly one action per call, each taking only its own flags (SEC-06), all in core (FR-50).
+ * Generate checks the module and the pack folder (no git, no model) before the gate, the commit check and the egress notice,
+ * like cha ask; the other actions read and write the database only, with no model settings, gate, git or key.
+ */
+async function packCommand(args: string[], env: NodeJS.ProcessEnv): Promise<PackOutput> {
+  const { values: v } = parseArgs({
+    args, strict: true, allowPositionals: false,
+    options: {
+      db: { type: 'string' }, json: { type: 'boolean' }, module: { type: 'string' }, snapshot: { type: 'string' }, repo: { type: 'string' },
+      approve: { type: 'string' }, file: { type: 'string' }, role: { type: 'string' }, export: { type: 'string' }, out: { type: 'string' },
+      show: { type: 'string' }, questions: { type: 'boolean' }, question: { type: 'string' }, set: { type: 'string' }, text: { type: 'string' },
+    },
+  });
+  const own: Record<PackOutput['action'], (keyof typeof v)[]> = {
+    generate: ['module', 'snapshot', 'repo'], approve: ['approve', 'file', 'role'], export: ['export', 'out'], show: ['show'],
+    questions: ['questions', 'module'], question: ['question', 'set', 'text', 'role'],
+  };
+  const named = (['approve', 'export', 'show', 'questions', 'question'] as const).filter((a) => v[a] !== undefined);
+  const action = named.length === 0 && v.module !== undefined ? 'generate' : named.length === 1 ? named[0]! : undefined;
+  if (action === undefined) throw badArgument('cha pack takes exactly one action: --module, --approve, --export, --show, --questions or --question.');
+  const extra = (Object.keys(v) as (keyof typeof v)[]).find((f) => v[f] !== undefined && f !== 'db' && f !== 'json' && !own[action].includes(f));
+  if (extra !== undefined) throw badArgument(`cha pack --${action === 'generate' ? 'module' : action} does not take --${extra}.`);
+  const id = (flag: 'approve' | 'export' | 'show' | 'question') => {
+    if (!ID.test(v[flag]!)) throw badArgument(`--${flag} must be an ID (a positive integer).`);
+    return Number(v[flag]);
+  };
+
+  if (action === 'generate') {
+    const module = required(v.module, '--module');
+    if (v.snapshot !== undefined && !ID.test(v.snapshot)) throw badArgument('--snapshot must be a snapshot ID (a positive integer).');
+    const dbFile = dbPath(v.db);
+    const config = parseConfig(settingsFromEnv(env));
+    llmModeFromEnv(env);
+    const repoDir = v.repo === undefined ? undefined : resolve(v.repo);
+    if (repoDir !== undefined && !isDirectory(repoDir)) throw badArgument('--repo must be an existing directory: a clone holding the snapshot commit.');
+    const db = open(dbFile, { create: false });
+    try {
+      const snapshot = pickSnapshot(db, config, v.snapshot === undefined ? undefined : Number(v.snapshot));
+      checkGenerate(db, snapshot, module, { dbFile }); // unknown_module and P11 before any git process or model call (TC-70)
+      const policy = policyFor(config, snapshot.visibility);
+      gate(policy);
+      const root = repoDir === undefined ? snapshot.repo_root : await repoRoot(repoDir);
+      await resolveCommit(root, snapshot.sha); // the validator reads the cited lines there (D18)
+      startModel(config, env);
+      return { action, r: await generate(db, snapshot, module, { dbFile, config, policy, root }) };
+    } finally {
+      db.close();
+    }
+  }
+  if (action === 'approve') {
+    const packId = id('approve');
+    const file = userFile(required(v.file, '--file'), '--file');
+    const role = required(v.role, '--role');
+    let text: string;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(file));
+    } catch {
+      throw badArgument('--file must be UTF-8 text.');
+    }
+    return { action, r: inDb(dbPath(v.db), (db) => approve(db, packId, text, role)) }; // writes no file (P6)
+  }
+  if (action === 'export') {
+    const packId = id('export');
+    const out = newFile(required(v.out, '--out'), '--out', '.md');
+    const r = inDb(dbPath(v.db), (db) => exportReviewed(db, packId));
+    writeFileSync(out, r.markdown, { flag: 'wx' }); // never overwrites
+    return { action, r, out };
+  }
+  if (action === 'show') {
+    const packId = id('show');
+    return { action, r: inDb(dbPath(v.db), (db) => showPack(db, packId)) };
+  }
+  if (action === 'questions') {
+    if (v.module === '') throw badArgument('--module must name a module.');
+    return inDb(dbPath(v.db), (db) => ({ action, questions: listQuestions(db, v.module), counts: questionCounts(db, v.module) }));
+  }
+  const questionId = id('question');
+  const to = required(v.set, '--set');
+  if (!Object.hasOwn(TRANSITIONS, to)) throw badArgument('--set must be open, answered, escalated or dropped.');
+  const text = required(v.text, '--text');
+  const role = required(v.role, '--role');
+  return { action, r: inDb(dbPath(v.db), (db) => setQuestion(db, questionId, to as QuestionStatus, text, role)) };
 }
 
 // DD-13's conditions (the qa_log CHECK). BUILT_CONDITIONS run; the ablations are not built (CHA-65).
@@ -464,6 +600,67 @@ function printGrading(r: { sheet: string; key: string; rows: number } | { grades
   process.stdout.write(clean(`${[...lines, `results ${r.file}`].join('\n')}\n`));
 }
 
+/** FR-31: the counts, then one line per moved or stale citation (paths and lines only: no model text). */
+function printRecheck(r: RecheckResult, json: boolean): void {
+  if (json) {
+    process.stdout.write(jsonLine(r));
+    return;
+  }
+  const c = r.counts;
+  const out = [`recheck at ${r.checked_sha}: ${r.answers.length} answers and ${r.packs.length} packs in ${r.snapshots.length} snapshots`,
+    `citations: ${c.valid} valid, ${c.moved} moved, ${c.stale} stale (span_changed ${c.span_changed}, file_moved ${c.file_moved}, file_deleted ${c.file_deleted})`];
+  const rows = [...r.answers.map((a) => ({ name: `answer ${a.qa_id}`, claims: a.claims })),
+    ...r.packs.map((p) => ({ name: `pack ${p.pack_id} (${p.module} v${p.version})`, claims: p.claims }))];
+  for (const { name, claims } of rows) {
+    claims.forEach((claim, j) => {
+      for (const x of claim.citations) {
+        const what = x.status === 'moved' ? `moved to ${x.new_start}-${x.new_end}`
+          : x.status === 'stale' ? `stale (${x.reason}${x.reason === 'file_moved' ? ` to ${x.new_path}` : ''})` : undefined;
+        if (what) out.push(`${name}, claim ${j + 1}: ${x.path}:${x.start_line}-${x.end_line} ${what}`);
+      }
+    });
+  }
+  if (r.skipped > 0) out.push(`skipped ${r.skipped} rows whose stored citations could not be read`);
+  process.stdout.write(clean(`${out.join('\n')}\n`));
+}
+
+/**
+ * `cha pack` output (04 section 5.3): one JSON line per action, or text through clean; a pack's Markdown body through cleanText,
+ * which keeps the excerpts' tabs (D3). Question text is folded to one line. No completion or sign-off field (FR-29, TC-58).
+ */
+function printPack(o: PackOutput, json: boolean): void {
+  const tally = (c: QuestionCounts) => `open ${c.open}, answered ${c.answered}, escalated ${c.escalated}, dropped ${c.dropped}`;
+  const counts = (c: QuestionCounts) => `counts ${c.module}: ${tally(c)}`;
+  const head = (p: PackView) => `pack ${p.id} v${p.version}`;
+  const write = (value: unknown, lines: string[]) => process.stdout.write(json ? jsonLine(value) : clean(`${lines.join('\n')}\n`));
+  if (o.action === 'generate') {
+    const { pack, file, summary: s, questionsCreated, counts: c } = o.r;
+    write({ pack, file, questions: { created: questionsCreated, counts: c }, summary: {
+      qa_id: s.qa_id, refused: s.refused, refusal_reason: s.refusal?.reason ?? null, claims: s.claims.length, unsupported: s.unsupported.length } }, [
+      `${head(pack)} draft for module ${pack.module} at ${pack.snapshot.sha.slice(0, 7)}`, `file ${file}`,
+      s.refusal ? `summary: refused (${s.refusal.reason})` : `summary: ${s.claims.length} verified claims, ${s.unsupported.length} unsupported`,
+      `open questions in ${pack.module}: ${tally(c)} (${questionsCreated} new)`]);
+  } else if (o.action === 'show') {
+    const { pack: p, markdown, reviewed_markdown: reviewed } = o.r;
+    const body = cleanText(reviewed ?? markdown);
+    if (!json) process.stderr.write(`cha: ${clean(`${head(p)} ${p.status} module ${p.module} at ${p.snapshot.sha.slice(0, 7)}`)}\n`); // stdout: the text alone
+    process.stdout.write(json ? jsonLine(o.r) : `${body}${body.endsWith('\n') ? '' : '\n'}`);
+  } else if (o.action === 'approve') {
+    const { pack, superseded } = o.r;
+    write({ pack, superseded }, [`${head(pack)} reviewed by ${pack.reviewer_role}; superseded: ${superseded.join(', ') || 'none'}`]);
+  } else if (o.action === 'export') {
+    write({ pack: o.r.pack, out: o.out }, [`exported ${head(o.r.pack)} to ${o.out}`]);
+  } else if (o.action === 'questions') {
+    write({ questions: o.questions, counts: o.counts }, [
+      ...o.questions.map((q) => `#${q.id} [${q.status}] ${q.module} (${q.source}${q.risk_kind ? `: ${q.risk_kind}` : ''}) `
+        + `${q.question.replace(/\s*\n\s*/g, ' ')} | files: ${q.files.join(', ') || 'none'}`),
+      ...(o.questions.length === 0 ? ['no open questions'] : []), ...o.counts.map(counts)]);
+  } else {
+    const { question: q, from, counts: c } = o.r;
+    write({ question: q, counts: c }, [`question ${q.id} ${from} -> ${q.status}`, counts(c)]);
+  }
+}
+
 function printSnapshot(s: RepoRow, json: boolean): void {
   const view = { id: s.id, sha: s.sha, status: s.status, error: s.error, stats: JSON.parse(s.stats) as unknown, warnings: JSON.parse(s.warnings) as unknown };
   // Warnings can hold author names (possible_alias), so the text form is cleaned too.
@@ -509,6 +706,14 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
       process.stdout.write(json ? jsonLine(r) : clean(riskMarkdown(r)));
       return 0;
     }
+    if (command === 'pack') {
+      printPack(await packCommand(rest, env), json); // a refused summary is success too (exit 0), as cha ask
+      return 0;
+    }
+    if (command === 'recheck') {
+      printRecheck(await recheckCommand(rest), json); // exit 0 with stale citations too (04 section 5.4)
+      return 0;
+    }
     if (command === 'eval') {
       const r = await evalCommand(rest, env);
       if (!('results' in r)) {
@@ -532,9 +737,6 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     if (command === '--help' || command === 'help') {
       process.stdout.write(`${USAGE}\n`);
       return 0;
-    }
-    if (command !== undefined && PLANNED.includes(command)) {
-      throw new ChaError('invalid', 'not_built', `The ${command} command is not built yet. See docs/07_Project_Plan_and_Roadmap.md.`);
     }
     process.stderr.write(`${USAGE}\n`);
     return 2;

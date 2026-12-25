@@ -225,7 +225,8 @@ export function open(file: string, { create }: { create: boolean }): Database {
     // NFR-17 (TC-125, Week 4 gate B): with the default rollback journal and synchronous FULL, every COMMIT waited for disk
     // flushes on the extension host's thread (up to about 350 ms on the Windows laptop). WAL with synchronous NORMAL flushes
     // only at checkpoints: a power loss can drop the last commits (FR-08's re-run redoes them), never corrupt the file. WAL
-    // is a property of the file, so only indexing sets it; a read path writes at most one qa_log row and keeps FULL.
+    // is a property of the file, so only indexing sets it; a read path writes one qa_log row, or a recheck's one transaction
+    // of freshness updates (setFreshness), and keeps FULL.
     // SCHEMA is idempotent; a read path (v = 1 here, tables unchanged since W0) writes nothing, so no write lock.
     if (create) db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ${SCHEMA}`);
     return db;
@@ -412,11 +413,11 @@ export function indexedLineCount(db: Database, snapshotId: number, path: string)
 
 /**
  * One qa_log row (04 section 4.2; FR-26). JSON columns are values here and JSON text in the table. `condition` defaults
- * to cha (FR-36: only cha eval writes another); `freshness` and `stale` keep their DDL defaults until FR-31 (M4).
+ * to cha (FR-36: only cha eval writes another); `freshness` and `stale` keep their DDL defaults here: only setFreshness (FR-31) writes them.
  * `question` is stored as typed (local data, SEC-08, D5); every outbound copy of it is redacted.
  */
 export interface QaLogRow {
-  repo_id: number; created_at: number; mode: 'cha' | 'retrieve_only' | 'no_retrieval'; condition?: 'cha' | 'no_retrieval';
+  repo_id: number; created_at: number; mode: 'cha' | 'retrieve_only' | 'no_retrieval' | 'pack'; condition?: 'cha' | 'no_retrieval';
   eval_run: string | null; repetition: number;
   question: string; retrieved: object[]; sent_chunk_ids: number[]; dropped_chunk_ids: number[]; prompt: string | null;
   redactions: Record<string, number>; raw_responses: object[]; validation: object[]; output: object | null;
@@ -687,7 +688,7 @@ function purgePaths(dbFile: string): string[] {
   // now, so a read-write open, as every cha command makes, removes them again unless another connection holds the file.
   if (!walBefore && stat(`${dbFile}-wal`)) isCha(false);
   const plan: string[] = [];
-  const packs = dbFile.replace(/\.sqlite$/, '.packs');
+  const packs = packsDir(dbFile);
   const ps = stat(packs);
   if (ps) {
     if (!ps.isDirectory()) throw refuse(`${packs} is not a folder`);
@@ -712,7 +713,10 @@ export function purge(dbFile: string): string[] {
     const paths = purgePaths(dbFile);
     for (const [i, p] of paths.entries()) {
       try {
-        rmSync(p, { recursive: p.endsWith('.packs'), force: true });
+        // P12: Node retries a transient Windows handle (EBUSY, EPERM, ENOTEMPTY) for recursive deletes only, here the pack folder
+        // (a just-closed pack tab, a watcher). ponytail: a persistent handle blocks this synchronous call up to 0.75 s (50 ms linear
+        // backoff, 5 retries) before purge_incomplete; the async fs.rm if that stalls the extension host.
+        rmSync(p, p.endsWith('.packs') ? { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } : { force: true });
       } catch (e) {
         throw new ChaError('conflict', 'purge_incomplete', `Could not delete ${p} (${e instanceof Error ? e.message : String(e)}). `
           + `Still present: ${paths.slice(i).join(', ')}. Run cha purge again.`);
@@ -761,13 +765,21 @@ export function assertFtsInSync(db: Database, snapshotId: number): void {
 
 /**
  * 04 section 3.7 step 1. `match` must already be the sanitised OR query of 3.4.4 (only quoted [a-z0-9] tokens);
- * it is bound as a parameter. `pathPrefix` restricts to one module without LIKE escaping. Lower bm25 is better.
+ * it is bound as a parameter. `module` restricts to the chunks of one files.module (a pack's summary, Week 5 P5; a module is
+ * moduleOf's name, never a path prefix). The files join is 1:1, so without a module the rows and their order are unchanged.
+ * Lower bm25 is better.
  */
-export function ftsSearch(db: Database, snapshotId: number, match: string, limit = 20, pathPrefix = ''): number[] {
-  return (db.prepare(`SELECT c.id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
-                      WHERE chunks_fts MATCH ? AND c.repo_id = ? AND substr(c.path, 1, length(?)) = ?
+export function ftsSearch(db: Database, snapshotId: number, match: string, limit = 20, module?: string): number[] {
+  return (db.prepare(`SELECT c.id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN files f ON f.id = c.file_id
+                      WHERE chunks_fts MATCH ? AND c.repo_id = ? AND (? IS NULL OR f.module = ?)
                       ORDER BY bm25(chunks_fts), c.path, c.start_line LIMIT ?`)
-    .all(match, snapshotId, pathPrefix, pathPrefix, limit) as { id: number }[]).map((r) => r.id);
+    .all(match, snapshotId, module ?? null, module ?? null, limit) as { id: number }[]).map((r) => r.id);
+}
+
+/** The IDs of one module's chunks in a snapshot (search's vector list for a pack summary, Week 5 P5). */
+export function moduleChunkIds(db: Database, snapshotId: number, module: string): Set<number> {
+  return new Set((db.prepare('SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.repo_id = ? AND f.module = ?')
+    .all(snapshotId, module) as { id: number }[]).map((r) => r.id));
 }
 
 export interface StoredChunk {
@@ -969,4 +981,181 @@ export function noticeAcceptedAt(db: Database): number | null {
 /** Records an acceptance on every snapshot without one (the extension's notice; the CLI keeps no memory, SEC-16c). */
 export function acceptNotice(db: Database, at = Date.now()): void {
   db.prepare('UPDATE repos SET cloud_notice_at = ? WHERE cloud_notice_at IS NULL').run(at);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Handover packs and open questions (CHA-38 to CHA-40; 04 section 3.12). Week 5 design G4: no DDL change (the W0 tables), and
+// both are scoped per database file, not per snapshot (P2): one file holds one repository (upsertSnapshot), so versions are
+// numbered, one version is reviewed and questions are de-duplicated per module across every snapshot, enforced here in code. A
+// row's repo_id names the snapshot that generated it (a pack) or first raised it (a question). Pack writes take no <db>.lock (P15).
+
+/** The pack folder beside a database file (04 section 3.13.2): `<name>.packs`, the folder purgePlan lists. */
+export function packsDir(dbFile: string): string {
+  return dbFile.replace(/\.sqlite$/, '.packs');
+}
+
+export type PackStatus = 'draft' | 'reviewed' | 'superseded';
+/** A packs row with its snapshot's SHA. */
+export interface PackRow {
+  id: number; repo_id: number; module: string; version: number; status: PackStatus; qa_id: number | null; markdown: string;
+  reviewed_markdown: string | null; reviewer_role: string | null; reviewed_at: number | null; claims: string; freshness: string | null;
+  stale: 0 | 1; created_at: number; sha: string;
+}
+const PACK_SELECT = 'SELECT p.*, r.sha FROM packs p JOIN repos r ON r.id = p.repo_id';
+
+export function getPack(db: Database, id: number): PackRow {
+  const row = db.prepare(`${PACK_SELECT} WHERE p.id = ?`).get(id) as PackRow | undefined;
+  if (!row) throw new ChaError('not_found', 'unknown_pack', `No handover pack with ID ${id}.`);
+  return row;
+}
+
+/** Every pack of the file (every snapshot), or those with one status, by ID. */
+export function listPacks(db: Database, status?: PackStatus): PackRow[] {
+  return db.prepare(`${PACK_SELECT} WHERE (? IS NULL OR p.status = ?) ORDER BY p.id`).all(status ?? null, status ?? null) as unknown as PackRow[];
+}
+
+/** P2: the module's next version over the whole file, so pack file names never collide across snapshots. */
+export function nextPackVersion(db: Database, module: string): number {
+  return (db.prepare('SELECT coalesce(max(version), 0) + 1 AS v FROM packs WHERE module = ?').get(module) as { v: number }).v;
+}
+
+/** One new draft (FR-27); `claims` is stored as JSON. Returns its ID. */
+export function insertPack(db: Database, p: { repo_id: number; module: string; version: number; qa_id: number | null; markdown: string;
+  claims: object[]; created_at: number }): number {
+  return Number(db.prepare('INSERT INTO packs (repo_id, module, version, qa_id, markdown, claims, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(p.repo_id, p.module, p.version, p.qa_id, p.markdown, JSON.stringify(p.claims), p.created_at).lastInsertRowid);
+}
+
+/**
+ * FR-30, in one transaction: every older draft or reviewed version of the pack's module, in any snapshot, becomes superseded
+ * (first, so the per-snapshot index never sees two reviewed rows; newer drafts stay drafts), then the pack becomes reviewed. The
+ * caller has checked, in its transaction, that the pack is a draft. Returns the superseded IDs in order.
+ */
+export function reviewPack(db: Database, p: Pick<PackRow, 'id' | 'module' | 'version'>, reviewed: string, role: string, at: number): number[] {
+  return tx(db, () => {
+    const superseded = (db.prepare(`UPDATE packs SET status = 'superseded' WHERE module = ? AND version < ? AND status IN ('draft', 'reviewed')
+                                    RETURNING id`).all(p.module, p.version) as { id: number }[]).map((r) => r.id).sort((a, b) => a - b);
+    db.prepare("UPDATE packs SET status = 'reviewed', reviewed_markdown = ?, reviewer_role = ?, reviewed_at = ? WHERE id = ?").run(reviewed, role, at, p.id);
+    return superseded;
+  });
+}
+
+export type QuestionStatus = 'open' | 'answered' | 'escalated' | 'dropped';
+export type RiskKind = 'inactive_island' | 'no_clear_author' | 'island' | 'hotspot';
+export interface NewQuestion {
+  repo_id: number; module: string; source: 'refusal' | 'risk'; source_key: string; risk_kind: RiskKind | null; priority: number;
+  question: string; file_paths: string[];
+}
+/** An open_questions row; file_paths stays JSON text. */
+export interface QuestionRow extends Omit<NewQuestion, 'file_paths'> {
+  id: number; file_paths: string; status: QuestionStatus; answer_text: string | null; answerer_role: string | null;
+  status_changed_at: number | null; created_at: number;
+}
+
+/**
+ * FR-28: inserts each question whose module has none with that source and key yet (P2, P3), never touching an existing row's
+ * status, answer, role or time (no reset). Returns how many were created.
+ * ponytail: the (module, source, source_key) lookup has no index of its own (the unique index leads with repo_id): a scan over a
+ * few hundred rows; add an index (a schema change) if a store holds thousands.
+ */
+export function insertQuestions(db: Database, rows: NewQuestion[], now: number): number {
+  const insert = db.prepare(`INSERT INTO open_questions (repo_id, module, source, source_key, risk_kind, priority, question, file_paths, created_at)
+                             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+                             WHERE NOT EXISTS (SELECT 1 FROM open_questions WHERE module = ? AND source = ? AND source_key = ?)`);
+  return tx(db, () => rows.reduce((n, q) => n + Number(insert.run(q.repo_id, q.module, q.source, q.source_key, q.risk_kind, q.priority,
+    q.question, JSON.stringify(q.file_paths), now, q.module, q.source, q.source_key).changes), 0));
+}
+
+/**
+ * The file's questions, or one module's: by module name, priority, then path for risk questions, then creation order (04 section
+ * 3.12.3). ponytail: no hotspot-rank tie-break (the rank is not stored); sort by the report's rank at render time once CHA-37 sets one.
+ */
+export function listQuestions(db: Database, module?: string): QuestionRow[] {
+  return db.prepare(`SELECT * FROM open_questions WHERE (? IS NULL OR module = ?)
+                     ORDER BY module, priority, CASE WHEN source = 'risk' THEN source_key END, id`)
+    .all(module ?? null, module ?? null) as unknown as QuestionRow[];
+}
+
+export interface QuestionCounts { module: string; open: number; answered: number; escalated: number; dropped: number }
+/** FR-29: counts by status per module that has questions, by module name. No completion or sign-off figure (TC-58). */
+export function questionCounts(db: Database, module?: string): QuestionCounts[] {
+  return db.prepare(`SELECT module, count(CASE WHEN status = 'open' THEN 1 END) AS open, count(CASE WHEN status = 'answered' THEN 1 END) AS answered,
+                            count(CASE WHEN status = 'escalated' THEN 1 END) AS escalated, count(CASE WHEN status = 'dropped' THEN 1 END) AS dropped
+                     FROM open_questions WHERE (? IS NULL OR module = ?) GROUP BY module ORDER BY module`)
+    .all(module ?? null, module ?? null) as unknown as QuestionCounts[];
+}
+
+export function getQuestion(db: Database, id: number): QuestionRow | undefined {
+  return db.prepare('SELECT * FROM open_questions WHERE id = ?').get(id) as QuestionRow | undefined;
+}
+
+/** FR-29: one guarded update (04 section 3.12.4); its change count, 0 when the row is no longer in status `from`. */
+export function updateQuestionStatus(db: Database, id: number, from: QuestionStatus, to: QuestionStatus, text: string, role: string, at: number): number {
+  return Number(db.prepare('UPDATE open_questions SET status = ?, answer_text = ?, answerer_role = ?, status_changed_at = ? WHERE id = ? AND status = ?')
+    .run(to, text, role, at, id, from).changes);
+}
+
+/** SEC-06: a module name the file knows: a kept file of any snapshot is in it, or a question is. */
+export function moduleKnown(db: Database, module: string): boolean {
+  return db.prepare('SELECT 1 FROM files WHERE module = ? AND skip_reason IS NULL UNION ALL SELECT 1 FROM open_questions WHERE module = ? LIMIT 1')
+    .get(module, module) !== undefined;
+}
+
+/** P4: refused cha answers outside evaluation runs, in every snapshot, oldest first, with their snapshot's SHA (JSON stays text). */
+export function chaRefusals(db: Database): { id: number; sha: string; question: string; output: string }[] {
+  return db.prepare(`SELECT q.id, r.sha, q.question, q.output FROM qa_log q JOIN repos r ON r.id = q.repo_id
+                     WHERE q.mode = 'cha' AND q.eval_run IS NULL AND q.refused = 1 AND q.output IS NOT NULL ORDER BY q.id`)
+    .all() as { id: number; sha: string; question: string; output: string }[];
+}
+
+/** One qa_log row's validation entries (answer.ts: `{claim, ok, citations}` each). */
+export function qaValidation(db: Database, id: number): { ok?: unknown }[] {
+  return JSON.parse((db.prepare('SELECT validation FROM qa_log WHERE id = ?').get(id) as { validation: string }).validation) as { ok?: unknown }[];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// FR-31 freshness recheck (CHA-41; 04 section 3.11.4): the rows validator.recheck reads and the two columns it writes.
+
+/** What a recheck reads per snapshot. `claims` is qa_log.validation or packs.claims, as JSON text; module/version/status are a pack's. */
+export interface FreshnessRow {
+  kind: 'answer' | 'pack'; id: number; created_at: number; claims: string; freshness: string | null; stale: 0 | 1;
+  module: string | null; version: number | null; status: string | null;
+}
+
+/**
+ * The snapshot's answered cha rows (refused = 0, output not NULL: refusals cite nothing, error rows store no output) and its
+ * packs that are not superseded, each by id. mode and condition cha only: a pack's summary row (mode pack) is rechecked through
+ * packs.claims, never twice, and an ablation's output need not match its validation. Evaluation rows of the cha run are
+ * included (05 section 4.5 (a)).
+ */
+export function freshnessRows(db: Database, snapshotId: number): FreshnessRow[] {
+  return [
+    ...db.prepare(`SELECT 'answer' AS kind, id, created_at, validation AS claims, freshness, stale, NULL AS module, NULL AS version,
+                          NULL AS status FROM qa_log
+                   WHERE repo_id = ? AND mode = 'cha' AND condition = 'cha' AND refused = 0 AND output IS NOT NULL ORDER BY id`).all(snapshotId),
+    ...db.prepare(`SELECT 'pack' AS kind, id, created_at, claims, freshness, stale, module, version, status FROM packs
+                   WHERE repo_id = ? AND status <> 'superseded' ORDER BY id`).all(snapshotId),
+  ] as unknown as FreshnessRow[];
+}
+
+/**
+ * One transaction: freshness (JSON, or NULL for "as verified at the snapshot SHA") and stale per row. Only these two columns
+ * change (FR-30: a reviewed pack keeps its text). Guarded by created_at, so a row purged and re-created under the same id while
+ * the recheck ran git is never written, and by the stored checked_at (review, PR #92): a row checked later than `started`, this
+ * recheck's start, was written by a recheck that started after it and is kept. The check is in the UPDATE, so it holds across
+ * processes; a checked_at that is not an integer in valid JSON, or is later than now, is not trusted and holds nothing off.
+ * ponytail: one transaction for all of a recheck's rows on a read-path connection (synchronous FULL; NFR-17's 200 ms is not
+ * gated for rechecks); batches of 500 with a yield, as replaceAuthorship does, if a large store stalls the extension host.
+ */
+export function setFreshness(db: Database, rows: { kind: 'answer' | 'pack'; id: number; created_at: number; freshness: string | null; stale: 0 | 1 }[],
+  started: number): void {
+  // Nested CASEs: json_type throws on malformed JSON, and only CASE is sure to skip it.
+  const at = "CASE WHEN json_valid(freshness) THEN CASE WHEN json_type(freshness, '$.checked_at') = 'integer' THEN json_extract(freshness, '$.checked_at') END END";
+  const guard = `id = ? AND created_at = ? AND coalesce((${at}) NOT BETWEEN ? AND ?, 1)`;
+  const update = {
+    answer: db.prepare(`UPDATE qa_log SET freshness = ?, stale = ? WHERE ${guard}`),
+    pack: db.prepare(`UPDATE packs SET freshness = ?, stale = ? WHERE ${guard}`),
+  };
+  const now = Date.now();
+  tx(db, () => { for (const r of rows) update[r.kind].run(r.freshness, r.stale, r.id, r.created_at, started + 1, now); });
 }

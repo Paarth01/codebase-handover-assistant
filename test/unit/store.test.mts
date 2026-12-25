@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   acceptNotice, assertFtsInSync, Db, ftsSearch, getChunks, getSnapshot, indexedLineCount, insertChunks, insertFiles, insertQaLog,
-  latestReadySnapshot, loadVectors, noticeAcceptedAt, open, pendingChunks, replaceAuthorship, SCHEMA, setEmbeddings, setStats, setStatus, shownAnswer, tx,
+  latestReadySnapshot, loadVectors, moduleChunkIds, noticeAcceptedAt, open, pendingChunks, replaceAuthorship, SCHEMA, setEmbeddings, setStats, setStatus, shownAnswer, tx,
   upsertSnapshot,
   type AuthorshipRow, type ChunkRow, type Database, type FileRow, type NewSnapshot, type QaLogRow, type RepoRow,
 } from '../../src/core/store.js';
@@ -210,12 +210,15 @@ describe('files and chunks (FR-02, FR-06, 04 section 4.3)', () => {
     expect(() => assertFtsInSync(db, snap.id)).toThrow(/out of sync/);
   });
 
-  it('ranks with bm25 (lower is better) within one snapshot and an optional path prefix', () => {
+  it('ranks with bm25 (lower is better) within one snapshot and an optional module (files.module, Week 5 P5)', () => {
     const { snap, ids } = snapshotWithChunks();
     const [ownerHead, ownerTail, vet] = ids as [number, number, number];
     expect(ftsSearch(db, snap.id, '"owner"')).toEqual([ownerTail, ownerHead]);
     expect(ftsSearch(db, snap.id, '"user" OR "name"')).toEqual([vet]);
-    expect(ftsSearch(db, snap.id, '"owner" OR "user"', 20, 'src/vet/')).toEqual([vet]);
+    expect(ftsSearch(db, snap.id, '"owner" OR "user"', 20, 'vet')).toEqual([vet]);
+    expect(ftsSearch(db, snap.id, '"owner" OR "user"', 20, 'src/vet/')).toEqual([]); // a module name, never a path prefix
+    expect(moduleChunkIds(db, snap.id, 'owner')).toEqual(new Set([ownerHead, ownerTail]));
+    expect(moduleChunkIds(db, snap.id + 1, 'owner')).toEqual(new Set());
     expect(ftsSearch(db, snap.id, '"owner"', 1)).toEqual([ownerTail]);
     expect(ftsSearch(db, snap.id + 1, '"owner"')).toEqual([]);
   });

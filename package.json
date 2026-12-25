@@ -156,13 +156,18 @@
       },
       {
         "view": "cha.questions",
-        "contents": "Open questions appear here once handover packs exist (milestones M4 and M5)."
+        "contents": "Open questions appear here after a handover pack is generated.\n[Generate Handover Pack](command:cha.pack.generate)"
       }
     ],
     "commands": [
       {
         "command": "cha.index",
         "title": "Index Repository",
+        "category": "CHA"
+      },
+      {
+        "command": "cha.recheck",
+        "title": "Recheck Citations",
         "category": "CHA"
       },
       {
@@ -184,8 +189,54 @@
         "command": "cha.purge",
         "title": "Purge Index",
         "category": "CHA"
+      },
+      {
+        "command": "cha.pack.generate",
+        "title": "Generate Handover Pack",
+        "category": "CHA"
+      },
+      {
+        "command": "cha.pack.approve",
+        "title": "Approve Handover Pack",
+        "category": "CHA",
+        "icon": "$(pass)"
+      },
+      {
+        "command": "cha.pack.export",
+        "title": "Export Handover Pack",
+        "category": "CHA"
+      },
+      {
+        "command": "cha.question.answer",
+        "title": "Mark Answered",
+        "category": "CHA"
+      },
+      {
+        "command": "cha.question.escalate",
+        "title": "Escalate",
+        "category": "CHA"
+      },
+      {
+        "command": "cha.question.drop",
+        "title": "Drop",
+        "category": "CHA"
       }
-    ]
+    ],
+    "menus": {
+      "commandPalette": [
+        { "command": "cha.question.answer", "when": "false" },
+        { "command": "cha.question.escalate", "when": "false" },
+        { "command": "cha.question.drop", "when": "false" }
+      ],
+      "view/item/context": [
+        { "command": "cha.question.answer", "when": "view == cha.questions && viewItem =~ /^question\\.(open|escalated)$/" },
+        { "command": "cha.question.escalate", "when": "view == cha.questions && viewItem =~ /^question\\.open$/" },
+        { "command": "cha.question.drop", "when": "view == cha.questions && viewItem =~ /^question\\.(open|escalated)$/" }
+      ],
+      "editor/title": [
+        { "command": "cha.pack.approve", "when": "resourceExtname == .md && resourceDirname =~ /[0-9a-f]{16}\\.packs$/", "group": "navigation" }
+      ]
+    }
   },
   "scripts": {
     "build": "node esbuild.mjs",

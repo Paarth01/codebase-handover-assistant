@@ -14,7 +14,9 @@ export const SOURCE_LANGUAGES: ReadonlySet<string> = new Set(['java', 'python'])
 // Confidence thresholds (FR-16, FR-17; proposed, 04 section 8.6).
 const MIN_COMMITS = 100;
 const MIN_AUTHORS = 5;
-const INACTIVE_MS = 180 * 86_400_000; // main author's last commit more than 180 days before the snapshot commit (strict)
+/** A main author is inactive when their last commit is more than this many days before the snapshot commit (strict). */
+export const INACTIVE_DAYS = 180;
+const INACTIVE_MS = INACTIVE_DAYS * 86_400_000;
 const GENERATED_NAME = /^author-[0-9a-f]{8}$/; // gitmine.ts's stand-in for an empty name or one holding an e-mail
 const MAX_DAY = Date.UTC(9999, 11, 31); // later commit dates show as 9999-12-31, so last_active stays YYYY-MM-DD
 
@@ -311,22 +313,26 @@ function warningText(w: RiskWarning, esc: (s: string) => string = escapeMd): str
   }
 }
 
-/** The report as Markdown, for `cha risk` and later packs (04 section 3.12.2). Every name, path and module through escapeMd (SEC-05). */
-export function riskMarkdown(r: RiskReport): string {
+/**
+ * The report as Markdown, for `cha risk` and packs (04 section 3.12.2), its title at heading level `depth` (a pack's section is
+ * 2) and the tables one below. Every name, path and module through escapeMd (SEC-05).
+ */
+export function riskMarkdown(r: RiskReport, depth = 1): string {
   const tf = r.truck_factor;
   const people = tf.status === 'computed' ? tf.authors_to_consult.map(escapeMd).join(', ') || 'none' : 'not computed';
+  const h = '#'.repeat(depth);
   return [
-    '# Knowledge risk', '',
+    `${h} Knowledge risk`, '',
     `Snapshot ${r.snapshot_id} at ${r.sha}.${r.module === null ? '' : ` Module: ${escapeMd(r.module)}.`}`, '',
     `Truck factor (repository): ${tfText(tf)}${tf.status === 'inconclusive' ? ' (thin history)' : ''}. People to consult: ${people}.`, '',
     ...(r.warnings.length > 0 ? ['Warnings:', '', ...r.warnings.map((w) => `- ${warningText(w)}`), ''] : []),
     `Excluded identities (bots): ${r.excluded_identities.map(escapeMd).join(', ') || 'none'}`, '',
-    '## Modules', '',
+    `${h}# Modules`, '',
     row(['Module', 'Files', 'Knowledge islands', 'Inactive islands', 'No clear author', 'Truck factor']),
     row(Array<string>(6).fill('---')),
     ...r.modules.map((m) => row([escapeMd(m.module), m.files, share(m.knowledge_islands, m.islands_pct), m.inactive_islands,
       share(m.no_clear_author, m.no_clear_author_pct), tfText(m.truck_factor)])),
-    '', '## Files', '',
+    '', `${h}# Files`, '',
     row(['File', 'Module', 'DOA authors', 'Main author (contact)', 'Last active', 'Island', 'Main author inactive', 'Hotspot rank']),
     row(Array<string>(8).fill('---')),
     ...r.files.map((f) => row([escapeMd(f.path), escapeMd(f.module), f.doa_author_count ?? 'n/a (not source)',

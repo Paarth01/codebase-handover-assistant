@@ -10,9 +10,10 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { main } from '../../src/cli/cha.js';
+import { summaryQuestion, type QuestionCounts, type QuestionView } from '../../src/core/pack.js';
 import { claimOn, geminiFetch, quotable } from '../fake-gemini.js';
-import { buildLarge, UNCOMMITTED_EDIT } from '../fixtures/build.mjs';
-import { HEADS } from '../fixtures/heads.mjs';
+import { buildFresh, buildLarge, UNCOMMITTED_EDIT } from '../fixtures/build.mjs';
+import { FRESH, HEADS } from '../fixtures/heads.mjs';
 
 const OUT = resolve('.fixtures/ext');
 const CASSETTES = join(OUT, 'cassettes');
@@ -42,6 +43,8 @@ function generate(prompt: string): string {
     return answer([{ text: 'First.', citations: [cite(OWNER, 4, 6, 'public Owner findOwnerById(int id) {')] },
       claimOn(b!, 'Second.'), claimOn(a!, 'Third.', 'a quote that is not in the file')]);
   }
+  // CHA-89: the history owner pack's summary, one verified claim on the first excerpt shown (synthetic)
+  if (prompt.includes(summaryQuestion('owner'))) return answer([claimOn(quotable(prompt)[0]!, 'The owner module maps, validates and serves owners.')]);
   throw new Error('unscripted generation request');
 }
 
@@ -93,6 +96,46 @@ const purgeDb = join(OUT, 'cli-purge.sqlite');
 copyFileSync(join(OUT, 'cli-content.sqlite'), purgeDb);
 plantPurgeSiblings(purgeDb);
 const purged = { db: purgeDb, ...(await cha('purge', '--db', purgeDb, '--yes') as { removed: string[]; notice: string }) };
+// TC-118 and TC-124's recheck pair (CHA-41, CHA-88): .fixtures/fresh, the content fixture at P with branch `fresh` and no
+// uncommitted edit, for the `fresh` configuration (its index replays the content cassettes: same chunks, same prompts); and
+// the CLI's recheck of a copy of its content database at P+4, which the extension's CHA: Recheck Citations must equal.
+const fresh = { root: resolve('.fixtures', 'fresh'), head: buildFresh(), shas: FRESH };
+const recheckDb = join(OUT, 'cli-recheck.sqlite');
+copyFileSync(join(OUT, 'cli-content.sqlite'), recheckDb);
+const recheck = { db: recheckDb, ...(await cha('recheck', '--db', recheckDb, '--sha', FRESH[3]) as object) };
+// CHA-89, CHA-78 (TC-117, TC-115, TC-124's pack and question pairs): the CLI's chain on a copy of its history database (module
+// root src), which history/packs.test.ts and history/questions.test.ts repeat through the extension: the refusal Ask, Generate
+// owner, then on cli-pack.sqlite the reviewer's edit, Approve and Export, and on a copy taken before approval
+// (cli-questions.sqlite) the three status changes, each followed by `--questions`.
+const PACKS = {
+  module: 'owner', role: 'KT lead', editSuffix: ' (edited by the KT lead)',
+  transitions: [
+    { index: 0, set: 'answered', text: 'Owned by the platform team; ask them before changing it.', role: 'outgoing expert' },
+    { index: 1, set: 'escalated', text: 'Asked the outgoing lead; no answer yet.', role: 'KT lead' },
+    { index: 2, set: 'dropped', text: 'The class is removed in the next release.', role: 'KT lead' },
+  ],
+};
+const packDb = join(OUT, 'cli-pack.sqlite');
+copyFileSync(join(OUT, 'cli-history.sqlite'), packDb);
+const refusal = await cha('ask', QUESTIONS.refusal, '--db', packDb) as { refusal: { leads: string[] } | null };
+// TC-115's five questions include one refusal question, which needs a lead in owner (FR-28)
+if (!refusal.refusal?.leads.some((p) => p.startsWith('src/owner/'))) throw new Error('the history refusal has no lead in src/owner/');
+const generated = await cha('pack', '--module', PACKS.module, '--db', packDb) as { pack: { id: number }; file: string };
+const questionsDb = join(OUT, 'cli-questions.sqlite');
+copyFileSync(packDb, questionsDb);
+const editedMd = join(OUT, 'pack-edited.md');
+writeFileSync(editedMd, readFileSync(generated.file, 'utf8').replace(/^# Handover pack: .*$/m, (l) => l + PACKS.editSuffix));
+const approved = await cha('pack', '--approve', String(generated.pack.id), '--file', editedMd, '--role', PACKS.role, '--db', packDb);
+const exportedMd = join(OUT, 'pack-exported.md');
+await cha('pack', '--export', String(generated.pack.id), '--out', exportedMd, '--db', packDb);
+type Listed = { questions: QuestionView[]; counts: QuestionCounts[] };
+const questions = { before: await cha('pack', '--questions', '--db', questionsDb) as Listed, after: [] as Listed[] };
+const owner = questions.before.questions.filter((q) => q.module === PACKS.module);
+for (const t of PACKS.transitions) {
+  await cha('pack', '--question', String(owner[t.index]!.id), '--set', t.set, '--text', t.text, '--role', t.role, '--db', questionsDb);
+  questions.after.push(await cha('pack', '--questions', '--db', questionsDb) as Listed);
+}
+const packs = { ...PACKS, cli: { db: packDb, questionsDb, generated, approved, exported: readFileSync(exportedMd, 'utf8'), questions } };
 // TC-125 (CHA-83): the generated 5,000-file fixture, built here only (extension job, 06 section 3.1), and the CLI's
 // uninterrupted index of it, whose chunk counts the extension's cancelled-then-resumed run must reach. Dimension 8: 100
 // embedding cassettes of tiny synthetic vectors, keyed apart from the 768-dimension ones.
@@ -104,7 +147,7 @@ await chaWith({ CHA_EMBEDDING_DIMENSION: String(LARGE_DIMENSION) }, 'index', '--
 process.stdout.write(`recorded the large fixture's cassettes in ${Math.round((performance.now() - t0) / 1000)} s\n`);
 writeFileSync(join(OUT, 'expected.json'), `${JSON.stringify({
   settings: { generationModel: RECORD.CHA_GENERATION_MODEL, embeddingModel: RECORD.CHA_EMBEDDING_MODEL, embeddingDimension: Number(RECORD.CHA_EMBEDDING_DIMENSION) },
-  heads: HEADS, uncommittedEdit: UNCOMMITTED_EDIT, questions: QUESTIONS,
-  cli: { content: { ...content, purge: purged }, history, large },
+  heads: HEADS, uncommittedEdit: UNCOMMITTED_EDIT, questions: QUESTIONS, fresh, packs,
+  cli: { content: { ...content, purge: purged, recheck }, history, large },
 }, null, 2)}\n`);
 process.stdout.write(`recorded the extension-test cassettes into ${CASSETTES}\n`);

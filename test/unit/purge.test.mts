@@ -331,6 +331,18 @@ describe('<db>.lock: Index and Purge exclude each other across processes (04 sec
     expect(all().every((p) => existsSync(p))).toBe(true);
   });
 
+  it('P12: a transient handle on the pack folder (a just-closed pack tab, a watcher) is retried by Node; a persistent one stays purge_incomplete (below)', () => {
+    chaDatabase();
+    // Node retries EBUSY, EPERM and ENOTEMPTY inside rmSync only for a recursive delete with maxRetries; this handle is gone by the first retry.
+    vi.mocked(fs.rmSync).mockImplementationOnce((p, o) => {
+      if (!o?.recursive || !o.maxRetries) throw Object.assign(new Error('EBUSY: resource busy'), { code: 'EBUSY' });
+      realFs.rmSync(p, o);
+    });
+    expect(purge(db)).toEqual([packs, ...siblings(), db]);
+    expect(all().filter((p) => existsSync(p))).toEqual([]);
+    expect(vi.mocked(fs.rmSync).mock.calls[0]).toEqual([packs, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }]);
+  });
+
   it('purge holds the lock (this process id) through deletion and removes it, also when a delete fails', () => {
     chaDatabase();
     let held: string | undefined;

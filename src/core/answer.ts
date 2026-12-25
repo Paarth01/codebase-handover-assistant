@@ -93,6 +93,8 @@ export interface AskOptions {
   signal?: AbortSignal;
   evalRun?: string; // CHA-28 links its rows (FR-34)
   repetition?: number; // CHA-28 --run (DD-13)
+  mode?: 'cha' | 'pack'; // qa_log.mode: a pack's summary is 'pack' (pack.ts), so it never counts or shows as an Ask answer
+  module?: string; // retrieval restricted to files.module (a pack summary, Week 5 P5); undefined: the whole snapshot
 }
 
 const PROMPT_RULES = (sha: string, nonce: string) => [
@@ -159,7 +161,7 @@ export function buildPrompt<T extends Excerpt>(sha: string, question: string, ch
   return { prompt, sent: chunks.slice(0, k), dropped: chunks.slice(k) };
 }
 
-type LogOptions = Pick<AskOptions, 'config' | 'policy' | 'signal' | 'evalRun' | 'repetition'>;
+type LogOptions = Pick<AskOptions, 'config' | 'policy' | 'signal' | 'evalRun' | 'repetition' | 'module'>;
 const since = (t: number) => Math.round(performance.now() - t);
 
 function newRow(snapshot: RepoRow, question: string, opts: LogOptions, mode: QaLogRow['mode']): QaLogRow {
@@ -194,7 +196,7 @@ async function retrieve(db: Database, snapshot: RepoRow, question: string, opts:
   const t = performance.now();
   let found: Awaited<ReturnType<typeof search>>;
   try {
-    found = await search(db, snapshot, question, opts.policy, opts.signal, (c) => addCounts(row.redactions, c));
+    found = await search(db, snapshot, question, opts.policy, opts.signal, (c) => addCounts(row.redactions, c), opts.module);
   } finally {
     row.latency_ms.retrieve = since(t);
   }
@@ -272,13 +274,14 @@ export async function retrieveOnly(db: Database, snapshot: RepoRow, question: st
 }
 
 /**
- * 04 section 3.10.1, mode `cha`: a verified answer or a refusal. An invalid question throws before any row (TC-70); after
+ * 04 section 3.10.1, mode `cha` (or `pack`, a pack summary on one module's files): a verified answer or a refusal. With neither
+ * option the prompt, retrieval and cassette keys are those of Week 4 (study-v1). An invalid question throws before any row (TC-70); after
  * that, exactly one qa_log row is written, also when it throws (the error code is recorded, then it is rethrown).
  */
 export async function ask(db: Database, snapshot: RepoRow, question: string, opts: AskOptions): Promise<AskResult> {
   checkQuestion(question);
   const t0 = performance.now();
-  const row = newRow(snapshot, question, opts, 'cha');
+  const row = newRow(snapshot, question, opts, opts.mode ?? 'cha');
   let result: Omit<AskResult, 'qa_id'>;
   try {
     result = await answer(db, snapshot, question, opts, row);

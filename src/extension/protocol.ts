@@ -6,6 +6,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { Ajv, type ValidateFunction } from 'ajv';
 import type { AskResult } from '../core/answer';
 import { safeRelPath } from '../core/config';
+import type { Freshness, StoredFreshness } from '../core/validator';
 
 /** Webview to extension. `snapshot` answers the extension's `requestSnapshot` and is handed to the test accessor only (W10). */
 export type ToExtension =
@@ -23,15 +24,19 @@ export type ToWebview =
   | { type: 'answer'; requestId: string; view: AnswerView }
   | { type: 'error'; requestId: string; message: string };
 
-/** What the Ask view shows of one answer. No `unanswered` field: unanswered aspects are logged, never shown (D15, K1). */
+/**
+ * What the Ask view shows of one answer. No `unanswered` field: unanswered aspects are logged, never shown (D15, K1).
+ * `freshness` and `recheck` come with an answer re-posted after a recheck (FR-31, FR-41; CHA-88 H2): no other message carries them.
+ */
 export interface AnswerView {
   qaId: number;
   sha: string;
   refused: boolean;
   notice: string;
-  claims: { text: string; citations: { ref: string; label: string; excerpt: string[]; verdict: string }[] }[];
+  claims: { text: string; citations: { ref: string; label: string; excerpt: string[]; verdict: string; freshness?: string }[] }[];
   unsupported: { text: string; reasons: string[] }[];
   refusal?: { message: string; leads: { ref: string; label: string }[] };
+  recheck?: string;
 }
 
 const id = { type: 'string', pattern: '^[A-Za-z0-9-]{1,64}$' };
@@ -68,19 +73,36 @@ export function validate(m: unknown): { ok: true; msg: ToExtension } | { ok: fal
   return { ok: false, type, reason };
 }
 
-/** FR-24/FR-25 as the view shows them: zero-based refs (`q<qaId>c<claim>k<citation>`, `q<qaId>l<lead>`) and every label. */
-export function toAnswerView(r: AskResult): AnswerView {
+/** FR-41, NFR-20: a citation's freshness after a recheck at `sha7` (FR-31), in words. */
+export function freshnessLabel(f: Freshness, sha7: string): string {
+  if (f.status === 'valid') return `valid at ${sha7}`;
+  if (f.status === 'moved') return `moved to ${f.new_start}-${f.new_end} at ${sha7}`;
+  return `stale: ${f.reason}${f.reason === 'file_moved' ? ` (now ${f.new_path})` : ''} at ${sha7}`;
+}
+
+/**
+ * FR-24/FR-25 as the view shows them: zero-based refs (`q<qaId>c<claim>k<citation>`, `q<qaId>l<lead>`) and every label. With
+ * the row's stored freshness (one that fits its claims: askView's rowFreshness), each citation gains its label and the view the
+ * recheck's summary (FR-41); without, the view is exactly as before.
+ */
+export function toAnswerView(r: AskResult, fresh?: StoredFreshness): AnswerView {
   const short = r.snapshot.sha.slice(0, 7);
+  const at = fresh?.checked_sha.slice(0, 7) ?? '';
+  const all = fresh?.claims.flatMap((c) => c.citations) ?? [];
   return {
     qaId: r.qa_id, sha: r.snapshot.sha, refused: r.refused, notice: r.notice,
     claims: r.claims.map((c, i) => ({
       text: c.text,
-      citations: c.citations.map((x, k) => ({
-        ref: `q${r.qa_id}c${i}k${k}`, label: `${x.path}:${x.start_line}-${x.end_line}`, excerpt: x.excerpt, verdict: `verified at ${short}`,
-      })),
+      citations: c.citations.map((x, k) => {
+        const f = fresh?.claims[i]?.citations[k];
+        return { ref: `q${r.qa_id}c${i}k${k}`, label: `${x.path}:${x.start_line}-${x.end_line}`, excerpt: x.excerpt, verdict: `verified at ${short}`,
+          ...(f && { freshness: freshnessLabel(f, at) }) };
+      }),
     })),
     unsupported: r.unsupported,
     ...(r.refusal && { refusal: { message: r.refusal.message, leads: r.refusal.leads.map((p, l) => ({ ref: `q${r.qa_id}l${l}`, label: p })) } }),
+    ...(fresh && { recheck: `Rechecked at commit ${at}: ${all.filter((x) => x.status === 'stale').length} of ${all.length} citations stale, `
+      + `${all.filter((x) => x.status === 'moved').length} moved.` }),
   };
 }
 
@@ -93,8 +115,8 @@ export function parseRef(ref: string): Ref | undefined {
   return m[4] === undefined ? { qaId: Number(m[1]), claim: Number(m[2]), citation: Number(m[3]) } : { qaId: Number(m[1]), lead: Number(m[4]) };
 }
 
-/** A citation: its path, lines and the quote verified at the SHA; a lead: its path only. */
-export interface Target { path: string; start?: number; end?: number; quoteNorm?: string }
+/** A citation: its path, lines and the quote verified at the SHA (`at`: the recheck that moved its lines); a lead: its path only. */
+export interface Target { path: string; start?: number; end?: number; quoteNorm?: string; at?: string }
 
 const list = (x: unknown): unknown[] => (Array.isArray(x) ? x : []);
 const fields = (x: unknown): Record<string, unknown> => (typeof x === 'object' && x !== null ? x as Record<string, unknown> : {});
@@ -103,9 +125,10 @@ const fields = (x: unknown): Record<string, unknown> => (typeof x === 'object' &
  * FR-42 (04 section 3.13.4 step 2): what a ref points at in one stored qa_log row, the only source of truth. The path and
  * lines are the shown output's; the quote is the c-th ok validation entry's (answer.ts drops failed claims from the
  * output in order and keeps each claim's deduplicated citations on both sides). Undefined, never a throw, for a ref the
- * row does not hold or a malformed row.
+ * row does not hold or a malformed row. A citation the row's recheck (`fresh`) found `moved` opens its new range (CHA-88);
+ * every other status keeps the stored one (a moved or deleted file is then missing from the work tree).
  */
-export function citationTarget(output: unknown, validation: unknown, r: Ref): Target | undefined {
+export function citationTarget(output: unknown, validation: unknown, r: Ref, fresh?: StoredFreshness): Target | undefined {
   if ('lead' in r) {
     const path = list(fields(fields(output).refusal).leads)[r.lead];
     return typeof path === 'string' ? { path } : undefined;
@@ -115,7 +138,9 @@ export function citationTarget(output: unknown, validation: unknown, r: Ref): Ta
     return undefined;
   }
   const { quoteNorm } = fields(list(fields(list(validation).filter((v) => fields(v).ok === true)[r.claim]).citations)[r.citation]);
-  return { path, start: start as number, end: end as number, ...(typeof quoteNorm === 'string' && { quoteNorm }) };
+  const f = fresh?.claims[r.claim]?.citations[r.citation];
+  return { path, ...(f?.status === 'moved' ? { start: f.new_start, end: f.new_end, at: fresh!.checked_sha } : { start: start as number, end: end as number }),
+    ...(typeof quoteNorm === 'string' && { quoteNorm }) };
 }
 
 /** b is strictly inside a (not a itself). */

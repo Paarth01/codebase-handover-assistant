@@ -60,6 +60,16 @@ function multi() {
 }
 
 /**
+ * FR-47, TC-118 (CHA-88): a clean copy of the content fixture at P with the freshness commits on branch `fresh` (the
+ * recorder's buildFresh), whose HEAD the freshness suite moves with `git reset --hard`. The built-in Git extension is off here
+ * only, so its background `git status` holds no .git/index.lock while a reset runs.
+ */
+function fresh() {
+  const c = run('fresh');
+  return { ...c, launchArgs: [...c.launchArgs, '--disable-extension=vscode.git'] };
+}
+
+/**
  * NFR-15, TC-108 on the packaged file (07 CHA-85, CHA-86): the VSIX installed with code --install-extension (test-cli
  * installExtensions) and run as an installed extension, in Production mode. The development path is an empty generated stub,
  * so the repository's own copy cannot shadow the installed one; no --profile-temp, whose new profile would not list it. No
@@ -87,7 +97,7 @@ function installed(vsix) {
   };
 }
 
-// history first (smoke, Knowledge Risk, settings), then content (Index, Ask, citations, cloud controls), then multi (DD-16);
-// with CHA_VSIX set, then the installed VSIX.
-export default defineConfig([run('history'), run('content'), multi(),
+// history first (smoke, Knowledge Risk, settings), then content (Index, Ask, citations, cloud controls), then fresh (the
+// freshness recheck and the HEAD hook), then multi (DD-16); with CHA_VSIX set, then the installed VSIX.
+export default defineConfig([run('history'), run('content'), fresh(), multi(),
   ...(process.env.CHA_VSIX ? [installed(process.env.CHA_VSIX)] : [])]);

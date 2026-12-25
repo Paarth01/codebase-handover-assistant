@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AskResult } from '../../src/core/answer.js';
-import { citationTarget, parseRef, toAnswerView, validate, workingTreePath } from '../../src/extension/protocol.js';
+import type { Freshness, StoredFreshness } from '../../src/core/validator.js';
+import { citationTarget, freshnessLabel, parseRef, toAnswerView, validate, workingTreePath } from '../../src/extension/protocol.js';
 
 const reason = (m: unknown) => {
   const v = validate(m);
@@ -56,6 +57,7 @@ describe('validate: closed schemas for every webview message (SEC-06, W6, W7)', 
 });
 
 const SHA = 'c0f8a085610f53b00d18154e2f88ba2d868a6dc3';
+const RECHECKED = 'aa58181bdca53fecef5e2307aa52793e96b981d3';
 const OWNER = 'src/main/java/org/fixture/owner/OwnerController.java';
 const NOTICE = 'Citations are verified to exist at this commit, not to support the claim.';
 const ANSWER: AskResult = {
@@ -96,6 +98,34 @@ describe('toAnswerView (FR-24, FR-25, FR-41; D15)', () => {
     expect(v.refusal).toEqual({ message: REFUSAL.refusal!.message, leads: REFUSAL.refusal!.leads.map((label, l) => ({ ref: `q8l${l}`, label })) });
     expect([v.refused, v.claims, v.unsupported]).toEqual([true, [], []]);
     expect(JSON.parse(JSON.stringify(v))).toEqual(v);
+  });
+
+  // CHA-88 (FR-41, FR-31, NFR-20; H2): the stored freshness of a recheck, in words, on a re-posted answer.
+  const fresh: StoredFreshness = { checked_sha: RECHECKED, checked_at: 1, claims: [
+    { status: 'moved', citations: [{ path: OWNER, start_line: 4, end_line: 6, status: 'moved', new_start: 9, new_end: 11 }] },
+    { status: 'stale', citations: [{ path: OWNER, start_line: 14, end_line: 14, status: 'stale', reason: 'span_changed', occurrences: 2 },
+      { path: 'README.md', start_line: 1, end_line: 2, status: 'valid' }] },
+  ] };
+
+  it('with a recheck: each citation gains its freshness in words and the view the recheck summary; nothing else changes', () => {
+    const v = toAnswerView(ANSWER, fresh);
+    expect(v.claims.flatMap((c) => c.citations.map((x) => x.freshness))).toEqual(['moved to 9-11 at aa58181', 'stale: span_changed at aa58181', 'valid at aa58181']);
+    expect(v.recheck).toBe('Rechecked at commit aa58181: 1 of 3 citations stale, 1 moved.');
+    const plainView = toAnswerView(ANSWER);
+    expect({ ...v, recheck: undefined, claims: v.claims.map((c) => ({ ...c, citations: c.citations.map((x) => ({ ...x, freshness: undefined })) })) })
+      .toEqual(plainView);
+    expect(Object.keys(plainView)).not.toContain('recheck'); // with no recheck the view is exactly as before (H2)
+    expect(plainView.claims.flatMap((c) => c.citations.map((x) => Object.keys(x)))).not.toContainEqual(expect.arrayContaining(['freshness']));
+  });
+
+  it.each<[Freshness, string]>([
+    [{ status: 'valid' }, 'valid at aa58181'],
+    [{ status: 'moved', new_start: 45, new_end: 83 }, 'moved to 45-83 at aa58181'],
+    [{ status: 'stale', reason: 'span_changed', occurrences: 0 }, 'stale: span_changed at aa58181'],
+    [{ status: 'stale', reason: 'file_moved', new_path: 'a/Tabbed.java' }, 'stale: file_moved (now a/Tabbed.java) at aa58181'],
+    [{ status: 'stale', reason: 'file_deleted' }, 'stale: file_deleted at aa58181'],
+  ])('freshnessLabel(%j) is %j (FR-41: in words, never colour alone)', (f, want) => {
+    expect(freshnessLabel(f, 'aa58181')).toBe(want);
   });
 });
 
@@ -143,6 +173,18 @@ describe('parseRef and citationTarget (FR-42, 04 section 3.13.4 step 2)', () => 
 
   it('keeps the shown citation without a quote when the validation entry is malformed (no drift check then)', () => {
     expect(citationTarget(output, 'nonsense', { qaId: 1, claim: 0, citation: 0 })).toEqual({ path: 'A.java', start: 1, end: 2 });
+  });
+
+  it('a moved citation (FR-42, CHA-88) opens its new range at the recheck commit; every other status keeps the stored range', () => {
+    const f: StoredFreshness = { checked_sha: RECHECKED, checked_at: 1, claims: [
+      { status: 'moved', citations: [{ path: 'A.java', start_line: 1, end_line: 2, status: 'moved', new_start: 6, new_end: 7 }] },
+      { status: 'stale', citations: [{ path: 'B.java', start_line: 3, end_line: 4, status: 'stale', reason: 'file_moved', new_path: 'B2.java' },
+        { path: 'C.java', start_line: 5, end_line: 6, status: 'valid' }] },
+    ] };
+    expect(citationTarget(output, validation, { qaId: 1, claim: 0, citation: 0 }, f)).toEqual({ path: 'A.java', start: 6, end: 7, quoteNorm: 'A', at: RECHECKED });
+    expect(citationTarget(output, validation, { qaId: 1, claim: 1, citation: 0 }, f)).toEqual({ path: 'B.java', start: 3, end: 4, quoteNorm: 'B' });
+    expect(citationTarget(output, validation, { qaId: 1, claim: 1, citation: 1 }, f)).toEqual({ path: 'C.java', start: 5, end: 6, quoteNorm: 'C' });
+    expect(citationTarget(refusal, [], { qaId: 1, lead: 4 }, f)).toEqual({ path: 'L4' });
   });
 });
 

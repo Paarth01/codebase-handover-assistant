@@ -2,8 +2,8 @@
 // Cassettes are recorded in-process against the harness fetch stub: SYNTHETIC vectors and SCRIPTED answers (one claim
 // quoting the top excerpt; not_found for the unanswerable questions), never real Gemini output. Then `node dist/cli.js`
 // runs as child processes in replay, with no key and only PATH and the CHA_* settings in their environment: help, index,
-// ask (an answer, a refusal and two injection questions), risk, eval on the committed fixture set (always with --out),
-// purge. Needs `npm run build` first, so it runs only with CHA_BUNDLE_SMOKE=1 (the ci.yml eval job). The scripted answers
+// ask (an answer, a refusal and two injection questions), risk, eval on the committed fixture set (always with --out), pack
+// (generate, approve, export, a question's status: TC-73b), purge. Needs `npm run build` first, so it runs only with CHA_BUNDLE_SMOKE=1 (the ci.yml eval job). The scripted answers
 // make the refusal gate tautological until real fixture cassettes are recorded with the key.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadQuestions } from '../../eval/run_eval.js';
 import type { AskResult } from '../../src/core/answer.js';
 import { PLANTED_PATH } from '../fixtures/build.mjs';
-import { HEADS } from '../fixtures/heads.mjs';
+import { FRESH, HEADS } from '../fixtures/heads.mjs';
 import { cha, claimOn, CONTENT, fakeKey, quotable, stubGemini } from './harness.mjs';
 
 const FIXTURE_SET = resolve('eval/questions/fixture_v1.jsonl');
@@ -66,7 +66,8 @@ describe.runIf(process.env.CHA_BUNDLE_SMOKE === '1')('the CLI bundle in replay (
     const record = { ...SETTINGS, CHA_LLM_MODE: 'record', CHA_CASSETTE_DIR: cassettes, GEMINI_API_KEY: fakeKey() };
     const recDb = join(dir, 'record.sqlite');
     for (const argv of [index(recDb), ['ask', answer, '--db', recDb, '--json'], ['ask', unanswerable[0]!, '--db', recDb, '--json'],
-      ...Object.values(INJECTED).map(([q]) => ['ask', q, '--db', recDb, '--json']), evalArgs(recDb, join(dir, 'record.json'))]) {
+      ...Object.values(INJECTED).map(([q]) => ['ask', q, '--db', recDb, '--json']), evalArgs(recDb, join(dir, 'record.json')),
+      ['pack', '--module', 'src', '--db', recDb, '--json']]) { // TC-73b: the pack summary's cassettes
       const r = await cha(argv, record);
       if (r.code !== 0) throw new Error(`recording ${argv[0]!} failed: ${r.err}`);
     }
@@ -113,8 +114,37 @@ describe.runIf(process.env.CHA_BUNDLE_SMOKE === '1')('the CLI bundle in replay (
     expect(notes).toMatchObject({ refused: true, claims: [], refusal: { reason: 'no_valid_claims' } });
   });
 
+  it('TC-73b (pack steps, FR-27 to FR-30): generate, approve, export and a question\'s status change exit 0 from replay', () => {
+    const generated = bundle(['pack', '--module', 'src', '--db', db, '--json']);
+    expect(generated.code, generated.err).toBe(0);
+    const { pack, file } = JSON.parse(generated.out) as { pack: { id: number; status: string }; file: string };
+    expect([pack.status, existsSync(file)]).toEqual(['draft', true]);
+    const approved = bundle(['pack', '--approve', String(pack.id), '--file', file, '--role', 'KT lead', '--db', db, '--json']);
+    expect(approved.code, approved.err).toBe(0);
+    expect(JSON.parse(approved.out)).toMatchObject({ pack: { status: 'reviewed', reviewer_role: 'KT lead' } });
+    const out = join(dir, 'exported.md');
+    const exported = bundle(['pack', '--export', String(pack.id), '--out', out, '--db', db, '--json']);
+    expect([exported.code, existsSync(out)], exported.err).toEqual([0, true]);
+    const listed = bundle(['pack', '--questions', '--module', 'src', '--db', db, '--json']);
+    const [question] = (JSON.parse(listed.out) as { questions: { id: number }[] }).questions;
+    expect(question, listed.err).toBeDefined();
+    const set = bundle(['pack', '--question', String(question!.id), '--set', 'answered', '--text', 'Ask the platform team.', '--role', 'KT lead',
+      '--db', db, '--json']);
+    expect(set.code, set.err).toBe(0);
+    expect(JSON.parse(set.out)).toMatchObject({ question: { status: 'answered' } });
+  });
+
+  it('TC-73b (recheck step, FR-31): cha recheck at the fixture\'s P+6 rechecks the stored answers, with no model call or cassette', () => {
+    const r = bundle(['recheck', '--db', db, '--sha', FRESH[5], '--json']);
+    expect(r.code, r.err).toBe(0);
+    expect((JSON.parse(r.out) as { counts: { citations: number } }).counts.citations).toBeGreaterThan(0);
+  });
+
   it('cha purge --yes deletes the database and prints the provider-copies notice', () => {
+    const packs = db.replace(/\.sqlite$/, '.packs');
+    expect(existsSync(packs)).toBe(true); // TC-73b's pack
     const r = bundle(['purge', '--db', db, '--yes']);
+    expect(existsSync(packs)).toBe(false);
     expect(r.code, r.err).toBe(0);
     expect(r.out).toContain(`removed ${db}`);
     expect(r.out).toContain('outside CHA\'s control');
