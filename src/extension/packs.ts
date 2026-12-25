@@ -2,9 +2,9 @@
 // Export Handover Pack, each the same core call as `cha pack` (FR-50). The extension never builds pack Markdown: core writes the
 // draft into <globalStorageUri>/<repoKey>.packs/ (never the working tree), and core's approve returns the reviewed text, which
 // is written back only to the draft's own file. Registration starts no process and opens no database (NFR-16).
-import { writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import * as vscode from 'vscode';
 import type { Database } from '../core/store';
 import { acceptEgress, cloudBlocked, currentRepo, log, modelMode, readSettings, recheckDue, report, startModel } from './host';
@@ -43,6 +43,22 @@ const inside = (p: string, dir: string) => {
   const r = relative(dir, p);
   return r === '' || (r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r));
 };
+/** `p` through every link: its real path, or for a path that does not exist (a new file) its nearest existing ancestor's. */
+function realPath(p: string): string {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    const up = dirname(p);
+    return up === p ? p : join(realPath(up), basename(p));
+  }
+}
+/**
+ * SEC-11 (D3): whether an export to `p` lands in CHA's storage folder through any link, a link that is itself the destination
+ * included; a dangling link, whose target realpath cannot show, counts as inside.
+ * ponytail: checked right before each write, not atomically with it (a link swapped in between is not seen).
+ */
+const intoStorage = (p: string, storage: string): boolean =>
+  (lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() === true && !existsSync(p)) || inside(realPath(p), realPath(storage));
 const day = (ms: number | null) => new Date(ms ?? 0).toISOString().slice(0, 10);
 type Store = typeof import('../core/store');
 /** Opens the database, runs fn and closes it: no handle outlives a prompt here (E6). */
@@ -100,7 +116,7 @@ async function generatePack(refresh: () => void): Promise<{ id: number; version:
     if (notice) store.acceptNotice(db);
     await git.resolveCommit(snapshot.repo_root, snapshot.sha); // D18: the validator reads cited lines at the SHA
     alive();
-    release = await startModel(cfg); // R1, last: refused while this window indexes with other embedding settings
+    release = await startModel(cfg, controller.signal); // R1, last: refused while an index or an Ask runs with other settings
     alive();
     const policy = gateNow(accepted); // after the last await: from here on stopCloudRuns aborts the run instead
     const r = await vscode.window.withProgress(
@@ -186,8 +202,9 @@ async function approvePack(storage: string, uri?: vscode.Uri): Promise<number | 
 /**
  * CHA: Export Handover Pack (FR-46, SEC-11; D2, D3): a reviewed version of the current repository, picked (drafts are never
  * listed), its text from core's exportReviewed (the same call as `cha pack --export`), written where the user saves it,
- * outside CHA's storage folder (a stray file there makes Purge refuse the folder), never over a file without CHA's own
- * confirmation. Returns the written path (tests).
+ * outside CHA's storage folder through any link (a stray file there makes Purge refuse the folder), never over a file without
+ * CHA's own confirmation. The text and the destination are checked again right before each write, after the dialog and after
+ * Replace: a version superseded meanwhile (another window, the CLI) is refused (SEC-11). Returns the written path (tests).
  * ponytail: a native save dialog asks about replacing too, so a replace is confirmed twice (manual check, 04 section 8.8).
  */
 async function exportPack(storage: string): Promise<string | undefined> {
@@ -202,21 +219,25 @@ async function exportPack(storage: string): Promise<string | undefined> {
     label: pickText(`${p.module} v${p.version}`), description: pickText(`reviewed by ${p.reviewer_role ?? ''} on ${day(p.reviewed_at)}`), id: p.id,
   })), { title: 'CHA: Export Handover Pack', placeHolder: 'Reviewed version to export', ignoreFocusOut: true });
   if (!pick) return undefined;
-  const { pack: row, markdown } = inDb(store, repo.dbFile, (db) => pack.exportReviewed(db, pick.id)); // refuses one superseded meanwhile
+  const reviewedText = () => inDb(store, repo.dbFile, (db) => pack.exportReviewed(db, pick.id)); // refuses one superseded meanwhile
+  const { pack: row } = reviewedText();
   const dest = await vscode.window.showSaveDialog({
     title: 'CHA: Export Handover Pack', saveLabel: 'Export', filters: { Markdown: ['md'] },
     defaultUri: vscode.Uri.file(join(homedir(), pack.packFileName(row.module, row.version))),
   });
   if (!dest) return undefined;
-  if (dest.scheme !== 'file' || inside(dest.fsPath, storage)) throw new ChaError('invalid', 'bad_destination', "Export to a file outside CHA's storage folder.");
   const p = dest.fsPath;
+  const write = (flag: 'w' | 'wx') => { // after every prompt: the destination and the version again
+    if (dest.scheme !== 'file' || intoStorage(p, storage)) throw new ChaError('invalid', 'bad_destination', "Export to a file outside CHA's storage folder.");
+    writeFileSync(p, reviewedText().markdown, { flag });
+  };
   try {
-    writeFileSync(p, markdown, { flag: 'wx' }); // never overwrites (07:619)
+    write('wx'); // never overwrites (07:619)
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
     const replace = await vscode.window.showWarningMessage(`Replace ${plain(basename(p))}?`, { modal: true, detail: plain(p) }, 'Replace');
     if (replace !== 'Replace') return undefined;
-    writeFileSync(p, markdown);
+    write('w');
   }
   log(`event=pack action=export pack=${row.id}`);
   void vscode.window.showInformationMessage(`CHA: exported ${plain(pick.label)} to ${plain(p)}.`); // a module name is repository text (SEC-15)

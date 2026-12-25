@@ -39,9 +39,13 @@ const PURGED = 'cha.purgedNotice'; // set while a purge's notice waits for the v
 const PURGED_NOTICE: ToWebview = { type: 'error', requestId: 'purged',
   message: 'The index this answer came from was purged, so its citations no longer open. Index the repository again to ask.' };
 let memento: vscode.Memento | undefined;
-// The newest answer and the database it replaced: a cancel of it that arrives after it (the view then drops it and keeps
-// the answer before) puts that database back.
+// The newest answer or error and the binding it replaced: a cancel of it that arrives after it (the view then drops it and
+// keeps the answer before) puts that binding back.
 let answered: { requestId: string; db: string | undefined; qa: number | undefined; at: number | undefined } | undefined;
+/** Keeps the binding shown now with request `requestId`'s result, about to replace it (`answered`). */
+const keep = (requestId: string): void => {
+  answered = { requestId, db: memento?.get<string>(ANSWER_DB), qa: memento?.get<number>(ANSWER_QA), at: memento?.get<number>(ANSWER_AT) };
+};
 let inflight: { requestId: string; controller: AbortController } | undefined;
 let openDbs = 0; // Asks holding their database open, from store.open to their finally (past a result or a cancel)
 const readyWaiters: (() => void)[] = [];
@@ -113,6 +117,12 @@ async function show(m: ToWebview): Promise<void> {
   latest = m;
   if (m.type === 'error') void memento?.update(ANSWER_QA, undefined);
   await post(m);
+}
+
+/** An Ask's error. A cancel of it that arrives after it (the view dropped it) binds the answer before again, as for an answer. */
+function fail(requestId: string, message: string): Promise<void> {
+  keep(requestId);
+  return show({ type: 'error', requestId, message });
 }
 
 /** Every message, from the webview or the test accessor (W9). Returns the reject reason, if any. */
@@ -201,7 +211,7 @@ export function abortAsk(notice?: string): boolean {
   const { requestId, controller } = inflight;
   controller.abort();
   inflight = undefined;
-  if (notice) void show({ type: 'error', requestId, message: notice });
+  if (notice) void fail(requestId, notice);
   return true;
 }
 
@@ -240,14 +250,14 @@ async function ask(requestId: string, question: string): Promise<void> {
     redact.gate(policy); // before the qa_log row (D17): a declined notice writes none
     if (notice) store.acceptNotice(db); // remembered for this repository's database (SEC-16c)
     await git.resolveCommit(snapshot.repo_root, snapshot.sha); // D18: the validator reads the cited lines at the SHA
-    release = await startModel(cfg); // last (A3): a refused Ask never changes llm.ts, which a running index reads (R1)
+    release = await startModel(cfg, controller.signal); // last (A3): a refused Ask never changes llm.ts, which a running index reads (R1)
     const t0 = performance.now();
     const r = await answer.ask(db, snapshot, question, { config: cfg, policy, root: snapshot.repo_root, signal: controller.signal });
     log(`event=ask qa_id=${r.qa_id} refused=${r.refused} total_ms=${Math.round(performance.now() - t0)}`);
     recheckDue(r.snapshot.sha); // H6: HEAD has left the snapshot's commit, so the hook labels this answer too
     if (inflight?.requestId !== requestId) return;
     inflight = undefined;
-    answered = { requestId, db: memento?.get<string>(ANSWER_DB), qa: memento?.get<number>(ANSWER_QA), at: memento?.get<number>(ANSWER_AT) };
+    keep(requestId);
     void memento?.update(ANSWER_DB, repo.dbFile); // the values are set at once; no await before show() sets latest
     void memento?.update(ANSWER_QA, r.qa_id);
     void memento?.update(ANSWER_AT, snapshot.created_at);
@@ -256,7 +266,7 @@ async function ask(requestId: string, question: string): Promise<void> {
     const message = userMessage(e); // logs kind and code; empty for cancelled
     if (!message || inflight?.requestId !== requestId) return;
     inflight = undefined;
-    await show({ type: 'error', requestId, message });
+    await fail(requestId, message);
   } finally {
     release?.(); // R1: from here on an index may configure llm.ts with other settings
     if (db) {
@@ -288,10 +298,11 @@ function rowFreshness(v: { okClaims: typeof okClaims; storedFreshness: typeof st
 /**
  * CHA-88 (H2, FR-41): shows a stored answer, with its latest freshness, as the view's answer: an `answer` message, so `latest`
  * and the webview's saved state carry the labels across a hidden view and a reload. Binds it (cha.answerDb, cha.answerQa,
- * cha.answerAt). Nothing while an Ask is in flight, whose result comes next. With `at` (the bound answer's snapshot
- * created_at), a row of another snapshot means the file was purged and indexed again elsewhere: forgetDatabase's notice.
+ * cha.answerAt). Nothing while an Ask is in flight, whose result comes next. With `at` (the snapshot created_at the caller
+ * saw), a row of another snapshot, or none, means the file was purged and indexed again elsewhere: `gone`, by default
+ * forgetDatabase's notice.
  */
-export async function showStored(dbFile: string, qaId: number, at?: number): Promise<void> {
+export async function showStored(dbFile: string, qaId: number, at?: number, gone = () => forgetDatabase(dbFile)): Promise<void> {
   const [store, validator, { toAnswerView }] = await Promise.all([import('../core/store.js'), import('../core/validator.js'), import('./protocol.js')]);
   if (inflight) return;
   const db = store.open(dbFile, { create: false });
@@ -303,7 +314,7 @@ export async function showStored(dbFile: string, qaId: number, at?: number): Pro
   } finally {
     db.close();
   }
-  if (at !== undefined && created !== at) return forgetDatabase(dbFile);
+  if (at !== undefined && created !== at) return gone();
   const output = row && parse(row.output) as Omit<AskResult, 'qa_id'> | undefined;
   if (!row || !output) return;
   const view = toAnswerView({ ...output, qa_id: qaId }, rowFreshness(validator, row));

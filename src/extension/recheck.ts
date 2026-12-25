@@ -9,10 +9,22 @@ import { headTrigger, plain, staleItems } from './state';
 
 const POLL_MS = 5_000; // 04 section 3.13.8 (proposed)
 const DEBOUNCE_MS = 2_000; // FR-47 (proposed)
-let armed = false; // the newest snapshot is ready: set by every status refresh (extension.ts)
+let armed = false; // a ready snapshot exists and none is indexing: set by every status refresh (extension.ts)
 let paused = false; // TestApi only (H3)
 let ticking = false;
 let refresh = (): Promise<void> => Promise.resolve(); // the status bar's refresh, which posts the Ask view's state line too
+let queue: Promise<unknown> = Promise.resolve(); // this window's one recheck gate (serial)
+
+/**
+ * Runs fn after every recheck queued before it in this window, the command's and the hook's alike, so two never overlap and
+ * the later one, which reads HEAD inside fn, leaves the newer HEAD's state and labels.
+ * ponytail: per window; another window or `cha recheck` is not serialised with it (a lock around core's recheck is the upgrade).
+ */
+function serial<T>(fn: () => Promise<T>): Promise<T> {
+  const run = queue.then(fn);
+  queue = run.catch(() => undefined);
+  return run;
+}
 
 /**
  * Registered by activate(): the command and the poll's interval, nothing else.
@@ -25,12 +37,15 @@ export function registerRecheck(refreshStatus: () => Promise<void>): vscode.Disp
   return vscode.Disposable.from({ dispose: () => clearInterval(timer) }, vscode.commands.registerCommand('cha.recheck', recheckCitations));
 }
 
-/** Armed while the newest snapshot is ready, by every status refresh: no poll unindexed, failed, outside git or after Purge. */
+/**
+ * Armed by every status refresh while the file holds a ready snapshot, an older one under a newer failed index too: no poll
+ * unindexed, with no ready snapshot, while the newest row is indexing, outside git or after Purge.
+ */
 export const armHead = (on: boolean): void => {
   armed = on;
 };
 /** TestApi only (H3): freshSuite() pauses the HEAD hook, so no background git call races a suite; the freshness suite runs it. */
-export const headApi = { pause(on: boolean): void { paused = on; } };
+export const headApi = { pause(on: boolean): void { paused = on; }, armed: (): boolean => armed };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** HEAD's commit; undefined while it cannot be read (unborn, mid-operation), so the next tick tries again (UC-07 2a). */
@@ -52,9 +67,11 @@ async function tick(): Promise<void> {
     const head = await readHead(repo.root);
     if (!head || !headTrigger(recheckState(), repo.dbFile, head)) return;
     await sleep(DEBOUNCE_MS);
-    if ((await readHead(repo.root)) !== head || paused || !armed || indexingPct() !== undefined) return; // still moving: next tick
-    const trigger = headTrigger(recheckState(), repo.dbFile, head); // again: a manual recheck may have run meanwhile
-    if (trigger) await runRecheck(repo, head, trigger);
+    await serial(async () => { // after a manual recheck queued first, so HEAD and the trigger are read once it has run
+      if ((await readHead(repo.root)) !== head || paused || !armed || indexingPct() !== undefined) return; // still moving: next tick
+      const trigger = headTrigger(recheckState(), repo.dbFile, head); // again: a manual recheck may have run meanwhile
+      if (trigger) await runRecheck(repo, head, trigger);
+    });
   } catch (e) {
     userMessage(e); // one Output line (event=error), never a pop-up
   } finally {
@@ -65,8 +82,7 @@ async function tick(): Promise<void> {
 /**
  * FR-31 at `head` through core's one recheck (FR-50), then the state, the notification for a HEAD change seen in this window
  * with stale citations (H5; offered first, so it never trails the status bar), the status bar and the shown answer's labels.
- * A failure marks `head`, so the hook does not retry it every 5 s.
- * ponytail: a manual recheck and a tick may overlap; both compute the same result and the writes are idempotent.
+ * A failure marks `head`, so the hook does not retry it every 5 s. Both callers run it inside serial().
  */
 async function runRecheck(repo: { root: string; dbFile: string }, head: string, trigger: 'start' | 'head' | 'due' | 'manual'): Promise<RecheckResult> {
   const [{ ChaError }, { recheck }] = await Promise.all([import('../core/config.js'), import('../core/validator.js')]);
@@ -100,13 +116,12 @@ async function recheckCitations(): Promise<RecheckResult | undefined> {
   try {
     const repo = await currentRepo({ pick: true }); // several folders: which repository (as Index and Purge)
     const { resolveCommit } = await import('../core/git.js');
-    const head = await resolveCommit(repo.root, 'HEAD');
     // NFR-17: progress in the status bar. ponytail: no Cancel (one diff and a few blob reads); pass an AbortSignal into recheck
-    // when one measurably exceeds 2 s.
+    // when one measurably exceeds 2 s. HEAD is read inside the gate, once a recheck queued before this one has ended.
     const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'CHA: Rechecking citations' },
-      () => runRecheck(repo, head, 'manual'));
+      () => serial(async () => runRecheck(repo, await resolveCommit(repo.root, 'HEAD'), 'manual')));
     const { valid, moved, stale } = r.counts;
-    const at = head.slice(0, 7);
+    const at = r.checked_sha.slice(0, 7);
     if (r.answers.length + r.packs.length === 0) void vscode.window.showInformationMessage('CHA: nothing to recheck: no stored answers or packs.');
     else if (stale > 0) void offerStaleList(repo.dbFile, r, `CHA: rechecked at ${at}: ${stale} stale, ${moved} moved, ${valid} valid.`);
     else void vscode.window.showInformationMessage(`CHA: rechecked at ${at}: none stale (${moved} moved, ${valid} valid).`);
@@ -129,24 +144,36 @@ function claimText(output: string | undefined, claim: number): string | undefine
 
 /**
  * H5 (FR-47): the notification (counts and a short SHA only), whose button lists the stale claims; picking an answer's claim
- * shows that answer in the Ask view. ponytail: a pack's item opens nothing (CHA-89 owns the pack UI).
+ * shows that answer in the Ask view. The answers and each snapshot's created_at (its generation) are read before the
+ * notification waits, and showStored checks the generation again: a purge and a new index meanwhile restart the qa_log ids.
+ * An evaluation answer, which the Ask view never shows (shownAnswer), is listed but opens nothing.
+ * ponytail: a pack's item opens nothing (CHA-89 owns the pack UI); the generation is read just after core's recheck, not inside
+ * it (a created_at per snapshot in RecheckResult is the upgrade).
  */
 async function offerStaleList(dbFile: string, r: RecheckResult, message: string): Promise<void> {
   try {
-    const list = 'List Stale Claims';
-    if ((await vscode.window.showWarningMessage(plain(message), list)) !== list) return;
-    const store = await import('../core/store.js');
-    const outputs = new Map<number, string | undefined>();
+    const [store, { ChaError }] = await Promise.all([import('../core/store.js'), import('../core/config.js')]);
+    const outputs = new Map<number, string>();
+    const at = new Map<number, number>();
     const db = store.open(dbFile, { create: false });
     try {
-      for (const a of r.answers) if (a.stale) outputs.set(a.qa_id, store.shownAnswer(db, a.qa_id)?.output);
+      for (const id of r.snapshots) at.set(id, store.getSnapshot(db, id).created_at);
+      for (const a of r.answers) {
+        const output = a.stale ? store.shownAnswer(db, a.qa_id)?.output : undefined;
+        if (output !== undefined) outputs.set(a.qa_id, output);
+      }
     } finally {
       db.close();
     }
-    const pick = await vscode.window.showQuickPick(staleItems(r, (qa, j) => claimText(outputs.get(qa), j)),
+    const list = 'List Stale Claims';
+    if ((await vscode.window.showWarningMessage(plain(message), list)) !== list) return;
+    const pick = await vscode.window.showQuickPick(staleItems(r, (qa, j) => claimText(outputs.get(qa), j), (qa) => outputs.has(qa)),
       { title: `CHA: stale claims at ${r.checked_sha.slice(0, 7)}`, matchOnDescription: true });
     if (pick?.qaId === undefined) return;
-    await showStored(dbFile, pick.qaId);
+    const snapshot = r.answers.find((a) => a.qa_id === pick.qaId)!.snapshot;
+    await showStored(dbFile, pick.qaId, at.get(snapshot), () => {
+      throw new ChaError('conflict', 'index_changed', 'The index changed since this list was made (purged and indexed again): run CHA: Recheck Citations again.');
+    });
     await vscode.commands.executeCommand('cha.ask.focus');
   } catch (e) {
     report(e);

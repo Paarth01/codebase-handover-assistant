@@ -272,11 +272,16 @@ export interface RecheckResult {
  * and write phases, never across an await (E6). Every git read comes before the write, so a failure (an unknown commit, a
  * clone that lacks the snapshot commit, a git timeout) writes nothing. One diff per snapshot and one read per changed path,
  * only when a row needs them; a row already checked at `newSha` is reused, and only rows whose values change are written.
+ * `checked_at` is when the recheck started (`now`), and setFreshness never writes over a row a later-started recheck already
+ * wrote, so an older recheck that ends last (another process's included) cannot undo a newer one.
  * ponytail: a row checked at a commit is never recomputed there (deterministic for a pair of commits); add --force if the
- * redaction rules ever change without a re-index.
+ * redaction rules ever change without a re-index. The ordering rides on stored checked_at values: a newer recheck that leaves a
+ * row as it was (reused, or NULL at the snapshot SHA) leaves no later time on it, so an older one still running can write that
+ * row; a per-file recheck sequence or lock is the upgrade if that race shows up.
  */
 export async function recheck(dbFile: string, newSha: string, opts: { root?: string; now?: number } = {}): Promise<RecheckResult> {
   if (!isFullSha(newSha)) throw new ChaError('invalid', 'bad_sha', 'The commit must be a full lowercase hexadecimal SHA (40 or 64 digits) (FR-01).');
+  const started = opts.now ?? Date.now(); // checked_at: taken before the read, so setFreshness can order overlapping rechecks
   let snaps: RepoRow[];
   let rows: FreshnessRow[][];
   let db = open(dbFile, { create: false });
@@ -296,7 +301,6 @@ export async function recheck(dbFile: string, newSha: string, opts: { root?: str
   const root = opts.root ?? snaps[0]!.repo_root; // one repository per file (upsertSnapshot)
   if ((await resolveCommit(root, newSha)) !== newSha) throw new ChaError('invalid', 'sha_not_found', `${newSha} is not a commit in ${root}.`);
 
-  const now = opts.now ?? Date.now();
   const result: RecheckResult = { checked_sha: newSha, snapshots: snaps.map((s) => s.id), answers: [], packs: [], skipped: 0,
     counts: { citations: 0, valid: 0, moved: 0, stale: 0, span_changed: 0, file_moved: 0, file_deleted: 0 } };
   const writes: Parameters<typeof setFreshness>[1] = [];
@@ -326,7 +330,7 @@ export async function recheck(dbFile: string, newSha: string, opts: { root?: str
           out.push({ status: worst(citations.map((x) => x.status)), citations });
         }
       }
-      const freshness = atSnapshot ? null : kept ? row.freshness : JSON.stringify({ checked_sha: newSha, checked_at: now, claims: out } satisfies StoredFreshness);
+      const freshness = atSnapshot ? null : kept ? row.freshness : JSON.stringify({ checked_sha: newSha, checked_at: started, claims: out } satisfies StoredFreshness);
       const stale = out.some((c) => c.status === 'stale');
       if (freshness !== row.freshness || Number(stale) !== row.stale) writes.push({ kind: row.kind, id: row.id, created_at: row.created_at, freshness, stale: stale ? 1 : 0 });
       for (const x of out.flatMap((c) => c.citations)) {
@@ -341,7 +345,7 @@ export async function recheck(dbFile: string, newSha: string, opts: { root?: str
   if (writes.length > 0) {
     db = open(dbFile, { create: false }); // a purge meanwhile: not_indexed, nothing written; a re-created row: the created_at guard
     try {
-      setFreshness(db, writes);
+      setFreshness(db, writes, started);
     } finally {
       db.close();
     }

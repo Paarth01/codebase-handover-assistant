@@ -5,7 +5,7 @@
 import * as assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, relative } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -35,6 +35,7 @@ const closeEditors = () => vscode.commands.executeCommand('workbench.action.reve
 const NOT_DRAFT = 'Open a draft handover pack in the editor (CHA: Generate Handover Pack), then run CHA: Approve Handover Pack.';
 const NOT_REVIEWED = 'No reviewed handover pack to export: approve a draft first (CHA: Approve Handover Pack). Drafts are never exported (SEC-11).';
 const PACK_RUNNING = 'A handover pack or open-question command is running in this window: let it end, then purge.';
+const OUTSIDE = "Export to a file outside CHA's storage folder.";
 
 describe('Handover packs in the editor, replay (CHA-89; FR-46, FR-30, SEC-11, TC-117)', () => {
   const api = freshSuite();
@@ -195,6 +196,62 @@ describe('Handover packs in the editor, replay (CHA-89; FR-46, FR-30, SEC-11, TC
     assert.equal(gitStatus(), status0);
   });
 
+  it('P9b SEC-11: Export through a link into CHA storage is refused (a folder link to it, a file link into it); nothing is written there', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cha-export-'));
+    const folderLink = join(dir, 'to-storage');
+    symlinkSync(packsDir(dbFile), folderLink, 'junction'); // no privilege needed on Windows; a plain folder link elsewhere
+    let target = vscode.Uri.file(join(folderLink, 'export.md')); // a new file: its nearest existing ancestor is the link
+    const restore = stub('showSaveDialog', () => Promise.resolve(target));
+    try {
+      const refused = await withUi('owner v1', exportPack);
+      assert.deepEqual([refused.result, refused.shown.error], [undefined, [OUTSIDE]]);
+      assert.equal(existsSync(join(packsDir(dbFile), 'export.md')), false);
+      const fileLink = join(dir, 'linked.md'); // an existing destination that is itself a link to the draft file
+      try {
+        symlinkSync(v1.file, fileLink, 'file');
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EPERM') throw e;
+        console.log('P9b: no symlink privilege on this machine; the file-link case runs on the Linux runner');
+        return;
+      }
+      target = vscode.Uri.file(fileLink);
+      const replaced = await withUi('owner v1', exportPack, 'Replace');
+      assert.deepEqual([replaced.result, replaced.shown.error, replaced.shown.modals], [undefined, [OUTSIDE], []]);
+    } finally {
+      restore();
+      unlinkSync(folderLink); // the link only, never the folder it points to
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('P9c SEC-11: a version superseded while the save dialog or the Replace modal is open is not exported; nothing is written', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cha-export-'));
+    const dest = join(dir, 'owner.md');
+    const supersede = (on: boolean) => sql(dbFile, (db) => db.prepare('UPDATE packs SET status = ? WHERE id = 1').run(on ? 'superseded' : 'reviewed'), true);
+    let restore = stub('showSaveDialog', () => { supersede(true); return Promise.resolve(vscode.Uri.file(dest)); });
+    try {
+      const dialog = await withUi('owner v1', exportPack);
+      assert.equal(dialog.result, undefined);
+      assert.match(dialog.shown.error.join('\n'), /^Pack 1 is superseded: only a reviewed version can be exported \(SEC-11\)\./);
+      assert.equal(existsSync(dest), false);
+      supersede(false);
+      writeFileSync(dest, 'x');
+      restore();
+      restore = stub('showSaveDialog', () => Promise.resolve(vscode.Uri.file(dest)));
+      const modal = await withUi('owner v1', () => { // Replace chosen while v1 is superseded elsewhere
+        const undo = stub('showWarningMessage', () => { supersede(true); return Promise.resolve('Replace'); });
+        return exportPack().then((r) => { undo(); return r; }, (e: unknown) => { undo(); throw e; });
+      });
+      assert.equal(modal.result, undefined);
+      assert.match(modal.shown.error.join('\n'), /^Pack 1 is superseded: /);
+      assert.equal(readFileSync(dest, 'utf8'), 'x');
+    } finally {
+      restore();
+      supersede(false);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('P10 FR-30, TC-59 (extension half): a new Generate opens draft v2; v1 stays reviewed, its file unchanged; Export lists v1 only', async () => {
     const { result, shown } = await withUi('owner', generate);
     assert.deepEqual([result?.id, result?.version, shown.warning, shown.error], [2, 2, [], []]);
@@ -282,6 +339,7 @@ const BLOCKED = 'Cloud providers are blocked for this workspace. No local provid
 const BLOCKED_RUN = 'Cloud providers are now blocked for this workspace (cha.blockCloudProviders): CHA stopped its running Index, Ask or pack '
   + 'generation and sends nothing more. A request already sent cannot be recalled.';
 const DECLINED = 'Data-egress notice not accepted.';
+const MODEL_RUNNING = 'An Ask or handover pack with other model settings is running in this window: try again when it ends.';
 const SLOW = (url: string) => url.includes(':generateContent');
 /** The summary's scripted reply: one verified claim on the first excerpt shown (synthetic). */
 const packReply = (prompt: string) => JSON.stringify({ not_found: false, unanswered_aspects: [], claims: [claimOn(quotable(prompt)[0]!, 'Owner records.')] });
@@ -374,6 +432,56 @@ describe('Generate Handover Pack in record mode (CHA-89; SEC-16, SEC-17, TC-129 
     } finally {
       await update('blockCloudProviders', undefined);
     }
+  });
+
+  it('R4b R1: an Ask and a Generate with other model settings never run together, in either order; with the same settings they do', async () => {
+    const before = logText(api());
+    const packs = count('packs');
+    const ask = (requestId: string) => api().askView.receive({ type: 'ask', requestId, question: 'Who maintains the owner module?' });
+    const other = () => update('generationModel', 'cha-test-other-generation');
+    const generations = (h: FakeGeminiHandle) => h.calls.filter((c) => SLOW(c.url)).length;
+    // An Ask in flight (its generation request held): a Generate with another generation model is refused before any request.
+    let slow = fakeGemini({ generate: packReply, hold: SLOW });
+    try {
+      const asking = ask('r-r1-ask');
+      await slow.reached();
+      await other();
+      try {
+        const refused = await withUi('owner', generate, SEND);
+        assert.deepEqual([refused.result, refused.shown.warning, refused.shown.error], [undefined, [MODEL_RUNNING], []]);
+        assert.equal(generations(slow), 1); // the Ask's only
+      } finally {
+        await update('generationModel', undefined);
+      }
+      slow.release();
+      assert.equal(await asking, undefined);
+    } finally {
+      slow.restore();
+    }
+    // A Generate in flight: an Ask with another generation model is refused; one with the same settings runs alongside.
+    slow = fakeGemini({ generate: packReply, hold: SLOW });
+    try {
+      const generating = withUi('owner', generate, SEND);
+      await slow.reached();
+      await other();
+      try {
+        assert.equal(await ask('r-r1-other'), undefined);
+      } finally {
+        await update('generationModel', undefined);
+      }
+      await logCount(api(), 'code=model_running', before, 2);
+      assert.equal(generations(slow), 1);
+      const same = ask('r-r1-same');
+      for (let i = 0; i < 200 && generations(slow) < 2; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(generations(slow), 2); // the Ask's generation request was sent while the Generate's is held
+      await update('blockCloudProviders', true); // stops both, so no pack row or file is written
+      assert.deepEqual((await generating).shown.warning, [BLOCKED_RUN]);
+      await same;
+    } finally {
+      slow.restore();
+      await update('blockCloudProviders', undefined);
+    }
+    assert.equal(count('packs'), packs);
   });
 
   it('R5 a second Generate is refused while one runs; the block then stops the running one: no row, no file, the qa_log row cancelled', async () => {

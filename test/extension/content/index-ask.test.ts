@@ -207,6 +207,21 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
       assert.doesNotMatch((await api().askView.snapshot()).text, /Answer at commit/); // the TC-113 answer the error replaced
     });
 
+    it('a cancel that arrives after its error: the answer the view still shows is bound again, as after a late answer', async () => {
+      const binding = () => ['cha.answerDb', 'cha.answerQa', 'cha.answerAt'].map((k) => api().workspaceState.get(k));
+      await receive({ type: 'ask', requestId: 'r-bound', question: exp.questions.answer });
+      const bound = binding();
+      assert.equal(bound[1], qaId(exp.questions.answer));
+      await receive({ type: 'ask', requestId: 'r-failed', question: '   ' }); // its error unbinds the answer (show)
+      assert.equal(api().workspaceState.get('cha.answerQa'), undefined);
+      // As when Cancel is pressed before the error reaches the view: it drops the error and keeps the answer before, which a
+      // recheck must then still re-post with its labels (showFreshness reads cha.answerQa).
+      const before = logText(api());
+      await receive({ type: 'cancel', requestId: 'r-failed' });
+      await logCount(api(), 'event=ask_cancel', before, 1);
+      assert.deepEqual(binding(), bound);
+    });
+
     it('R1: an Index with other model settings than an Ask in flight is refused until it ends; one with the same runs alongside', async () => {
       const refused = 'An Ask with other model settings is running in this window: index again when it ends.';
       const gate = holdGit((args) => args.some((a) => a.startsWith(`${P}:`))); // the validator's reads, after the model calls

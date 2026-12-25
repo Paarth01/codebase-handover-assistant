@@ -27,7 +27,7 @@ export interface TestApi {
   refreshStatus(): Promise<void>;
   secrets: vscode.SecretStorage;
   workspaceState: vscode.Memento; // the Ask view's answer binding and purge marker (askView.ts)
-  head: { pause(on: boolean): void }; // CHA-88's HEAD hook, paused by freshSuite() (recheck.ts)
+  head: { pause(on: boolean): void; armed(): boolean }; // CHA-88's HEAD hook, paused by freshSuite() (recheck.ts)
   questions: QuestionsViewApi; // CHA-78's Open Questions tree (questionsView.ts)
 }
 
@@ -45,7 +45,9 @@ function refreshStatus(): Promise<void> {
   statusQueue = statusQueue.then(async () => {
     try {
       const s = await readStatus();
-      armHead(s.index.kind === 'ready' || s.index.kind === 'moved'); // CHA-88: the HEAD hook polls only while a snapshot is ready
+      // CHA-88: the HEAD hook polls while a ready snapshot exists (also an older one under a newer failed index, which the bar
+      // still shows), never while the newest row is indexing
+      armHead(s.anyReady === true && s.index.kind !== 'indexing');
       if (status && s.index.kind === 'no_repo') status.hide();
       else if (status) {
         status.text = statusText(s);

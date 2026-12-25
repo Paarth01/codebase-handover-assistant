@@ -64,8 +64,11 @@ export function indexState(newest: { status: string; sha: string; error: string 
   return { kind: 'indexing' };
 }
 
-/** keySet is a boolean, so no key can reach the text or the tooltip (FR-45, SEC-17). provider is the raw cha.provider. */
-export interface Status { index: IndexState; provider: unknown; blocked: boolean; keySet: boolean }
+/**
+ * keySet is a boolean, so no key can reach the text or the tooltip (FR-45, SEC-17). provider is the raw cha.provider. anyReady:
+ * the file holds a ready snapshot, the newest or an older one (CHA-88: the HEAD hook rechecks those, whatever `index` shows).
+ */
+export interface Status { index: IndexState; provider: unknown; blocked: boolean; keySet: boolean; anyReady?: boolean }
 
 /** FR-45: `CHA: <index state> · cloud|local[ · cloud blocked]`; `local` from cha.provider, so it shows while SEC-02 is not built. */
 export function statusText(s: Status): string {
@@ -155,15 +158,17 @@ export interface StaleItem { label: string; description: string; detail?: string
 
 /**
  * H5 (FR-47): one quick-pick item per stale claim of a recheck, labelled with the reason of its first stale citation. An
- * answer's item holds its place, the claim text (`text`, from the stored output) and its qa_id; a pack's names its module
- * and version, with the place as detail.
+ * answer's item holds its place, the claim text (`text`, from the stored output) and its qa_id; one the Ask view cannot show
+ * (`shown` false: an evaluation answer) says so and has no qa_id. A pack's names its module and version, with the place as detail.
  */
-export function staleItems(r: RecheckResult, text: (qaId: number, claim: number) => string | undefined): StaleItem[] {
+export function staleItems(r: RecheckResult, text: (qaId: number, claim: number) => string | undefined,
+  shown: (qaId: number) => boolean = () => true): StaleItem[] {
   const first = (c: ClaimFreshness) => c.citations.find((x): x is StaleCitation => x.status === 'stale')!;
   const place = (x: StaleCitation) => pickText(`${x.path}:${x.start_line}-${x.end_line}${x.reason === 'file_moved' ? ` → ${x.new_path}` : ''}`);
   return [
-    ...r.answers.flatMap((a) => a.claims.flatMap((c, j) => {
+    ...r.answers.flatMap((a) => a.claims.flatMap((c, j): StaleItem[] => {
       if (c.status !== 'stale') return [];
+      if (!shown(a.qa_id)) return [{ label: `stale: ${first(c).reason}`, description: place(first(c)), detail: 'Evaluation answer: not shown in the Ask view.' }];
       const t = text(a.qa_id, j);
       return [{ label: `stale: ${first(c).reason}`, description: place(first(c)), ...(t !== undefined && { detail: pickText(t) }), qaId: a.qa_id }];
     })),

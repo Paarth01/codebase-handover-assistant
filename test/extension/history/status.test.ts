@@ -123,6 +123,32 @@ describe('Status bar in the history workspace (CHA-79; FR-45, TC-116)', () => {
     assert.equal(await text(), `CHA: ready @${short} · cloud`);
   });
 
+  it('CHA-88: the HEAD hook stays armed while an older ready snapshot remains under a newer failed one, never while the newest indexes', async () => {
+    assert.equal(await text(), `CHA: ready @${short} · cloud`);
+    assert.equal(api().head.armed(), true);
+    setRow('failed', 'cancelled'); // no ready snapshot left
+    assert.equal(await text(), 'CHA: failed · cloud');
+    assert.equal(api().head.armed(), false);
+    setRow('ready', null);
+    const newer = (status: string, error: string | null) => sql(dbFile, (db) => db.prepare(`INSERT INTO repos (repo_root, sha, commit_time_ms,
+      visibility, embed_model, embed_dim, embed_prefix_version, grammar_versions, module_root, index_prefix, status, error, created_at,
+      updated_at) SELECT repo_root, sha, commit_time_ms, visibility, embed_model, embed_dim, embed_prefix_version, grammar_versions,
+      module_root, 'newer/', ?, ?, created_at + 1, updated_at FROM repos`).run(status, error), true);
+    const drop = () => sql(dbFile, (db) => db.prepare("DELETE FROM repos WHERE index_prefix = 'newer/'").run(), true);
+    try {
+      newer('failed', 'cancelled');
+      assert.equal(await text(), 'CHA: failed · cloud'); // the newer index's failure stays visible
+      assert.equal(api().head.armed(), true); // and the older ready snapshot is still rechecked
+      drop();
+      newer('indexing', null);
+      assert.equal(await text(), 'CHA: indexing · cloud');
+      assert.equal(api().head.armed(), false);
+    } finally {
+      drop();
+    }
+    assert.equal(await text(), `CHA: ready @${short} · cloud`);
+  });
+
   it('a database CHA cannot read: failed with the reason, not the re-index advice (F4); another writer locks a rollback-journal file only: indexing (R2)', async () => {
     sql(dbFile, (db) => db.exec('PRAGMA user_version = 99'), true);
     try {

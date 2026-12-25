@@ -446,10 +446,37 @@ describe('which snapshots (FR-08), the write guard, and the CLI contract (TC-68,
     const file = copy();
     const id = await answer(file, [['A']]);
     const created = query<{ created_at: number }>(file, 'SELECT created_at FROM qa_log WHERE id = ?', id)[0]!.created_at;
-    withDb(file, (db) => setFreshness(db, [{ kind: 'answer', id, created_at: created + 1, freshness: '{}', stale: 1 }]));
+    withDb(file, (db) => setFreshness(db, [{ kind: 'answer', id, created_at: created + 1, freshness: '{}', stale: 1 }], 0));
     expect(stored(file, id)).toEqual({ freshness: null, stale: 0 });
-    withDb(file, (db) => setFreshness(db, [{ kind: 'answer', id, created_at: created, freshness: '{}', stale: 1 }]));
+    withDb(file, (db) => setFreshness(db, [{ kind: 'answer', id, created_at: created, freshness: '{}', stale: 1 }], 0));
     expect(stored(file, id)).toEqual({ freshness: '{}', stale: 1 });
+    // Review (PR #92): never over a value whose checked_at is later than this recheck's start; a checked_at that is not an integer
+    // or lies in the future is not trusted, so it never holds a write off.
+    const write = (freshness: string, started: number) =>
+      withDb(file, (db) => setFreshness(db, [{ kind: 'answer', id, created_at: created, freshness, stale: 0 }], started));
+    const later = JSON.stringify({ checked_at: 2_000 });
+    write(later, 1_999);
+    write('{"checked_at":1}', 1_999);
+    expect(stored(file, id).freshness).toBe(later);
+    for (const kept of ['{"checked_at":"9"}', '{"checked_at":2000.5}', JSON.stringify({ checked_at: Date.now() + 86_400_000 }), '{', '[2000]']) {
+      write(kept, 2_000); // not later than 2_000 itself
+      write(later, 1_999);
+      expect(stored(file, id).freshness, kept).toBe(later);
+    }
+  });
+
+  it('review (PR #92): an older recheck finishing after a newer one never overwrites it (the guard is in the UPDATE, so any process)', async () => {
+    const file = copy();
+    const id = await answer(file, [['B']]); // valid at P+1, span_changed at P+6
+    const P6 = { checked_sha: FRESH[5], checked_at: 2_000 };
+    // Both read their rows before either writes (the read runs before recheck's first await); whichever ends last, P+6 stands.
+    await Promise.all([recheck(file, FRESH[0], { now: 1_000 }), recheck(file, FRESH[5], { now: 2_000 })]);
+    expect([JSON.parse(stored(file, id).freshness!), stored(file, id).stale]).toEqual([expect.objectContaining(P6), 1]);
+    await recheck(file, FRESH[0], { now: 1_500 }); // started before the P+6 recheck (as `now` says), ended after it
+    expect([JSON.parse(stored(file, id).freshness!), stored(file, id).stale]).toEqual([expect.objectContaining(P6), 1]);
+    await recheck(file, FRESH[0], { now: 3_000 }); // a later one still writes
+    expect([JSON.parse(stored(file, id).freshness!), stored(file, id).stale]).toEqual([{ checked_sha: FRESH[0], checked_at: 3_000, claims: [
+      { status: 'valid', citations: [at('B', VALID)] }] }, 0]);
   });
 
   it('refuses bad arguments with the right codes; needs no key, no CHA_* setting and no network', async () => {

@@ -1141,14 +1141,21 @@ export function freshnessRows(db: Database, snapshotId: number): FreshnessRow[] 
 /**
  * One transaction: freshness (JSON, or NULL for "as verified at the snapshot SHA") and stale per row. Only these two columns
  * change (FR-30: a reviewed pack keeps its text). Guarded by created_at, so a row purged and re-created under the same id while
- * the recheck ran git is never written.
+ * the recheck ran git is never written, and by the stored checked_at (review, PR #92): a row checked later than `started`, this
+ * recheck's start, was written by a recheck that started after it and is kept. The check is in the UPDATE, so it holds across
+ * processes; a checked_at that is not an integer in valid JSON, or is later than now, is not trusted and holds nothing off.
  * ponytail: one transaction for all of a recheck's rows on a read-path connection (synchronous FULL; NFR-17's 200 ms is not
  * gated for rechecks); batches of 500 with a yield, as replaceAuthorship does, if a large store stalls the extension host.
  */
-export function setFreshness(db: Database, rows: { kind: 'answer' | 'pack'; id: number; created_at: number; freshness: string | null; stale: 0 | 1 }[]): void {
+export function setFreshness(db: Database, rows: { kind: 'answer' | 'pack'; id: number; created_at: number; freshness: string | null; stale: 0 | 1 }[],
+  started: number): void {
+  // Nested CASEs: json_type throws on malformed JSON, and only CASE is sure to skip it.
+  const at = "CASE WHEN json_valid(freshness) THEN CASE WHEN json_type(freshness, '$.checked_at') = 'integer' THEN json_extract(freshness, '$.checked_at') END END";
+  const guard = `id = ? AND created_at = ? AND coalesce((${at}) NOT BETWEEN ? AND ?, 1)`;
   const update = {
-    answer: db.prepare('UPDATE qa_log SET freshness = ?, stale = ? WHERE id = ? AND created_at = ?'),
-    pack: db.prepare('UPDATE packs SET freshness = ?, stale = ? WHERE id = ? AND created_at = ?'),
+    answer: db.prepare(`UPDATE qa_log SET freshness = ?, stale = ? WHERE ${guard}`),
+    pack: db.prepare(`UPDATE packs SET freshness = ?, stale = ? WHERE ${guard}`),
   };
-  tx(db, () => { for (const r of rows) update[r.kind].run(r.freshness, r.stale, r.id, r.created_at); });
+  const now = Date.now();
+  tx(db, () => { for (const r of rows) update[r.kind].run(r.freshness, r.stale, r.id, r.created_at, started + 1, now); });
 }

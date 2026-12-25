@@ -9,7 +9,7 @@ import { join, relative } from 'node:path';
 import * as vscode from 'vscode';
 import { insertQaLog, type RepoRow } from '../../../src/core/store';
 import type { RecheckResult, StoredFreshness } from '../../../src/core/validator';
-import { accessible, expected, EXT, fetchAttempts, freshSuite, logCount, logged, logText, ROOT, sql, stub, withUi, workspaceDb } from '../helpers';
+import { accessible, expected, EXT, fetchAttempts, freshSuite, holdGit, logCount, logged, logText, ROOT, sql, stub, withUi, workspaceDb } from '../helpers';
 
 interface Expected {
   questions: { answer: string; refusal: string; xss: string };
@@ -60,7 +60,7 @@ describe('Freshness in the fresh workspace: the HEAD hook and CHA: Recheck Citat
   const recheckCmd = () => vscode.commands.executeCommand<RecheckResult | undefined>('cha.recheck');
 
   /** A stored cha answer as answer.ts writes it, one citation per claim, each span its quote's lines at P (06:304). */
-  function insertAnswer(question: string, claims: [text: string, path: string, start: number, end: number][]): number {
+  function insertAnswer(question: string, claims: [text: string, path: string, start: number, end: number][], evalRun: string | null = null): number {
     const snap = sql(dbFile, (db) => db.prepare('SELECT id, sha FROM repos').get() as { id: number; sha: string });
     const cites = claims.map(([text, path, start, end]) => {
       const lines = git('show', `${P}:${path}`).split('\n').slice(start - 1, end);
@@ -68,7 +68,7 @@ describe('Freshness in the fresh workspace: the HEAD hook and CHA: Recheck Citat
         o: { path, start_line: start, end_line: end, verdict: 'ok', excerpt: lines } };
     });
     return sql(dbFile, (db) => insertQaLog(db, {
-      repo_id: snap.id, created_at: Date.now(), mode: 'cha', eval_run: null, repetition: 1, question, retrieved: [], sent_chunk_ids: [],
+      repo_id: snap.id, created_at: Date.now(), mode: 'cha', eval_run: evalRun, repetition: 1, question, retrieved: [], sent_chunk_ids: [],
       dropped_chunk_ids: [], prompt: null, redactions: {}, raw_responses: [], validation: cites.map((c, i) => ({ claim: i, ok: true, citations: [c.v] })),
       output: { snapshot: snap, refused: false, claims: cites.map((c) => ({ text: c.text, citations: [c.o] })), unsupported: [], refusal: null,
         notice: 'Citations are verified to exist at this commit, not to support the claim.' },
@@ -214,6 +214,56 @@ describe('Freshness in the fresh workspace: the HEAD hook and CHA: Recheck Citat
     assert.equal(stored(a).freshness, kept); // already checked at P+4: reused, nothing written (checked_at unchanged)
     assert.equal(stored(b).stale, 1);
     assert.equal(api().status.text, 'CHA: HEAD moved: 4 stale · cloud');
+  });
+
+  it('the stale list keeps each answer\'s index generation: a pick after the file was indexed again opens nothing; an evaluation answer is listed, not offered (H5)', async () => {
+    const e = insertAnswer('Where is a user name looked up in the evaluation?', [['User name lookup E.', USERS, 12, 13]], 'eval-fresh');
+    const binding = () => ['cha.answerDb', 'cha.answerQa', 'cha.answerAt'].map((k) => api().workspaceState.get(k));
+    const bound = binding(); // answer b, shown by the test before
+    const regenerate = (by: number) => sql(dbFile, (db) => db.prepare('UPDATE repos SET created_at = created_at + ?').run(by), true);
+    const warnings: string[] = [];
+    let items: (vscode.QuickPickItem & { qaId?: number })[] = [];
+    const restore = [
+      stub('showWarningMessage', (m: string) => { warnings.push(m); return Promise.resolve('List Stale Claims'); }),
+      stub('showQuickPick', ((xs: typeof items) => {
+        items = xs;
+        regenerate(1); // as a purge and a new index from another window while the list was open: the same ids, another snapshot
+        return Promise.resolve(xs.find((x) => x.detail === 'Owner lookup.' || x.detail === 'User name.')); // answer a's
+      }) as never),
+    ];
+    try {
+      await recheckCmd();
+      await until(() => warnings.length, (n) => n >= 2, 10_000);
+    } finally {
+      for (const undo of restore) undo();
+      regenerate(-1);
+    }
+    assert.equal(warnings[1], 'The index changed since this list was made (purged and indexed again): run CHA: Recheck Citations again.');
+    assert.deepEqual(binding(), bound); // answer a was not shown in b's place
+    const evals = items.filter((i) => i.detail === 'Evaluation answer: not shown in the Ask view.');
+    assert.deepEqual(evals.map((i) => [i.label, i.description, i.qaId]), [['stale: span_changed', `${USERS}:12-13`, undefined]]);
+    assert.equal(stored(e).stale, 1); // still rechecked (05 section 4.5 (a))
+  });
+
+  it('one recheck at a time in this window: a second CHA: Recheck Citations waits for the first before it reads HEAD or calls core', async () => {
+    const before = logText(api());
+    let core = 0; // core's commit check of each recheck at P+4
+    const gate = holdGit((args) => args.includes(`${P4}^{commit}`) && ++core > 0);
+    await withUi(undefined, async () => {
+      let first: Thenable<RecheckResult | undefined> | undefined;
+      let second: Thenable<RecheckResult | undefined> | undefined;
+      try {
+        first = recheckCmd();
+        await gate.reached();
+        second = recheckCmd();
+        await until(() => core, (n) => n > 1, 2_000);
+        assert.equal(core, 1);
+      } finally {
+        gate.release();
+      }
+      assert.deepEqual([(await first)?.checked_sha, (await second)?.checked_sha], [P4, P4]);
+    });
+    await logCount(api(), 'event=recheck trigger=manual', before, 2);
   });
 
   it('H6 and TC-124 (FR-50): answers given after HEAD moved are rechecked by the next tick (trigger=due); CHA: Recheck Citations then equals cha recheck', async () => {
