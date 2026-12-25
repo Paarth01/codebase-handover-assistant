@@ -509,6 +509,8 @@ The tool does not implement module calculation (its `modules.txt` says so), so m
 
 Both parts run headless with `cha recheck --sha <newer>`. The extension's HEAD-change hook (FR-47) runs the same core check on changed files only; 06 tests that it reaches the same statuses, so it is not measured again here.
 
+*As built (Week 5, 07 CHA-41, DL-37; 04 Week 5 notes):* `cha recheck --db <file> --sha <full sha> [--repo <path>] --json` rechecks every ready snapshot in the file and prints per-claim statuses for answers and packs. Its answers are the `cha` run's rows (`mode` and `condition` both `cha`, not refused, with output), evaluation rows included, so `no_retrieval` rows are never rechecked; its packs are those not superseded, through their stored summary claims. A row already checked at the same commit is reused, not recomputed, and each run overwrites the stored statuses, so save each run's JSON, as part (a) already requires. `cha recheck` has no `--snapshot` (R5): for part (b), index the older commit into its own `--db`, or filter the JSON by `snapshot`; add `--snapshot` first if CHA-66 needs two snapshots in one file (student). Parts (a) and (b) are the student's (07 CHA-62, CHA-66), on the evaluation repository after `eval-v1-frozen`.
+
 **Schedule (v2.1).** Both parts need the recheck core (07 CHA-41, built in W5 Wed–Fri). Part (a) is 07 CHA-62 in W6 Mon–Tue (15–16 Feb; T12). Part (b) is 07 CHA-66 in W6 Mon–Thu, labelled by Thu 18 Feb (T13); it is scheduled although it is a Could. Under 07's fire order, rung 15 cuts T13 first and then T12. A part that is cut, or that loses CHA-41 to rung 12, is reported as Not run, and FR-31 then rests on 06's fixture tests only.
 
 **(a) Synthetic edits: span-level gold by construction.**
@@ -568,7 +570,7 @@ Statuses follow 03 (definitions; FR-31) and 04 (ADR-010):
 
 ### 4.8 Handover-pack review (RQ7; FR-27 rubric)
 
-- **Material.** Two (proposed) `draft` packs from the evaluation repository: two modules, or two sub-areas. They are generated with **CHA: Generate Handover Pack** or `cha pack` (FR-27, FR-46) and given to reviewers as Markdown files.
+- **Material.** Two (proposed) `draft` packs from the evaluation repository: two modules, or two sub-areas. They are generated with **CHA: Generate Handover Pack** or `cha pack` (FR-27, FR-46) and given to reviewers as Markdown files. *As built (Week 5, 07 CHA-38 to CHA-40, DL-37):* a pack covers one module as `files.module` names it (the snapshot's module root decides the names, so a sub-area needs a module root that makes it a module); its dependency section reads "Not computed" while CHA-36 is cut; no hotspot question appears until CHA-37 is built. The packs are generated only after `eval-v1-frozen` (07 CHA-51), and `cha pack` refuses a `--db` whose pack folder would lie inside the repository.
 - **Reviewers.** Each pack is reviewed independently by 2 (proposed) peers who are not peer-study participants. The verifier or the second grader may serve.
 - **Schedule (v2.1).** 07 CHA-51. The packs come from the G3/G4 build in W5 (07 CHA-38 to CHA-40). The two reviewers, booked by 07 CHA-31, score them in W6 Mon–Wed (15–17 Feb), and T17, T18 and reviewer kappa are computed by Thu 18 Feb. If 07's rung 15 fires, or rung 12 cuts the packs (CHA-38, CHA-40), T17 and T18 are reported as Not run; if rung 12 cuts only the open questions (CHA-39), T18 alone is Not run.
 
