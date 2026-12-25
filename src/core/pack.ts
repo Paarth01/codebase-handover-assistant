@@ -109,7 +109,7 @@ const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
  * lines lose their controls first, so renderPack's last pass cannot join two runs into a closing fence.
  */
 /**
- * The lines of `text` outside fenced code blocks (backtick or tilde fences at column 0, closed by a run at least as long),
+ * The lines of `text` outside fenced code blocks (backtick or tilde fences after at most 3 spaces, closed by a run at least as long),
  * so a cited excerpt line that starts like a banner is never taken for one: it renders as code. An unclosed fence runs to
  * the end, as in CommonMark.
  */
@@ -117,9 +117,9 @@ function outsideFences(text: string): string[] {
   const out: string[] = [];
   let fence = '';
   for (const l of text.split(/\r?\n/)) {
-    const run = /^(`{3,}|~{3,})/.exec(l)?.[1] ?? '';
+    const [, run = '', after = ''] = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l) ?? []; // up to 3 spaces before a fence (CommonMark)
     if (fence) {
-      if (run && run[0] === fence[0] && run.length >= fence.length && l.slice(run.length).trim() === '') fence = '';
+      if (run && run[0] === fence[0] && run.length >= fence.length && after.trim() === '') fence = '';
     } else if (run) {
       fence = run;
     } else {
@@ -347,7 +347,8 @@ export function approve(db: Database, packId: number, text: string, role: string
     const names = `Pack v${pack.version} for module ${moduleRef(pack.module)}.`;
     const banner = `> **Reviewed** by ${inline(who)} on ${day(now)} at commit \`${pack.sha}\`. ${names}`;
     let reviewed: string;
-    if (outsideFences(rest).some((l) => l.startsWith(DRAFT_PREFIX))) { // kept below the reviewed banner, and never checked
+    // Kept below the reviewed banner and never checked; up to 3 spaces before a blockquote still render it (CommonMark).
+    if (outsideFences(rest).some((l) => l.replace(/^ {0,3}/, '').startsWith(DRAFT_PREFIX))) {
       throw bad(`Only the first line of the text may be a DRAFT banner: no other line may start "${DRAFT_PREFIX}".`);
     } else if (first.startsWith(DRAFT_PREFIX)) {
       const line = first.trimEnd(); // the banner's text after its date, not merely its end: a module name may hold ". Pack v"

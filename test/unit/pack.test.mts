@@ -668,6 +668,11 @@ describe('pack review, versions and export (CHA-40; FR-30, SEC-06, SEC-11)', () 
       expect(approve(d, id, cited, 'Lead', at).reviewedMarkdown).toBe(`${reviewed(version)}\n\n\`\`\`md\n${DRAFT_PREFIX} quoted from the repository\n\`\`\`\nafter\n`);
       id = draft();
       bad(`${line(version)}\n\`\`\`\ncode\n\`\`\`\n${line(version)}\n`, 'Lead'); // after the fence closes it counts again
+      // Review (PR #92): CommonMark allows up to 3 spaces before a fence and before a blockquote, so both count indented.
+      const indented = `${line(version)}\n   \`\`\`md\n${DRAFT_PREFIX} quoted\n \`\`\`\nafter\n`;
+      expect(approve(d, id, indented, 'Lead', at).reviewedMarkdown).toBe(`${reviewed(version)}\n   \`\`\`md\n${DRAFT_PREFIX} quoted\n \`\`\`\nafter\n`);
+      id = draft();
+      bad(`${line(version)}\nbody\n   ${line(version)}\n`, 'Lead'); // an indented banner still renders as one
       // Review (PR #92): 'a b' and 'a  b' fold to one escaped name, so a folded name's banner adds its URI encoding, and the
       // banner's text after the date must be this pack's, not merely end with it.
       const other = (module: string) => insertPack(d, { repo_id: 1, module, version: 1, qa_id: null, markdown: 'draft', claims: [], created_at: 0 });
