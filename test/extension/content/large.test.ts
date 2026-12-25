@@ -37,10 +37,10 @@ function holdProgress(onReport: (r: Report, cancel: () => void) => void) {
  * NFR-17 (TC-125): the largest gap between ticks of a 10 ms interval timer in this extension host, which runs the bundled
  * extension on the same event loop, keyed by the label at the gap's start and end (`a→b` when the stage changed inside it).
  * A gap includes the tick interval (up to about 16 ms on Windows' timer granularity).
- * ponytail: the timer also counts GC pauses, disk flushes and a loaded machine. The gate (gated below) holds in CI and only
- * reports on a developer machine, where SQLite's WAL checkpoints still flush on this thread (about 2 runs in 7 over 200 ms
- * on the Windows laptop), until the student's idle-laptop run at the M3 gate decides (07 DL-35). The ADR-022 worker is the
- * upgrade path if that run, or CI, still fails.
+ * ponytail: the timer also counts GC pauses, disk flushes and a loaded machine. The gate (gated below) only reports, in CI too
+ * (07 DL-40: the shared runner failed it on unchanged code), because SQLite's WAL checkpoints still flush on this thread (about
+ * 2 runs in 7 over 200 ms on the Windows laptop); CHA_STALL_GATE=gate gates it for the student's idle-laptop run at the M3
+ * gate. The ADR-022 worker is the upgrade path if that run still fails.
  */
 function stallMonitor(label: () => string): () => Record<string, number> {
   const worst: Record<string, number> = {};
@@ -93,10 +93,10 @@ describe('TC-125: Index progress, Cancel and responsiveness on the 5,000-file fi
     count(DISTINCT path || ':' || start_line || ':' || end_line || ':' || kind) AS spans FROM chunks`).get() as object) }));
   const row = () => sql(dbFile, (db) => ({ ...(db.prepare('SELECT id, status, error FROM repos').get() as object) }));
   /**
-   * The stall gate: every gap that touches an indexing stage, at most BOUND_MS (design F6). Gated in CI (GitHub Actions sets
-   * CI), report-only elsewhere; CHA_STALL_GATE=gate or report overrides either way.
+   * The stall gate: every gap that touches an indexing stage, at most BOUND_MS (design F6). Report-only everywhere, CI included
+   * (07 DL-40: the shared runner failed it on unchanged code); CHA_STALL_GATE=gate gates it, as for the M3 laptop run.
    */
-  const gated = (process.env.CHA_STALL_GATE ?? (process.env.CI ? 'gate' : 'report')) === 'gate';
+  const gated = process.env.CHA_STALL_GATE === 'gate';
   function gate(worst: Record<string, number>, run: string): void {
     const indexing = new Set(Object.values(STAGE_LABELS));
     const over = Object.entries(worst).filter(([k, ms]) => k.split('→').some((s) => indexing.has(s)) && ms > BOUND_MS);
