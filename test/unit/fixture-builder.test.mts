@@ -6,9 +6,9 @@ import { describe, expect, it } from 'vitest';
 import { HEADS } from '../fixtures/heads.mjs';
 
 // The recorded HEADs (test/fixtures/heads.mts): a direct run must plant byte-identical secrets.
-// README "Developing" runs the builder with plain node (type stripping) on a fresh checkout, where out/ does not
+// docs/DEVELOPMENT.md "Developing" runs the builder with plain node (type stripping) on a fresh checkout, where out/ does not
 // exist. A scratch cwd has no out/ either, and keeps the build away from the shared .fixtures/.
-describe('fixture builder runs directly (README Developing)', () => {
+describe('fixture builder runs directly (docs/DEVELOPMENT.md Developing)', () => {
   it('builds with plain node and no out/, giving the recorded HEADs', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'cha-build-'));
     try {
