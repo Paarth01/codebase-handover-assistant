@@ -208,6 +208,16 @@ redacted code excerpts to the model (04 section 3.14).
    #   latency p50/p95 and the results file. Add --baseline eval/baseline/dev_v1.json to compare the metrics.
    cha eval --db pc.sqlite --questions eval/questions/dev_v1.jsonl --from-log <eval run id> --out <file.json>
    #   rebuilds the same metrics from qa_log alone, with no model call (NFR-10)
+   cha eval --db <eval.sqlite> --questions <set.jsonl> --key <key.csv> --labels <labels.csv> [--labels <second.csv>]
+   #   CHA-49's claim-level labels (columns row, claim, support = supports|partial|no) joined through the FR-37 key:
+   #   citation support (05 metric 3) with its counts, and with a second file the graders' kappa (NFR-14). No model call.
+   CHA_LLM_MODE=record CHA_JUDGE_MODEL=<judge model id> \
+     cha eval --judge --db <eval.sqlite> --questions <set.jsonl> --key <key.csv> --labels <labels.csv> [--out <file.json>]
+   #   the FR-38 judge on the cha answers the key names: kappa against the labels at t = 0.5 and 0.7, then usable or
+   #   unusable, and faithfulness (metric 8) only when usable; writes eval/results/<labels stem>.judge.json (never
+   #   overwritten). Record or replay only (live is refused); the judge model must differ from the generation model;
+   #   CHA_LLM_MODE=replay, with the same CHA_JUDGE_MODEL and another --out, regenerates it from the cassettes with no
+   #   key. Exit 1 when the judge run is incomplete.
    cha pack --module <module> --db pc.sqlite
    #   pack <id> v1 draft for module <module> at <short sha>, then the draft's file (in pc.packs/, beside the database),
    #   the summary's verified and unsupported claim counts and the module's open-question counts. Keep --db outside
@@ -234,6 +244,37 @@ redacted code excerpts to the model (04 section 3.14).
    `node -e "process.stdout.write(JSON.stringify(require(require('path').resolve(process.argv[1])).metrics,null,2)+'\n')" eval/results/<run>.json > eval/baseline/dev_v1.json`.
 
 `pack` and `recheck` were built in Week 5 and run on the generated fixtures; their output above is described, not real output.
+`eval --judge` and `eval --labels` were built in Week 6 (07 CHA-63) and have run only on test fixtures: no labels, judge
+model or judge result exist yet, and the labels format and the judge's constants are proposed (07 DL-39).
+
+**Evaluation scripts (Week 6; 07 CHA-50, CHA-62; DL-39).** Two one-off scripts are not in `npm run build` or the VSIX.
+Bundle each, then run it; both read the database read-only, make no model call and need no key. Neither has produced a
+real result yet: they are for the student's runs after `eval-v1-frozen`.
+
+```bash
+# Final system metrics (05 sections 4.1, 4.2, 4.6, 9.2): run 1 plus the min-max per condition, bootstrap intervals and
+# paired differences, cost per question, T16 per reply, indexing (Table 19), and T4, T7, T8, T14-T16 marked met,
+# missed or not run. Markdown on stdout; --out also writes the JSON (never overwritten, refused inside the evaluation
+# repository).
+npx esbuild eval/final_metrics.ts --bundle --platform=node --format=cjs --outfile=<tmp>/final_metrics.js
+node <tmp>/final_metrics.js --db <eval.sqlite> --questions eval/questions/eval_v1.jsonl \
+  --from-log <cha run 1> --from-log <cha run 2> --from-log <no_retrieval run 1> ... \
+  --seed <n> [--prices <prices.json>] [--index <other.sqlite>]... [--out <summary.json>]
+#   prices.json is written on the day from the pricing page (none is committed):
+#   {"effective": "YYYY-MM-DD", "source": "...", "read_on": "YYYY-MM-DD", "currency": "...",
+#    "models": {"<generation model id as in qa_log>": {"input_per_million": <n>, "output_per_million": <n>}}}
+
+# Synthetic-edit freshness, T12 (05 section 4.5 (a)). The bundle must be in dist/ (git-ignored). Make the scratch
+# clone outside this checkout and the evaluation working tree, and run git -C <clone> remote remove origin first.
+npx esbuild eval/freshness.ts --bundle --platform=node --format=cjs --external:node:sqlite \
+  --alias:web-tree-sitter=./node_modules/web-tree-sitter/web-tree-sitter.cjs --outfile=dist/freshness.js
+node dist/freshness.js plan --db <index.sqlite> --sha <s0> --clone <scratch clone> --out <folder> [--seed 1] [--per-type 10]
+git -C <scratch clone> fast-import --quiet --date-format=raw < <folder>/edits.fi   # cmd.exe or Git Bash, never PowerShell
+node dist/freshness.js score --db <index.sqlite> --clone <scratch clone> --out <folder>
+#   prints the T12 line, the confusion matrices and any bugs; writes results.json. Delete the clone and edits.fi
+#   (it holds repository code) afterwards. Exit 0 whether T12 is met or missed.
+```
+
 Still planned: `index --mailmap`. Development: `npm run lint`, `npm run typecheck`,
 `npm run test:ext`, and `npm run test:unit` (Vitest).
 
@@ -264,7 +305,7 @@ Deliberately not used: the Chat Participant API, which the VS Code docs mark as 
 
 ## Results
 
-None yet. At M5 this section will summarise `eval/report.md`: every 05 target marked Met, Missed or Not run, with n, and every requirement cut by 07's ladder listed as a stated miss. Any failure is stated in the first line (05 section 9.3). The tested ceilings are recorded here too: indexing time (NFR-02) and the vector benchmark (NFR-18, CHA-87).
+None yet. At M5 this section will summarise `eval/report.md`: every 05 target marked Met, Missed or Not run, with n, and every requirement cut by 07's ladder listed as a stated miss. Any failure is stated in the first line (05 section 9.3). The tested ceilings are recorded here too: indexing time (NFR-02) and the vector benchmark (NFR-18, CHA-87). The final metrics, T12 and the judge come from the Week 6 commands under CLI quickstart (`eval/final_metrics.ts`, `eval/freshness.ts`, `cha eval --judge` and `--labels`), which have not been run on the evaluation set yet.
 
 ### Tested ceilings
 
