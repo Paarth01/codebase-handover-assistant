@@ -5,6 +5,7 @@
 import * as assert from 'node:assert/strict';
 import { copyFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import * as vscode from 'vscode';
 import type { AskResult } from '../../../src/core/answer';
 import { repoRoot } from '../../../src/core/git';
@@ -334,7 +335,16 @@ describe('Index, Ask and citations in the content workspace (CHA-92, CHA-74, CHA
       // Not the drift test's text: a clean TextDocument can still hold that line from disk for a moment after the file is
       // restored, and an identical replace leaves the document clean.
       edit.replace(doc.uri, doc.lineAt(3).range, '    public Owner findOwnerByEmail(String email) {');
-      assert.ok(await vscode.workspace.applyEdit(edit));
+      // The drift test above writes OwnerController.java back to disk. VS Code can reload this document from that write just
+      // before the edit; the reload bumps its version, and an edit carrying the extension host's older version is refused as
+      // "changed in the meantime" (applyEdit returns false). The version is read at each call and the text is unchanged, so
+      // retry until the host has caught up.
+      let applied = false;
+      for (let i = 0; i < 40 && !applied; i++) {
+        applied = await vscode.workspace.applyEdit(edit);
+        if (!applied) await sleep(50);
+      }
+      assert.ok(applied, 'the edit was still refused after 2 s');
       assert.ok(doc.isDirty, 'the edit must leave unsaved text');
       let shown: Shown;
       try {
