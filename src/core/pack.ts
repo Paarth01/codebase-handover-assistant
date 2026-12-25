@@ -245,7 +245,7 @@ async function refusalQuestions(db: Database, snapshot: RepoRow, module: string,
 }
 
 /** The real path of `p`, or of its nearest existing folder joined with the rest (a pack folder not created yet). */
-function realish(p: string): string {
+export function realish(p: string): string {
   try {
     return realpathSync.native(p);
   } catch {
@@ -253,7 +253,8 @@ function realish(p: string): string {
     return up === p ? p : join(realish(up), basename(p));
   }
 }
-const inside = (child: string, parent: string) => {
+/** Whether `child` is `parent` or lies below it (both as realish gives them); judge.ts uses it for its outputs too. */
+export const inside = (child: string, parent: string) => {
   const r = relative(parent, child);
   return r === '' || (r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r));
 };

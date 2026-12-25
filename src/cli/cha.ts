@@ -7,6 +7,7 @@ import {
   baselineMismatch, BUILT_CONDITIONS, checkSha, checkSpans, computeResults, exportSheet, importGrades, loadQuestions, metricsSha256,
   runQuestions, type Condition, type Grades, type QuestionSet, type Results,
 } from '../../eval/run_eval';
+import { agreement, CONSTANTS, faithfulness, judgeAll, labelSummary, loadJudgeInput, type JudgeResults } from '../../eval/judge';
 import {
   ChaError, checkQuestion, exitCode, isFullSha, llmModeFromEnv, parseConfig, saltFromEnv, settingsFromEnv, type Config,
 } from '../core/config';
@@ -16,7 +17,7 @@ import { repoRoot, resolveCommit } from '../core/git';
 import { indexSnapshot, type WasmPaths } from '../core/ingest';
 import { configure } from '../core/llm';
 import {
-  approve, checkGenerate, exportReviewed, generate, listQuestions, questionCounts, setQuestion, showPack, TRANSITIONS,
+  approve, checkGenerate, exportReviewed, generate, inside, listQuestions, questionCounts, realish, setQuestion, showPack, TRANSITIONS,
   type Generated, type PackView, type QuestionCounts, type QuestionStatus, type QuestionView,
 } from '../core/pack';
 import { egressNotice, escapeMd, gate, GEMINI_TERMS, policyFor } from '../core/redact';
@@ -44,6 +45,8 @@ const USAGE = `usage: cha <command> [options]
   cha eval --db <file.sqlite> --questions <file.jsonl> --export-sheet <sheet.csv> --key <key.csv>
            --from-log <eval_run> [--from-log <eval_run>]... [--json]
   cha eval --questions <file.jsonl> --import-grades <sheet.csv> --key <key.csv> [--out <file.json>] [--json]
+  cha eval --judge --db <file.sqlite> --questions <file.jsonl> --key <key.csv> --labels <labels.csv> [--out <file.json>] [--json]
+  cha eval --db <file.sqlite> --questions <file.jsonl> --key <key.csv> --labels <labels.csv> [--labels <second.csv>] [--json]
   cha purge --db <file.sqlite> --yes [--json]
   cha spike
 Not built yet: index --mailmap. Configuration comes from CHA_* environment
@@ -338,6 +341,9 @@ async function packCommand(args: string[], env: NodeJS.ProcessEnv): Promise<Pack
 const CONDITIONS = ['cha', 'no_retrieval', 'fts_only', 'vector_only', 'validator_off', 'refusal_off', 'expansion', 'cha_local'];
 const RUN_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 
+// Paths relative to the working folder: a committed results file names no home folder.
+const shown = (p: string) => relative(process.cwd(), p).replaceAll('\\', '/');
+
 /** The CHA checkout this CLI runs from (05 section 3.6): GITHUB_SHA in CI, else its git HEAD, else unknown. */
 async function chaCommit(env: NodeJS.ProcessEnv): Promise<string> {
   if (env.GITHUB_SHA) return env.GITHUB_SHA;
@@ -353,16 +359,18 @@ async function chaCommit(env: NodeJS.ProcessEnv): Promise<string> {
  * built from qa_log alone; --from-log rebuilds it from an earlier run's rows with no snapshot pick, gate, model
  * configuration or call. Every input is checked before the database opens, and the snapshot (analysed, at the file's sha),
  * gold spans, gate, commit and a new eval_run before any model call. A baseline that differs is baseline_mismatch (exit 1)
- * after the results file is written. --export-sheet and --import-grades are FR-37's two other modes (one per call).
+ * after the results file is written. --export-sheet and --import-grades are FR-37's two other modes (one per call);
+ * --judge is FR-38's (CHA-63), and --labels alone summarises CHA-49's claim-level labels.
  */
-async function evalCommand(args: string[], env: NodeJS.ProcessEnv):
-    Promise<{ results: Results; file: string } | { sheet: string; key: string; rows: number } | { grades: Grades; file: string }> {
+async function evalCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ results: Results; file: string } | { sheet: string; key: string; rows: number }
+    | { grades: Grades; file: string } | { judged: JudgeResults; file: string } | ReturnType<typeof labelsCommand>> {
   const { values: v } = parseArgs({
     args, strict: true, allowPositionals: false,
     options: {
       db: { type: 'string' }, questions: { type: 'string' }, run: { type: 'string' }, 'from-log': { type: 'string', multiple: true },
       condition: { type: 'string' }, snapshot: { type: 'string' }, out: { type: 'string' }, baseline: { type: 'string' }, json: { type: 'boolean' },
       'export-sheet': { type: 'string' }, 'import-grades': { type: 'string' }, key: { type: 'string' },
+      judge: { type: 'boolean' }, labels: { type: 'string', multiple: true },
     },
   });
   const questionsFile = userFile(required(v.questions, '--questions'), '--questions');
@@ -372,17 +380,25 @@ async function evalCommand(args: string[], env: NodeJS.ProcessEnv):
     if (extra !== undefined) throw badArgument(`${mode} does not take --${extra}.`);
   };
   if (v['import-grades'] !== undefined) {
-    unused('--import-grades', ['db', 'run', 'from-log', 'condition', 'snapshot', 'baseline', 'export-sheet']);
+    unused('--import-grades', ['db', 'run', 'from-log', 'condition', 'snapshot', 'baseline', 'export-sheet', 'judge', 'labels']);
     return importCommand(set, v['import-grades'], v.key, v.out);
   }
   const dbFile = dbPath(v.db);
   const runs = v['from-log'] ?? [];
   if (!runs.every((r) => RUN_NAME.test(r))) throw badArgument('--from-log must name an eval run: at most 128 letters, digits, ".", "_" or "-".');
   if (v['export-sheet'] !== undefined) {
-    unused('--export-sheet', ['run', 'condition', 'snapshot', 'out', 'baseline']);
+    unused('--export-sheet', ['run', 'condition', 'snapshot', 'out', 'baseline', 'judge', 'labels']);
     return exportCommand(set, dbFile, runs, v['export-sheet'], v.key);
   }
-  if (v.key !== undefined) throw badArgument('--key goes with --export-sheet or --import-grades.');
+  if (v.judge) {
+    unused('--judge', ['run', 'from-log', 'condition', 'snapshot', 'baseline']);
+    return judgeCommand(set, questionsFile, dbFile, v, env);
+  }
+  if (v.labels !== undefined) {
+    unused('--labels', ['run', 'from-log', 'condition', 'snapshot', 'baseline', 'out']);
+    return labelsCommand(set, dbFile, v.key, v.labels);
+  }
+  if (v.key !== undefined) throw badArgument('--key goes with --export-sheet, --import-grades, --judge or --labels.');
   if (runs.length > 1) throw badArgument('--from-log names one run, except with --export-sheet.');
   const fromLog = runs[0];
   // The rebuild takes its snapshot, repetition and condition from the run's own rows (3.4's Rebuild mode takes none of them).
@@ -428,8 +444,6 @@ async function evalCommand(args: string[], env: NodeJS.ProcessEnv):
       });
     }
     const computed = computeResults(db, evalRun, set);
-    // Paths relative to the working folder: a committed results file names no home folder.
-    const shown = (p: string) => relative(process.cwd(), p).replaceAll('\\', '/');
     const results: Results = {
       run: {
         eval_run: evalRun, from_log: !live, mode: live?.mode ?? null, questions_file: shown(questionsFile),
@@ -485,6 +499,81 @@ function importCommand(set: QuestionSet, sheetValue: string, keyValue: string | 
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify(grades, null, 2)}\n`, { flag: 'wx' });
   return { grades, file };
+}
+
+/**
+ * FR-38 (05 section 4.3; CHA-63): the judge on the `cha` answers an FR-37 key names, against claim-level labels. Every check
+ * comes before the egress notice and any model call (04 section 5.4). Record or replay only: every prompt sent is then in a
+ * cassette (SEC-10), and replay regenerates the results with no key (05:453). The results file is new (wx), also when the
+ * run is incomplete.
+ */
+async function judgeCommand(set: QuestionSet, questionsFile: string, dbFile: string, v: { key?: string; labels?: string[]; out?: string },
+    env: NodeJS.ProcessEnv): Promise<{ judged: JudgeResults; file: string }> {
+  const keyFile = csvInput(required(v.key, '--key'), '--key');
+  if ((v.labels?.length ?? 0) > 1) throw badArgument('--judge takes one --labels file.');
+  const labelsFile = csvInput(required(v.labels?.[0], '--labels'), '--labels');
+  const file = newFile(v.out, '--out', '.json', join('eval', 'results', `${basename(labelsFile, '.csv')}.judge.json`));
+  const config = parseConfig(settingsFromEnv(env));
+  if (config.judgeModel.trim() === '') throw new ChaError('invalid', 'bad_setting', 'cha.judgeModel (CHA_JUDGE_MODEL) must name the judge model.');
+  const { mode, cassetteDir } = llmModeFromEnv(env);
+  if (mode === 'live') {
+    throw new ChaError('invalid', 'bad_setting', 'CHA_LLM_MODE must be record or replay for --judge, so every prompt it sends is a cassette (05 section 4.3).');
+  }
+  const startedAt = Date.now();
+  const db = open(dbFile, { create: false });
+  let input: ReturnType<typeof loadJudgeInput>;
+  try {
+    input = loadJudgeInput(db, set, keyFile, labelsFile);
+  } finally {
+    db.close();
+  }
+  const generation = [...new Set(input.items.flatMap((i) => (i.gen_model ? [i.gen_model] : [])))].sort();
+  if (generation.includes(config.judgeModel)) {
+    throw new ChaError('invalid', 'bad_setting', 'cha.judgeModel (CHA_JUDGE_MODEL) must differ from the generation model of the judged answers (05 section 4.3).');
+  }
+  // One check per database file in practice: its first snapshot binds every later one's visibility (DD-17).
+  if (input.snapshots.some((s) => s.visibility !== 'public')) {
+    throw new ChaError('policy', 'private_code', 'These answers are from a private snapshot: the judge never sends non-public code to a cloud provider (05 section 4.3).');
+  }
+  const cassettes = resolve(cassetteDir);
+  for (const s of input.snapshots) {
+    for (const [what, p] of [['--out', file], ['CHA_CASSETTE_DIR', cassettes]] as const) {
+      if (inside(realish(p), realish(s.repo_root))) throw badArgument(`${what} ${p} is inside the evaluation repository ${s.repo_root}: keep outputs outside it (05 section 3.7).`);
+    }
+  }
+  const policy = policyFor(config, 'public');
+  gate(policy);
+  // The judge model takes the generation model's place for this command, so it is the model called and the one in each
+  // cassette key, with no change to llm.ts (Q10; a CLI process runs one command).
+  startModel({ ...config, generationModel: config.judgeModel }, env);
+  const answers = await judgeAll(input.items, policy, (line) => process.stderr.write(`cha: ${clean(line)}\n`));
+  const agreed = agreement(answers);
+  const judged: JudgeResults = {
+    run: {
+      mode, provider: config.provider, judge_model: config.judgeModel, generation_models: generation, temperature: 0, questions_file: shown(questionsFile),
+      questions_sha256: set.sha256, key_sha256: input.key_sha256, labels_sha256: input.labels_sha256, cassette_dir: shown(cassettes),
+      cha_commit: await chaCommit(env), node: process.version, started_at: startedAt, finished_at: Date.now(),
+    },
+    constants: CONSTANTS, answers, not_judged: input.not_judged, ignored_label_rows: input.ignored_label_rows, agreement: agreed,
+    faithfulness: faithfulness(answers, agreed), complete: agreed.errors === 0,
+  };
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(judged, null, 2)}\n`, { flag: 'wx' });
+  return { judged, file };
+}
+
+/** CHA-49 and NFR-14 (05 metric 3): the claim-level labels alone, or against a second grader's, with no configuration or model call. */
+function labelsCommand(set: QuestionSet, dbFile: string, keyValue: string | undefined, labels: string[]) {
+  if (labels.length > 2) throw badArgument('--labels names one file, or two to compare a second grader\'s labels with the first.');
+  const keyFile = csvInput(required(keyValue, '--key'), '--key');
+  const [first, second] = labels.map((l) => csvInput(l, '--labels')) as [string, string?];
+  const db = open(dbFile, { create: false });
+  try {
+    const read = (f: string) => loadJudgeInput(db, set, keyFile, f);
+    return { labelled: labelSummary(read(first), first, second === undefined ? undefined : read(second), second), first, second: second ?? null };
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -559,6 +648,7 @@ function printAnswer(r: AskResult, json: boolean): void {
  * file; --json gives the run, the file, completeness, the metrics hash and the aggregates. An incomplete run says so on stderr.
  */
 const pct = (x: { rate: number | null }) => (x.rate === null ? 'n/a' : `${(x.rate * 100).toFixed(1)}%`);
+const f3 = (x: number | null) => (x === null ? 'undefined' : x.toFixed(3)); // kappa and its parts
 
 function printEval(r: Results, file: string, json: boolean): void {
   const a = r.metrics.aggregates;
@@ -598,6 +688,48 @@ function printGrading(r: { sheet: string; key: string; rows: number } | { grades
   const lines = Object.entries(r.grades.conditions).map(([c, g]) => `${c}: ${g.rows} rows, accuracy ${g.accuracy.points}/${g.accuracy.max} = `
     + `${pct(g.accuracy)}, support ${g.support.yes}/${g.support.yes + g.support.no} = ${pct(g.support)}, fact recall ${pct(g.fact_recall)}`);
   process.stdout.write(clean(`${[...lines, `results ${r.file}`].join('\n')}\n`));
+}
+
+/**
+ * FR-38 (TC-102): counts, then kappa before any judge score, then the verdict; metric 8 only when usable. Ids, counts and
+ * statistics only: no question, claim, code or model reason (SEC-05).
+ */
+function printJudge(r: JudgeResults, file: string, json: boolean): void {
+  const a = r.agreement;
+  const count = (s: string) => r.answers.filter((x) => x.status === s).length;
+  const answers = { sent: a.failures_all.of, judged: count('judged'), failures: count('failure'), errors: a.errors };
+  if (json) {
+    const kappa = Object.fromEntries(a.thresholds.map((t) => [String(t.t), t.kappa]));
+    process.stdout.write(jsonLine({ results: file, complete: r.complete, verdict: a.verdict, reasons: a.reasons, answers, kappa, faithfulness: r.faithfulness }));
+  } else {
+    const [t5, t7] = [a.thresholds[0]!, a.thresholds[1]!];
+    const nj = r.not_judged;
+    process.stdout.write(clean(`${[
+      `judge ${r.run.judge_model}: ${answers.sent} answers sent, ${answers.judged} judged, ${answers.failures} failures, ${answers.errors} errors; `
+        + `not judged: ${nj.no_retrieval} no_retrieval, ${nj.refused} refused, ${nj.duplicates} duplicates`,
+      `agreement on ${a.answers} labelled answers: kappa ${f3(t5.kappa)} at t=0.5 (p_o ${f3(t5.p_o)}, p_e ${f3(t5.p_e)}), ${f3(t7.kappa)} at t=0.7`,
+      a.verdict === 'usable' ? 'judge usable' : `judge unusable: ${a.reasons.join(', ')}`,
+      ...(r.faithfulness ? [`faithfulness (metric 8): mean ${r.faithfulness.mean.toFixed(3)} over ${r.faithfulness.answers} answers`] : []),
+      `results ${file}`,
+    ].join('\n')}\n`));
+  }
+  if (!r.complete) process.stderr.write(`cha: the judge run is incomplete (${a.errors} errors): rerun it; its verdict is unusable.\n`);
+}
+
+/** CHA-49: metric 3's counts next to its rate (05 section 3.8), and the second grader's kappa. */
+function printLabels(r: ReturnType<typeof labelsCommand>, json: boolean): void {
+  const s = r.labelled;
+  if (json) {
+    process.stdout.write(jsonLine(s));
+    return;
+  }
+  const lines = [`labels ${r.first}: ${s.answers} answers, ${s.labelled} claims: supports ${s.claims.supports}, partial ${s.claims.partial}, `
+    + `no ${s.claims.no}; citation support (metric 3) ${s.claims.supports}/${s.labelled} = ${pct({ rate: s.cs })}`];
+  if (s.second) {
+    lines.push(`second grader ${r.second}: ${s.second.kappa.n} claims on ${s.second.answers} answers: kappa ${f3(s.second.kappa.kappa)} (supports, partial, no), `
+      + `${f3(s.second.kappa_supports.kappa)} (supports or not)`);
+  }
+  process.stdout.write(clean(`${lines.join('\n')}\n`));
 }
 
 /** FR-31: the counts, then one line per moved or stale citation (paths and lines only: no model text). */
@@ -716,6 +848,14 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env,
     }
     if (command === 'eval') {
       const r = await evalCommand(rest, env);
+      if ('judged' in r) {
+        printJudge(r.judged, r.file, json);
+        return r.judged.complete ? 0 : 1; // an incomplete judge run is never usable (05 Table 9); a replay miss fails it
+      }
+      if ('labelled' in r) {
+        printLabels(r, json);
+        return 0;
+      }
       if (!('results' in r)) {
         printGrading(r, json);
         return 0;
