@@ -210,19 +210,21 @@ describe('CLI contract (FR-32, 04 section 5.4)', () => {
     expect(await index()).toBe(1);
   });
 
-  it('commands not built yet exit 2; usage and help', async () => {
-    for (const command of ['pack', 'recheck']) expect(await run([command], ENV)).toBe(2);
-    expect(err).toContain('not built yet');
+  it('usage and help; every command is built (pack: pack.test.mts)', async () => {
+    expect(await run(['pack'], ENV)).toBe(2); // no action: bad_argument
+    expect(err).toContain('cha pack takes exactly one action');
     expect(await run([], ENV)).toBe(2);
     expect(await run(['frobnicate'], ENV)).toBe(2);
     expect(await run(['--help'], ENV)).toBe(0);
     expect(out).toContain('cha index --repo');
     expect(out).toContain('cha risk --db');
+    expect(out).toContain('cha recheck --db <file.sqlite> --sha <full sha> [--repo <path>] [--json]'); // FR-31 (recheck.test.mts)
     expect(out).toContain('cha eval --db <file.sqlite> --questions <file.jsonl> [--run <n>] [--from-log <eval_run>] [--condition cha|no_retrieval]');
     expect(out).toContain('cha eval --db <file.sqlite> --questions <file.jsonl> --export-sheet <sheet.csv> --key <key.csv>');
     expect(out).toContain('cha eval --questions <file.jsonl> --import-grades <sheet.csv> --key <key.csv> [--out <file.json>] [--json]');
     expect(out).toContain('cha purge --db <file.sqlite> --yes [--json]');
-    expect(out).toContain('Not built yet: pack, recheck and');
+    expect(out).toContain('Not built yet: index --mailmap.');
+    expect(out).toContain('cha pack --module <name> --db <file.sqlite> [--snapshot <id>] [--repo <path>] [--json]');
     expect(out).toContain('cha ask "<question>" [--retrieve-only] --db <file.sqlite> [--snapshot <id>] [--repo <path>] [--json]');
     expect(out).not.toContain('ask without --retrieve-only');
   });

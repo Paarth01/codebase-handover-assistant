@@ -22,6 +22,7 @@ export default defineConfig({
         'src/core/analysis.ts': { lines: 95 },
         'src/core/ingest.ts': { lines: 95 },
         'src/core/gitmine.ts': { lines: 95 },
+        'src/core/pack.ts': { lines: 80 }, // 06 M4 exit gate
       },
     },
   },

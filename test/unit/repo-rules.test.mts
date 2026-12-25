@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { ESLint } from 'eslint';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../src/core/config.js';
+import { TRANSITIONS } from '../../src/core/pack.js';
+import { STATUSES } from '../../src/extension/state.js';
 
 interface Manifest {
   activationEvents?: string[];
@@ -202,5 +204,32 @@ describe('extension inspections (SEC-05, SEC-13, SEC-14, SEC-17, SEC-18; TC-123;
     expect(names.filter((n) => SECRET_SETTING.test(n) && n !== 'cha.maxInputTokens')).toEqual([]);
     expect(names).toContain('cha.maxInputTokens');
     expect(['cha.apiKey', 'cha.geminiApiKey', 'cha.authorSalt', 'cha.token', 'cha.gemini.password'].filter((n) => SECRET_SETTING.test(n))).toHaveLength(5);
+  });
+});
+
+// CHA-78, CHA-89 (UC-06 3c, FR-29, FR-46; 04 sections 3.13.5 and 5.1.2): the manifest's menus against core's TRANSITIONS.
+describe('pack and question menus (CHA-78, CHA-89)', () => {
+  const menus = pkg.contributes?.menus as Record<string, { command: string; when: string }[]>;
+  /** The regex a when-clause tests `key` against (no `/` inside: the when-clause lexer would end it there). */
+  const whenRegex = (when: string, key: string) => new RegExp(new RegExp(`${key} =~ /([^/]*)/`).exec(when)![1]!);
+  const TO: Record<string, string> = { 'cha.question.answer': 'answered', 'cha.question.escalate': 'escalated', 'cha.question.drop': 'dropped' };
+
+  it.each(STATUSES)('a %s question offers exactly the transitions core allows from it', (s) => {
+    const offered = menus['view/item/context']!.filter((m) => m.when.includes('view == cha.questions') && whenRegex(m.when, 'viewItem').test(`question.${s}`));
+    expect(offered.map((m) => TO[m.command]).sort()).toEqual([...TRANSITIONS[s]].sort());
+  });
+
+  it('the question commands are hidden from the Command Palette (they need a tree element)', () => {
+    expect(menus.commandPalette!.filter((m) => m.when === 'false').map((m) => m.command).sort()).toEqual(Object.keys(TO).sort());
+  });
+
+  it('Approve shows in the title of a Markdown file in a <repoKey>.packs folder only', () => {
+    const [approve] = menus['editor/title']!.filter((m) => m.command === 'cha.pack.approve');
+    expect(approve!.when).toContain('resourceExtname == .md');
+    const re = whenRegex(approve!.when, 'resourceDirname');
+    expect(re.test('C:\\Users\\u\\AppData\\Roaming\\Code\\User\\globalStorage\\cha-local.cha\\0123456789abcdef.packs')).toBe(true);
+    expect(re.test('/home/u/.config/Code/User/globalStorage/cha-local.cha/0123456789abcdef.packs')).toBe(true);
+    expect(re.test('C:\\repo\\docs')).toBe(false);
+    expect(re.test('/home/u/0123456789abcdef.packs/sub')).toBe(false);
   });
 });

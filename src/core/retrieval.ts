@@ -5,7 +5,7 @@ import { normalize } from './embed';
 import { ftsQuery } from './ingest';
 import { embed } from './llm';
 import { outbound, type Policy } from './redact';
-import { ftsSearch, getChunks, loadVectors, type Database, type RepoRow, type StoredChunk } from './store';
+import { ftsSearch, getChunks, loadVectors, moduleChunkIds, type Database, type RepoRow, type StoredChunk } from './store';
 
 // 04 section 3.7 (all proposed).
 const LIST_SIZE = 20;
@@ -67,14 +67,23 @@ export function fuse<T extends ChunkKey>(fts: T[], vec: T[]): Fused<T>[] {
  * ponytail: vectors load from the database on every call, in the extension too (no vector cache: Week 3 E6, Week 4 F10).
  * Caching one snapshot's matrix, dropped on re-index, purge or deactivate (04 section 3.7), is the upgrade path if CHA-87's
  * loadVectors median exceeds 1 s.
+ * `module` (a pack summary, Week 5 P5) keeps both lists to that files.module; undefined leaves the search as it was.
+ * ponytail: loads every vector, then copies the module's rows; filter in loadVectors' SQL if a module pack on a large index is slow.
  */
 export async function search(db: Database, snapshot: RepoRow, question: string, policy: Policy, signal?: AbortSignal,
-    onRedactions?: (counts: Record<string, number>) => void):
+    onRedactions?: (counts: Record<string, number>) => void, module?: string):
     Promise<{ hits: Fused<StoredChunk>[]; ranked: Fused<StoredChunk>[]; redactions: Record<string, number> }> {
   const dim = snapshot.embed_dim;
-  const { ids, matrix } = await loadVectors(db, snapshot.id, { model: snapshot.embed_model, dim, prefixVersion: snapshot.embed_prefix_version });
+  let { ids, matrix } = await loadVectors(db, snapshot.id, { model: snapshot.embed_model, dim, prefixVersion: snapshot.embed_prefix_version });
+  if (module !== undefined) {
+    const keep = moduleChunkIds(db, snapshot.id, module);
+    const rows = [...ids.keys()].filter((r) => keep.has(ids[r]!));
+    const kept = new Float32Array(rows.length * dim);
+    rows.forEach((r, k) => kept.set(matrix.subarray(r * dim, (r + 1) * dim), k * dim));
+    [ids, matrix] = [Int32Array.from(rows, (r) => ids[r]!), kept];
+  }
   const match = ftsQuery(question);
-  const ftsIds = match === '' ? [] : ftsSearch(db, snapshot.id, match, LIST_SIZE);
+  const ftsIds = match === '' ? [] : ftsSearch(db, snapshot.id, match, LIST_SIZE, module);
   let vecIds: number[] = [];
   let redactions: Record<string, number> = {};
   if (ids.length > 0) {

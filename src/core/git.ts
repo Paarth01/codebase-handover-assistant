@@ -233,3 +233,41 @@ export async function lsTree(root: string, sha: string): Promise<TreeEntry[]> {
     return { mode, type, oid, size: size === '-' ? null : Number(size), path: rec.slice(tab + 1) };
   });
 }
+
+/** How a path changed between two commits (FR-31). `type`: git's T, a file that became a symlink or a submodule. */
+export type Change = { kind: 'modified' } | { kind: 'type' } | { kind: 'deleted' } | { kind: 'renamed'; newPath: string };
+
+/**
+ * ADR-010 (04 section 3.11.4 step 2): each path that differs between two commits, keyed by its path at `from`:
+ * `git diff -z --name-status -M <from> <to> --`. Records are "<status>\0<path>\0", and for R<score> "<old>\0<new>\0"
+ * (checked on the content fixture, Week 5). Added paths are skipped: nothing at `from` cited them. A tree diff between
+ * commits never touches the work tree (ADR-009). Paths are decoded as UTF-8 (lsTree's ceiling).
+ * ponytail: git's rename limit (diff.renameLimit) can report a large rename as D + A, giving file_deleted instead of
+ * file_moved (still stale); raise the limit with a per-call -c if that shows up.
+ */
+export async function changedFiles(root: string, from: string, to: string): Promise<Map<string, Change>> {
+  requireSha(from);
+  requireSha(to);
+  let out: string;
+  try {
+    out = (await git(root, ['diff', '-z', '--name-status', '-M', from, to, '--'])).toString('utf8');
+  } catch (e) {
+    // git exits 128 for an object it cannot find: the clone lacks one of the commits (04 section 5.4).
+    if (e instanceof GitError && e.exitCode === 128) {
+      throw new ChaError('invalid', 'sha_not_found', `Commit ${from} or ${to} is not readable in ${root}: pass --repo with a clone that has both.`);
+    }
+    throw e;
+  }
+  const changes = new Map<string, Change>();
+  const fields = out.split('\0');
+  for (let i = 0; i + 1 < fields.length;) {
+    const status = fields[i++]!;
+    const path = fields[i++]!;
+    if (status === 'M') changes.set(path, { kind: 'modified' });
+    else if (status === 'T') changes.set(path, { kind: 'type' });
+    else if (status === 'D') changes.set(path, { kind: 'deleted' });
+    else if (/^R\d*$/.test(status)) changes.set(path, { kind: 'renamed', newPath: fields[i++]! });
+    else if (status !== 'A') throw new Error(`Unexpected git diff record: ${JSON.stringify(status.slice(0, 20))}`);
+  }
+  return changes;
+}
