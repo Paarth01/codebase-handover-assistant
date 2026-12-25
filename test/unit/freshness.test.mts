@@ -4,12 +4,12 @@
 // as recheck.test.mts), stored claims from the real validator, a scratch copy of the fixture repository per test. No evaluation
 // repository, no key, no network: a recheck calls no model.
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { applyEdit, EDIT_TYPES, eligible, main, score, type EditType } from '../../eval/freshness.js';
-import { ROOT } from '../../eval/study_protocol.js';
+import { ROOT, sha256 } from '../../eval/study_protocol.js';
 import { decode, splitLines } from '../../src/core/ingest.js';
 import { mulberry32 } from '../../src/core/secret-samples.js';
 import { insertQaLog, open, type Database, type RepoRow } from '../../src/core/store.js';
@@ -343,6 +343,89 @@ describe('T12 end to end on a copy of the content fixture (TC-141 (a); 05 4.5 (a
     const picks = (out: string) => json<PlanFile>(join(out, 'plan.json')).edits.map((e) => [e.target, e.params]);
     expect(picks(outs[2]!)).not.toEqual(picks(outs[0]!));
   });
+});
+
+describe('sampling: one citation at a time, a claim with the fewest edits first (05 4.5 (a); 07 CHA-62)', () => {
+  it('a claim\'s two citations ranked before another claim\'s: every type takes both claims, never the first one twice', async () => {
+    const db = copy();
+    const ab = await answer(db, [[A, B]]);
+    const c = await answer(db, [[C]]);
+    // Seed 5's first three draws, insert_above's sort keys in the candidates' path order (A, C, B), rank A and B before C.
+    const r = mulberry32(5);
+    const [ra, rc, rb] = [r(), r(), r()];
+    expect(rc).toBeGreaterThan(Math.max(ra, rb));
+    const out = join(dir, 'sample-out');
+    const planned = await run('plan', '--db', db, '--sha', P, '--clone', scratch('sample-clone'), '--out', out, '--seed', '5', '--per-type', '2');
+    expect(planned.code, planned.err).toBe(0);
+    const plan = json<PlanFile>(join(out, 'plan.json'));
+    expect(plan.pool).toMatchObject({ eligible: 3, eligible_claims: 2 });
+    expect(plan.sampled_claims).toBe(2);
+    for (const t of EDIT_TYPES.filter((x) => x !== 'edit_cited_outside_quote')) { // A, B and C have no cited line outside the quote
+      expect(plan.edits.filter((e) => e.type === t).map((e) => e.target.id).sort((x, y) => x - y), t).toEqual([ab, c]);
+    }
+  });
+});
+
+describe('what plan and score never write: the index, and a results.partial.json that is not an earlier one', () => {
+  it('the index is opened read only: an answer still in its WAL is read, and the file and its WAL stay byte-identical', async () => {
+    const src = copy();
+    await answer(src, [[A]]);
+    const idx = join(dir, 'wal-left.sqlite');
+    const hold = open(src, { create: false }); // while it is open, another connection's close does not checkpoint
+    try {
+      await answer(src, [[C]]);
+      copyFileSync(src, idx);
+      copyFileSync(`${src}-wal`, `${idx}-wal`); // as a crash leaves it, or the extension holding the index open
+    } finally {
+      hold.close();
+    }
+    const bytes = () => [idx, `${idx}-wal`].map((f) => sha256(readFileSync(f)));
+    const before = bytes();
+    const clone = scratch('wal-clone');
+    const out = join(dir, 'wal-out');
+    const planned = await run('plan', '--db', idx, '--sha', P, '--clone', clone, '--out', out, '--per-type', '1');
+    expect(planned.code, planned.err).toBe(0);
+    expect(json<PlanFile>(join(out, 'plan.json')).pool.rows).toBe(2); // the answer only in the WAL is in the pool
+    importEdits(clone, out);
+    const scored = await run('score', '--db', idx, '--clone', clone, '--out', out);
+    expect(scored.code, scored.err).toBe(0);
+    expect(bytes()).toEqual(before); // a read-write close would have checkpointed the WAL into the file and deleted it
+  }, 120_000);
+
+  it('a link to the index (hard or symbolic), or --db naming results.partial.json, is refused before scoring; an earlier one is replaced', async () => {
+    const db = copy();
+    await fill(db);
+    const clone = scratch('partial-clone');
+    const out = join(dir, 'partial-out');
+    expect((await run('plan', '--db', db, '--sha', P, '--clone', clone, '--out', out, '--per-type', '1')).code).toBe(0);
+    importEdits(clone, out);
+    const { kind, id } = json<PlanFile>(join(out, 'plan.json')).edits[0]!.target;
+    withDb(db, (d) => d.prepare(`DELETE FROM ${kind === 'pack' ? 'packs' : 'qa_log'} WHERE id = ?`).run(id)); // the recheck stage fails
+    const partial = join(out, 'results.partial.json');
+    const scoreWith = (file: string) => run('score', '--db', file, '--clone', clone, '--out', out);
+    const before = sha256(readFileSync(db));
+    linkSync(db, partial);
+    expect(codeOf(await scoreWith(db)), 'hard link').toEqual([2, 'file_exists']);
+    rmSync(partial);
+    let symlinked = true;
+    try {
+      symlinkSync(db, partial, 'file');
+    } catch {
+      symlinked = false; // Windows without the symlink privilege: the hard link covers the check
+    }
+    if (symlinked) {
+      expect(codeOf(await scoreWith(db)), 'symlink').toEqual([2, 'file_exists']);
+      rmSync(partial);
+    }
+    copyFileSync(db, partial);
+    expect(codeOf(await scoreWith(partial)), '--db naming it').toEqual([2, 'file_exists']);
+    expect(sha256(readFileSync(partial))).toBe(before);
+    rmSync(partial);
+    expect(sha256(readFileSync(db))).toBe(before);
+    expect(query(db, 'SELECT count(*) AS n FROM repos')).toEqual([{ n: 1 }]); // still a database
+    for (let i = 0; i < 2; i++) expect(codeOf(await scoreWith(db))).toEqual([2, 'plan_mismatch']); // the second replaces the first's file
+    expect(json<{ tool: string; complete: boolean }>(partial)).toMatchObject({ tool: 'freshness', complete: false });
+  }, 120_000);
 });
 
 describe('the scratch-clone guard and argument checks (TC-141 (b)): exit 2, nothing written', () => {

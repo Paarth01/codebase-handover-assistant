@@ -6,7 +6,7 @@
 // JSON strings and never printed (SEC-05). Judge scores exist only beside Cohen's kappa against the human labels.
 import { basename } from 'node:path';
 import { Ajv } from 'ajv';
-import { RETRY_NOTE, type AskResult } from '../src/core/answer';
+import { overBudget, RETRY_NOTE, type AskResult } from '../src/core/answer';
 import { ChaError } from '../src/core/config';
 import { cassetteKey as canonicalSha256, generateJson } from '../src/core/llm';
 import { outbound, promptNonce, redact, scrub, wrap, wrapQuestion, type Excerpt, type Policy } from '../src/core/redact';
@@ -184,11 +184,20 @@ export function judgePrompt(sha: string, question: string, claims: AskResult['cl
 
 const sameIds = (got: string[], want: string[]) => got.length === want.length && new Set(got).size === got.length && got.every((x) => want.includes(x));
 
+export interface JudgeOptions {
+  maxInputTokens: number; // cha.maxInputTokens (NFR-03)
+  log: (line: string) => void;
+  sent?: (item: JudgeItem, prompt: string) => void; // called with the exact text before each call (SEC-10: cha.ts's sent log)
+}
+
 /**
  * One answer (05:414-421; Q7): one retry for output that is not JSON for the schema, as answer.ts; IDs that differ from the
  * input fail at once. A policy refusal is rethrown (it stops the run); any other error is recorded and the run goes on.
+ * NFR-03: a prompt over the budget, retry note included (answer.ts's overBudget), is never sent: error prompt_too_long.
+ * A line cited by several claims repeats (worst case 8 claims x 3 citations x 60 lines), so the in-budget answer context
+ * does not bound it.
  */
-async function judgeOne(item: JudgeItem, policy: Policy): Promise<JudgedAnswer> {
+async function judgeOne(item: JudgeItem, policy: Policy, o: JudgeOptions): Promise<JudgedAnswer> {
   const a: JudgedAnswer = {
     row: item.row, eval_run: item.eval_run, qa_id: item.qa_id, question_id: item.question_id, at: Date.now(), attempts: 0, tokens_in: null,
     tokens_out: null, redactions: {}, status: 'error', error: null, f: null, h: null, claims: [],
@@ -201,7 +210,9 @@ async function judgeOne(item: JudgeItem, policy: Policy): Promise<JudgedAnswer> 
     const { text: q, counts: qCounts } = await redact(item.question, null);
     const { texts: [sent = ''], counts } = await outbound([judgePrompt(item.sha, q, item.claims)], policy); // gate, second pass
     for (const [rule, k] of [...Object.entries(qCounts), ...Object.entries(counts)]) a.redactions[rule] = (a.redactions[rule] ?? 0) + k;
+    if (overBudget(sent, o.maxInputTokens)) return { ...a, error: 'prompt_too_long' };
     const call = async (p: string) => {
+      o.sent?.(item, p);
       const r = await generateJson(p, JUDGE_SCHEMA);
       a.attempts += r.attempts;
       if (r.tokensIn !== undefined) a.tokens_in = (a.tokens_in ?? 0) + r.tokensIn;
@@ -233,17 +244,17 @@ async function judgeOne(item: JudgeItem, policy: Policy): Promise<JudgedAnswer> 
 }
 
 /**
- * Judges each item in order, one log line each (ids and status only, no text).
+ * Judges each item in order, one log line each (ids, status and error code only, no text).
  * ponytail: one call at a time; a small pool if live judging of more than about 100 answers is too slow.
- * ponytail: no input-budget check. Cited lines are a subset of the in-budget answer context, but a line cited by several
- * claims repeats (worst case 8 claims x 3 citations x 60 lines); answer.ts's overBudget first, if a judge prompt is refused.
+ * ponytail: an over-budget answer is refused, not shortened; sharing repeated citations in the prompt if real answers hit it
+ * (a change to the frozen prompt).
  * ponytail: reasons are kept at any length (Gemini ignores maxLength, D12).
  */
-export async function judgeAll(items: JudgeItem[], policy: Policy, log: (line: string) => void): Promise<JudgedAnswer[]> {
+export async function judgeAll(items: JudgeItem[], policy: Policy, o: JudgeOptions): Promise<JudgedAnswer[]> {
   const out: JudgedAnswer[] = [];
   for (const item of items) {
-    const a = await judgeOne(item, policy);
-    log(`event=judge row=${a.row} qa_id=${a.qa_id} status=${a.status} attempts=${a.attempts}`);
+    const a = await judgeOne(item, policy, o);
+    o.log(`event=judge row=${a.row} qa_id=${a.qa_id} status=${a.status} attempts=${a.attempts}${a.error ? ` error=${a.error}` : ''}`);
     out.push(a);
   }
   return out;
@@ -298,6 +309,12 @@ export function faithfulness(answers: readonly Pick<JudgedAnswer, 'status' | 'f'
   return a.verdict === 'usable' && fs.length > 0 ? { answers: fs.length, mean: fs.reduce((s, x) => s + x, 0) / fs.length } : null;
 }
 
+/** What to do about an incomplete run: a prompt over the budget is deterministic and fails again on a rerun (NFR-03). */
+export function incompleteAdvice(r: { run: Pick<JudgeResults['run'], 'max_input_tokens'>; answers: readonly Pick<JudgedAnswer, 'error'>[] }): string {
+  const tooLong = r.answers.filter((a) => a.error === 'prompt_too_long').length;
+  return tooLong > 0 ? `${tooLong} prompts are over CHA_MAX_INPUT_TOKENS (${r.run.max_input_tokens}): raise it, then rerun` : 'rerun it';
+}
+
 /**
  * ponytail: no metrics hash pinned in CI for judge results; tests compare replay with record. A canonicalSha256 over
  * `answers` and `agreement`, as NFR-05 does for metrics, if CI should replay committed judge cassettes.
@@ -307,6 +324,8 @@ export interface JudgeResults {
     mode: 'record' | 'replay'; provider: string; judge_model: string; generation_models: string[]; temperature: 0; questions_file: string;
     questions_sha256: string; key_sha256: string; labels_sha256: string; cassette_dir: string; cha_commit: string; node: string;
     started_at: number; finished_at: number;
+    run_id: string; sent_log: string | null; // record: every prompt, appended before its call (SEC-10); replay sends nothing
+    max_input_tokens: number; // NFR-03's budget the run judged under: a replay under another one gives other prompt_too_long errors
   };
   constants: { thresholds: readonly number[]; kappa_min: number; min_answers: number; max_failure_share: number };
   answers: JudgedAnswer[];

@@ -111,7 +111,8 @@ interface Stats {
 /**
  * 05 metric 16 for every snapshot of one database file. A resumed index (ingest.ts resets stats per run; a resumed embed starts
  * at the embedded count) has fewer embedding calls than a full embed's ceil(embedded / batch). ponytail: detects a resumed embed
- * only; a stats history per run is the upgrade.
+ * only (a run cancelled before its embed leaves no trace, so T15 trusts the stage total only for Missed); a stats history per
+ * run is the upgrade.
  */
 function indexRows(db: Database, no: number, file: string, evaluated?: number): IndexRow[] {
   return listSnapshots(db).map((s) => {
@@ -169,11 +170,15 @@ function targets(stem: string, cha: { run: Run; replies: Replies } | undefined, 
   const { p50, p95 } = cha.run.timing.aggregates.total;
   const r = cha.replies;
   const total = ix.total_ms;
+  // 05 4.6, resumed index: the stage times cover the last run only, and a run cancelled before its embed is not detected
+  // (indexRows). So the stage total alone decides only Missed; Met needs the wall time (first start to ready) within 30
+  // minutes; otherwise the time outside every stage may be an earlier run, so Not run with both bounds.
+  const bounds = `lower bound ${sec(total)} s, upper bound (wall time) ${sec(ix.wall_ms)} s`;
   const t15: [Status, string | null] = total === null ? ['not_run', 'no stage durations recorded']
     : total > T15_MS ? ['missed', `limiting stage: ${ix.limiting_stage}${ix.resumed ? ' (index resumed: the stage times are a lower bound)' : ''}`]
-      : !ix.resumed ? ['met', null]
-        : ix.wall_ms <= T15_MS ? ['met', 'index resumed: met on the wall time, an upper bound']
-          : ['not_run', `index resumed: the stage times cover the last run only; lower bound ${sec(total)} s, upper bound (wall time) ${sec(ix.wall_ms)} s`];
+      : ix.wall_ms <= T15_MS ? ['met', ix.resumed ? 'index resumed: met on the wall time, an upper bound' : null]
+        : ['not_run', `${ix.resumed ? 'index resumed: the stage times cover the last run only'
+          : 'wall time over 30 minutes: the stage times may cover only the last run of a resumed index'}; ${bounds}`];
   const replies = r.counted + r.unknown;
   const t16: [Status, string | null] = r.over > 0 ? ['missed', null] : replies === 0 ? ['not_run', 'no generation reply']
     : r.unknown > 0 ? ['not_run', `${r.unknown} of ${replies} replies have no token count`] : ['met', null];

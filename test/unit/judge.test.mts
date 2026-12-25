@@ -7,11 +7,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ajv } from 'ajv';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { agreement, judgeAll, judgePrompt, type JudgedAnswer, type JudgeItem, type JudgeResults } from '../../eval/judge.js';
+import { agreement, incompleteAdvice, judgeAll, judgePrompt, type JudgedAnswer, type JudgeItem, type JudgeResults } from '../../eval/judge.js';
 import * as runEval from '../../eval/run_eval.js';
 import * as analysis from '../../eval/study_analysis.js';
 import { main } from '../../src/cli/cha.js';
-import { RETRY_NOTE, type AskResult } from '../../src/core/answer.js';
+import { CHARS_PER_TOKEN, RETRY_NOTE, type AskResult } from '../../src/core/answer.js';
 import { parseConfig } from '../../src/core/config.js';
 import { configure } from '../../src/core/llm.js';
 import { policyFor, promptNonce, redact } from '../../src/core/redact.js';
@@ -132,7 +132,7 @@ describe('judgeAll output rules (05:414-421; Q7)', () => {
     prompts = [];
     stubGemini({ onCall: (c) => prompts.push(c.texts[0]!), generate: () => replies[Math.min(prompts.length, replies.length) - 1]! });
     const log: string[] = [];
-    const [a] = await judgeAll([item], policy, (l) => log.push(l));
+    const [a] = await judgeAll([item], policy, { maxInputTokens: cfg.maxInputTokens, log: (l) => log.push(l) });
     return { a: a!, log };
   };
   beforeAll(() => configure(cfg, fakeKey(), 'live', join(dir, 'no-cassettes')));
@@ -162,10 +162,29 @@ describe('judgeAll output rules (05:414-421; Q7)', () => {
   });
 
   it('a policy refusal stops the run (rethrown, as runQuestions); a provider error is recorded and the run goes on', async () => {
-    await expect(judgeAll([item], policyFor({ ...cfg, blockCloud: true }, 'public'), () => undefined)).rejects.toMatchObject({ code: 'cloud_blocked' });
+    const quiet = { maxInputTokens: cfg.maxInputTokens, log: () => undefined };
+    await expect(judgeAll([item], policyFor({ ...cfg, blockCloud: true }, 'public'), quiet)).rejects.toMatchObject({ code: 'cloud_blocked' });
     stubGemini({ fail: () => new Response('{"error":{"code":400}}', { status: 400, headers: { 'content-type': 'application/json' } }) });
-    const [a] = await judgeAll([item], policy, () => undefined);
+    const [a] = await judgeAll([item], policy, quiet);
     expect([a!.status, a!.error, a!.f]).toEqual(['error', 'provider_error', null]);
+  });
+
+  it('NFR-03: a judge prompt over cha.maxInputTokens, retry note included, is never sent: that answer is an error, prompt_too_long', async () => {
+    // 8 claims citing one 60-line excerpt of about 8,000 characters: the answer's context holds it once, the judge prompt 8 times.
+    const lines = Array.from({ length: 60 }, (_, i) => `line ${String(i).padStart(2, '0')} ${'x'.repeat(125)}`);
+    const big: JudgeItem = { ...item, labels: null, claims: Array.from({ length: 8 }, (_, i) => ({ text: `claim ${i + 1} SUP`, citations: [cite('Big.java', 1, lines)] })) };
+    const need = Math.ceil((judgePrompt(SHA, item.question, big.claims) + RETRY_NOTE).length / CHARS_PER_TOKEN); // as answer.ts's buildPrompt
+    expect(need).toBeGreaterThan(cfg.maxInputTokens);
+    prompts = [];
+    stubGemini({ onCall: (c) => prompts.push(c.texts[0]!), generate: (p) => scripted(p) });
+    const log: string[] = [];
+    const judge = async (maxInputTokens: number) => (await judgeAll([big], policy, { maxInputTokens, log: (l) => log.push(l) }))[0]!;
+    for (const max of [cfg.maxInputTokens, need - 1]) {
+      expect(await judge(max)).toMatchObject({ status: 'error', error: 'prompt_too_long', attempts: 0, tokens_in: null, claims: [] });
+    }
+    expect([prompts.length, log[0]]).toEqual([0, 'event=judge row=r001 qa_id=1 status=error attempts=0 error=prompt_too_long']);
+    expect(await judge(need)).toMatchObject({ status: 'judged', attempts: 1, f: 1 });
+    expect(prompts).toHaveLength(1);
   });
 });
 
@@ -221,6 +240,12 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
   const judgeArgs = (o: { out: string; db?: string; key?: string; labels?: string }) =>
     ['eval', '--judge', '--db', o.db ?? dbFile, '--questions', qFile, '--key', o.key ?? keyFile, '--labels', o.labels ?? goodLabels, '--out', o.out];
   const results = (file: string) => JSON.parse(readFileSync(file, 'utf8')) as JudgeResults;
+  type Sent = { run_id: string; at: number; row: string; eval_run: string; qa_id: number; question_id: string; prompt: string };
+  /** The sent log beside a results file: its header line, then one record per prompt. */
+  const sentLog = (out: string) => {
+    const [header, ...records] = readFileSync(out.replace(/\.json$/, '.sent.jsonl'), 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    return { header: header!, records: records as Sent[] };
+  };
   const file = (name: string, text: string) => { const f = join(dir, name); writeFileSync(f, text); return f; };
   const keyCsv = (rows: [string, string, string, number | string, string?][]) =>
     runEval.csv([KEY_HEADER, ...rows.map(([row, condition, qid, qaId, sha]) => [row, 'ABC', condition, RUN, qaId, qid, sha ?? questionsSha])]);
@@ -228,10 +253,10 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     runEval.csv([['row', 'claim', 'support', 'notes'], ...rowsOf.flatMap((id) => claimsOf(id).map((_, k) => [`r${id.slice(1).padStart(3, '0')}`, k + 1, label(id), 'n']))]);
   let fetches = 0;
   const offline = () => { fetches = 0; noNetwork(() => fetches++); };
-  let recorded: GeminiCall[] = [];
+  const recorded: GeminiCall[] = [];
   let recordRun: Awaited<ReturnType<typeof cha>>;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     const q = (id: string, type = 'locate') => JSON.stringify({ id, question: questionOf(id), answerable: type !== 'unanswerable', type, repo_url: 'https://example.invalid/r' });
     qFile = file('judge_v1.jsonl', [...QIDS.map((id) => q(id)), q('R1', 'unanswerable'), q('R2', 'unanswerable'), q('N1'), q('N2'), q('X1')].join('\n'));
     questionsSha = runEval.loadQuestions(qFile).sha256;
@@ -261,13 +286,18 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
       ['r033', 'cha', 'R1', ids.get('R1')!], ['r034', 'cha', 'R2', ids.get('R2')!], ['r035', 'no_retrieval', 'N1', ids.get('N1')!], ['r036', 'no_retrieval', 'N2', ids.get('N2')!]]));
     goodLabels = file('judge_good.csv', labelsCsv(GOOD).replace(/\r\n$/, '\r\n"r035","1","no","ignored"\r\n'));
     poorLabels = file('judge_poor.csv', labelsCsv(POOR));
+    // The one record run: J7 checks it; J8, J10, J13, J14 and the pooled-run test read its calls or replay its cassettes,
+    // so each of them also runs alone (vitest -t).
+    stubGemini({ onCall: (c) => recorded.push(c), generate: (p) => scripted(p) });
+    try {
+      recordRun = await cha([...judgeArgs({ out: join(dir, 'record.json') }), '--json'], RECORD(cassettes()));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('J7 record writes the results file and one cassette per answer; replay with no key and no network regenerates it (05:453)', async () => {
-    recorded = [];
-    stubGemini({ onCall: (c) => recorded.push(c), generate: (p) => scripted(p) });
     const out = join(dir, 'record.json');
-    recordRun = await cha([...judgeArgs({ out }), '--json'], RECORD(cassettes()));
     expect(recordRun.code, recordRun.err).toBe(0);
     const rec = results(out);
     expect(rec.run).toMatchObject({ mode: 'record', provider: 'gemini', judge_model: 'fixture-judge-model', generation_models: ['fixture-gen-model'], temperature: 0,
@@ -290,6 +320,13 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     for (const f of files) {
       expect((JSON.parse(readFileSync(join(cassettes(), f), 'utf8')) as { request: object }).request).toMatchObject({ op: 'generate', model: 'fixture-judge-model', temperature: 0 });
     }
+    // SEC-10: every prompt sent is in the sent log beside the results file, which names it, with the run and the answer.
+    const sent = sentLog(out);
+    expect(rec.run.sent_log).toMatch(/record\.sent\.jsonl$/);
+    expect(sent.header).toMatchObject({ run_id: rec.run.run_id, results: expect.stringMatching(/record\.json$/) as unknown, mode: 'record',
+      judge_model: 'fixture-judge-model', key_sha256: rec.run.key_sha256, labels_sha256: rec.run.labels_sha256 });
+    expect(sent.records.map((x) => [x.run_id, x.row, x.eval_run, x.qa_id, x.question_id, typeof x.at, x.prompt]))
+      .toEqual(rec.answers.map((a, i) => [rec.run.run_id, a.row, RUN, a.qa_id, a.question_id, 'number', recorded[i]!.texts[0]]));
 
     offline();
     const out2 = join(dir, 'replay.json');
@@ -298,7 +335,9 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     const again = results(out2);
     const strip = (r: JudgeResults) => r.answers.map((a) => ({ ...a, at: 0 }));
     expect([again.run.mode, strip(again), again.agreement, again.faithfulness]).toEqual(['replay', strip(rec), rec.agreement, rec.faithfulness]);
-    for (const text of [allText(cassettes()), readFileSync(out, 'utf8'), readFileSync(out2, 'utf8'), recordRun.out, recordRun.err, rep.out, rep.err]) {
+    expect([again.run.sent_log, existsSync(join(dir, 'replay.sent.jsonl'))]).toEqual([null, false]); // replay sends nothing
+    for (const text of [allText(cassettes()), readFileSync(out, 'utf8'), readFileSync(out2, 'utf8'), readFileSync(join(dir, 'record.sent.jsonl'), 'utf8'),
+      recordRun.out, recordRun.err, rep.out, rep.err]) {
       expect(text).not.toContain(KEY);
     }
   });
@@ -411,6 +450,7 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     ['one answer under two key rows', () => ({ key: file('k5.csv', keyCsv([['r001', 'cha', 'J01', ids.get('J01')!], ['r002', 'cha', 'J01', ids.get('J01')!]])) }), 'bad_grade_file'],
     ['a key row on an error row (no output)', () => ({ key: file('k6.csv', keyCsv([['r001', 'cha', 'X1', ids.get('X1')!]])) }), 'bad_grade_file'],
     ['an --out that exists (never overwritten)', () => ({ out: file('exists.json', '{}') }), 'file_exists'],
+    ['in record, a sent log beside --out that exists', () => { file('taken.sent.jsonl', ''); return { out: join(dir, 'taken.json'), env: { CHA_LLM_MODE: 'record', GEMINI_API_KEY: KEY } }; }, 'file_exists'],
     ['an --out inside the snapshot\'s repo_root (05 3.7)', () => ({ out: join(root, 'x.json') }), 'bad_argument'],
     ['CHA_CASSETTE_DIR inside the snapshot\'s repo_root', () => ({ env: { CHA_CASSETTE_DIR: join(root, 'cassettes') } }), 'bad_argument'],
     ['--judge with --from-log', () => ({ extra: ['--from-log', RUN] }), 'bad_argument'],
@@ -476,6 +516,14 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     expect(results(join(dir, 'poor2.json')).agreement.thresholds[0]!.kappa).toBeCloseTo(0.4286, 3);
   });
 
+  it('J14b an incomplete run with prompts over the budget is told to raise CHA_MAX_INPUT_TOKENS (a rerun alone fails again); other errors, to rerun', () => {
+    const answer = (error: string | null) => ({ error }) as JudgeResults['answers'][number];
+    const run = { max_input_tokens: 1000 } as JudgeResults['run'];
+    expect(incompleteAdvice({ run, answers: [answer('prompt_too_long'), answer('provider_error'), answer('prompt_too_long'), answer(null)] }))
+      .toBe('2 prompts are over CHA_MAX_INPUT_TOKENS (1000): raise it, then rerun');
+    expect(incompleteAdvice({ run, answers: [answer('provider_error'), answer(null)] })).toBe('rerun it');
+  });
+
   it('J14 an error mid-run: that answer is an error, the run incomplete and unusable, exit 1, the file still written', async () => {
     stubGemini({
       generate: (p) => scripted(p),
@@ -488,6 +536,7 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     expect([res.complete, res.answers[4]!.status, res.answers[4]!.error, res.agreement.errors, res.agreement.reasons[0], res.faithfulness])
       .toEqual([false, 'error', 'provider_error', 1, 'incomplete', null]);
     expect(r.err).toContain('cha: the judge run is incomplete (1 errors): rerun it; its verdict is unusable.');
+    expect(res.run.max_input_tokens).toBe(12_000); // the budget the run judged under, so a replay can match it (PR #94 review)
 
     const copy = join(dir, 'missing-one');
     cpSync(cassettes(), copy, { recursive: true });
@@ -498,6 +547,38 @@ describe('cha eval --judge on hand-inserted rows (FR-38, TC-102; SEC-03, SEC-05,
     const rep = await cha(judgeArgs({ out: out2 }), REPLAY(copy));
     expect([rep.code, fetches]).toEqual([1, 0]);
     expect([results(out2).answers[6]!.status, results(out2).answers[6]!.error, results(out2).complete]).toEqual(['error', 'cassette_miss', false]);
+  });
+
+  it('SEC-10 sent log: when every cassette write fails after Gemini answered, each prompt sent is still on disk, attributed', async () => {
+    const calls: GeminiCall[] = [];
+    stubGemini({ onCall: (c) => calls.push(c), generate: (p) => scripted(p) });
+    const out = join(dir, 'unwritten.json');
+    const r = await cha(judgeArgs({ out }), RECORD(file('not-a-folder', 'x'))); // CHA_CASSETTE_DIR names a file
+    expect(r.code).toBe(1);
+    const res = results(out);
+    expect([calls.length, res.answers.map((a) => [a.status, a.error])]).toEqual([32, times(32, ['error', 'internal_error'])]); // answered, not saved
+    const sent = sentLog(out);
+    expect(sent.records.map((x) => [x.run_id, x.row, x.qa_id, x.prompt])).toEqual(res.answers.map((a, i) => [res.run.run_id, a.row, a.qa_id, calls[i]!.texts[0]]));
+  });
+
+  it('SEC-10 sent log: a run interrupted during a call already has that prompt on disk, before any results file', async () => {
+    const out = join(dir, 'interrupted.json');
+    let release!: (e: Error) => void;
+    let reached!: () => void;
+    const atJ05 = new Promise<void>((r) => { reached = r; });
+    stubGemini({ generate: (p) => scripted(p) });
+    const answer = globalThis.fetch;
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => ((init.body as string).includes('J05 claim')
+      ? new Promise<Response>((_, reject) => { release = reject; reached(); }) : answer(url, init)));
+    const run = cha(judgeArgs({ out }), RECORD(join(dir, 'interrupted-cassettes')));
+    await atJ05; // J05's request is in flight: the process could stop here (Ctrl+C, a crash)
+    expect(existsSync(out)).toBe(false);
+    const sent = sentLog(out);
+    expect(sent.records.map((x) => [x.run_id, x.row])).toEqual(['r001', 'r002', 'r003', 'r004', 'r005'].map((row) => [sent.header.run_id, row]));
+    expect(sent.records.at(-1)!.prompt).toBe(recorded.find((c) => c.texts[0]!.includes('J05 claim'))!.texts[0]);
+    release(new Error('interrupted')); // not retried: J05 is an error and the run goes on
+    expect((await run).code).toBe(1);
+    expect([results(out).run.run_id, results(out).answers[4]!.error]).toEqual([sent.header.run_id, 'provider_error']);
   });
 
   /** A key of J03's row and an identical copy of it in another eval run (a pooled temperature-0 repeat): r001, r002. */

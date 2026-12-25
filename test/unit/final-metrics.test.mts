@@ -347,6 +347,14 @@ describe('F6 indexing table and T15 (NFR-02; 05 metric 16, Table 19)', () => {
     expect(f.summary([RUN]).targets.T15).toMatchObject({ status: 'missed', reason: expect.stringContaining('embed') as unknown });
   });
 
+  it('an undetected resume (a run cancelled before its embed): over 30 minutes of wall time is not run with both bounds, not met (05 4.6)', () => {
+    const f = f6();
+    f.stats({}, 1_000 + 3_000_000); // a full embed's 3 calls, so not detected; 50 minutes from first start to ready
+    const s = f.summary([RUN]);
+    expect([s.indexing[0]!.resumed, s.targets.T15.status]).toEqual([false, 'not_run']);
+    expect(s.targets.T15.reason).toMatch(/66\.5 s.*3000\.0 s/);
+  });
+
   it('misses over 30 minutes naming the limiting stage; not run without stage times', () => {
     const f = f6();
     f.stats({ stage_ms: { ...STAGE_MS, mine: 2_000_000 } }, 3_000_000);

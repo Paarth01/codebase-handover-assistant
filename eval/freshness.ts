@@ -14,14 +14,14 @@
 //   node dist/freshness.js score --db <index.sqlite> --clone <scratch clone> --out <folder>
 // llm.ts and web-tree-sitter are bundled through ingest.ts and pack.ts, but no model call or parser start is reachable from here.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, posix, relative, resolve } from 'node:path';
 import { ChaError, exitCode, isFullSha } from '../src/core/config';
 import { commitTimeMs, git, GitError, lsTree, repoRoot, resolveCommit, showBlob } from '../src/core/git';
 import { inside, realish as real } from '../src/core/pack';
 import { mulberry32 } from '../src/core/secret-samples';
-import { freshnessRows, listSnapshots, open } from '../src/core/store';
+import { Db, freshnessRows, listSnapshots } from '../src/core/store';
 import { findQuote, norm, okClaims, recheck, redactedLines, type Freshness, type StoredCitation } from '../src/core/validator';
 import { errorLine, ROOT, sha256, studyArgs } from './study_protocol';
 
@@ -175,11 +175,21 @@ export function score(rows: readonly Scored[]) {
 // The index and the scratch clone
 
 /**
+ * The student's index, read only: store.open's read-write handle would, closing last, checkpoint a WAL another connection left
+ * into the file (a read-only one may leave an empty -wal and -shm, which the next cha command removes, as store.purgePaths notes).
+ * ponytail: no schema check (store.open's): a file that is not a CHA index fails on its first query (exit 1).
+ */
+const readIndex = (file: string) => {
+  if (!existsSync(file)) throw new ChaError('not_found', 'not_indexed', 'Repository not indexed');
+  return new Db(file, { readOnly: true, timeout: 5_000 });
+};
+
+/**
  * The ready snapshots at s0 and their recheck rows (store.freshnessRows: cha answers and packs not superseded), without answers
  * outside an evaluation run (eval_run NULL: interactive asks; 05:518's pool is the cha run on the evaluation set and the packs).
  */
 function indexAt(dbFile: string, s0: string) {
-  const db = open(dbFile, { create: false });
+  const db = readIndex(dbFile);
   try {
     const snaps = listSnapshots(db).filter((s) => s.status === 'ready' && s.sha === s0).reverse();
     if (snaps.length === 0) throw new ChaError('not_found', 'no_snapshot', `No ready snapshot at ${s0} in ${basename(dbFile)}.`);
@@ -246,6 +256,22 @@ async function scratchClone(clone: string, original: string, out: string, phase:
 const refuseExisting = (...files: string[]) => {
   for (const f of files) if (existsSync(f)) throw new ChaError('invalid', 'file_exists', `${f} exists and is never overwritten.`);
 };
+/**
+ * score's results.partial.json may replace only an earlier one: a regular file with one link (no symlink, junction or hard link to
+ * the index or another file) holding a partial result. Anything else there, the index itself as --db too, is refused before scoring.
+ */
+const refuseUnlessPartial = (f: string) => {
+  const st = lstatSync(f, { throwIfNoEntry: false });
+  if (!st) return;
+  let earlier = false;
+  try {
+    const j = st.isFile() && st.nlink === 1 ? JSON.parse(readFileSync(f, 'utf8')) as { tool?: unknown; complete?: unknown } : undefined;
+    earlier = j?.tool === 'freshness' && j.complete === false;
+  } catch {
+    earlier = false;
+  }
+  if (!earlier) throw new ChaError('invalid', 'file_exists', `${f} exists and is not an earlier partial result (a link, the index or another file): it is never overwritten.`);
+};
 const quoted = (p: string) => `"${p.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n')}"`; // fast-import's C-style path quoting
 const dataBlock = (b: Buffer) => [Buffer.from(`data ${b.length}\n`), b, Buffer.from('\n')];
 
@@ -308,20 +334,27 @@ export async function plan(o: { db: string; sha: string; clone: string; out: str
   pool.eligible_claims = new Set(candidates.map((x) => claimKey(x.c.target))).size;
   if (candidates.length === 0) throw new ChaError('not_found', 'no_claims', `No stored claim at ${o.sha} is eligible (05:519): nothing to edit.`);
 
-  // One seeded stream: a sort key per candidate and type (claims not used by an earlier type first, 07's one edit per claim where the
-  // pool allows), then each edit's own draws, in order.
+  // One seeded stream: a sort key per candidate and type, then each edit's own draws, in order. Each type picks one citation at a
+  // time, of a claim with the fewest edits so far (earlier types and this type's earlier picks), lowest key first: 07's one edit per
+  // claim where the pool allows, and a claim reused only when no eligible claim with fewer edits is left.
+  // ponytail: a scan of the type's candidates per pick (per-type x pool); a heap if the pool ever reaches many thousands.
   const rand = mulberry32(o.seed);
   const short: string[] = [];
-  const used = new Set<string>();
+  const uses = new Map<string, number>();
+  const usesOf = (c: { target: Target }) => uses.get(claimKey(c.target)) ?? 0;
   const picked: { c: StoredCitation & { target: Target }; type: EditType }[] = [];
   for (const type of EDIT_TYPES) {
-    const chosen = candidates.filter((x) => x.types.includes(type)).map((x) => ({ c: x.c, used: used.has(claimKey(x.c.target)) ? 1 : 0, r: rand() }))
-      .sort((a, b) => a.used - b.used || a.r - b.r).slice(0, o.perType);
-    if (chosen.length < o.perType) short.push(`${type}: ${chosen.length} eligible citations, fewer than --per-type ${o.perType}`);
-    for (const { c } of chosen) picked.push({ c, type });
-    for (const { c } of chosen) used.add(claimKey(c.target));
+    const left = candidates.filter((x) => x.types.includes(type)).map((x) => ({ c: x.c, r: rand() }));
+    const n = Math.min(o.perType, left.length);
+    if (n < o.perType) short.push(`${type}: ${n} eligible citations, fewer than --per-type ${o.perType}`);
+    for (let j = 0; j < n; j++) {
+      const best = left.reduce((b, x, i) => ((usesOf(x.c) - usesOf(left[b]!.c) || x.r - left[b]!.r) < 0 ? i : b), 0);
+      const { c } = left.splice(best, 1)[0]!;
+      picked.push({ c, type });
+      uses.set(claimKey(c.target), usesOf(c) + 1);
+    }
   }
-  const sampledClaims = used.size;
+  const sampledClaims = uses.size;
   const warnings = [...(pool.eligible_claims < 60 ? [`only ${pool.eligible_claims} eligible claims, fewer than 60 (05:518, proposed)`] : []),
     ...(sampledClaims < 60 ? [`the edits target ${sampledClaims} distinct claims, fewer than 60 (07 CHA-62)`] : []), ...short];
 
@@ -369,7 +402,7 @@ export async function plan(o: { db: string; sha: string; clone: string; out: str
 // score
 
 export async function scoreRun(o: { db: string; clone: string; out: string }, say: (s: string) => void): Promise<void> {
-  const [planFile, resultsFile] = [join(o.out, 'plan.json'), join(o.out, 'results.json')];
+  const [planFile, resultsFile, partialFile] = [join(o.out, 'plan.json'), join(o.out, 'results.json'), join(o.out, 'results.partial.json')];
   let text: Buffer;
   let p: Plan;
   try {
@@ -380,6 +413,7 @@ export async function scoreRun(o: { db: string; clone: string; out: string }, sa
   }
   if (p?.version !== 1 || p.tool !== 'freshness' || !Array.isArray(p.edits)) throw new ChaError('invalid', 'bad_plan', `${planFile} is not a freshness plan (version 1).`);
   refuseExisting(resultsFile);
+  refuseUnlessPartial(partialFile);
   const { original } = indexAt(o.db, p.s0);
   const top = await scratchClone(o.clone, original, o.out, 'score', say);
 
@@ -411,7 +445,7 @@ export async function scoreRun(o: { db: string; clone: string; out: string }, sa
   const copy = join(work, 'index.sqlite');
   const results: (Scored & Record<string, unknown>)[] = [];
   try {
-    const db = open(o.db, { create: false });
+    const db = readIndex(o.db);
     try {
       db.prepare('VACUUM INTO ?').run(copy);
     } finally {
@@ -431,7 +465,8 @@ export async function scoreRun(o: { db: string; clone: string; out: string }, sa
         precondition: e.precondition, counts: r.counts });
     }
   } catch (err) {
-    writeFileSync(join(o.out, 'results.partial.json'), `${JSON.stringify({ version: 1, tool: 'freshness', complete: false, edits: results }, null, 2)}\n`);
+    rmSync(partialFile, { force: true }); // absent or an earlier one (refuseUnlessPartial); a new file is never written through a link
+    writeFileSync(partialFile, `${JSON.stringify({ version: 1, tool: 'freshness', complete: false, edits: results }, null, 2)}\n`, { flag: 'wx' });
     throw err;
   } finally {
     rmSync(work, { recursive: true, force: true, maxRetries: 5 });

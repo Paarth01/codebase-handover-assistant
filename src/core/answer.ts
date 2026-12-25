@@ -139,7 +139,7 @@ function renderNoRetrieval(sha: string, question: string, repoUrl: string | null
 }
 
 /** NFR-03: whether `prompt`, plus RETRY_NOTE, is over `maxInputTokens` at CHARS_PER_TOKEN characters a token. */
-const overBudget = (prompt: string, maxInputTokens: number) => Math.ceil((prompt + RETRY_NOTE).length / CHARS_PER_TOKEN) > maxInputTokens;
+export const overBudget = (prompt: string, maxInputTokens: number) => Math.ceil((prompt + RETRY_NOTE).length / CHARS_PER_TOKEN) > maxInputTokens;
 
 /**
  * NFR-03: the longest RRF-order prefix of `chunks` whose prompt, plus RETRY_NOTE, is within the budget. The nonce covers

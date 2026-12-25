@@ -1,5 +1,6 @@
 // Headless front end (04 sections 3.14, 5.3 and 5.4; FR-32). Arguments through node:util parseArgs (ADR-021).
-import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -7,7 +8,9 @@ import {
   baselineMismatch, BUILT_CONDITIONS, checkSha, checkSpans, computeResults, exportSheet, importGrades, loadQuestions, metricsSha256,
   runQuestions, type Condition, type Grades, type QuestionSet, type Results,
 } from '../../eval/run_eval';
-import { agreement, CONSTANTS, faithfulness, judgeAll, labelSummary, loadJudgeInput, type JudgeResults } from '../../eval/judge';
+import {
+  agreement, CONSTANTS, faithfulness, incompleteAdvice, judgeAll, labelSummary, loadJudgeInput, type JudgeOptions, type JudgeResults,
+} from '../../eval/judge';
 import {
   ChaError, checkQuestion, exitCode, isFullSha, llmModeFromEnv, parseConfig, saltFromEnv, settingsFromEnv, type Config,
 } from '../core/config';
@@ -505,7 +508,8 @@ function importCommand(set: QuestionSet, sheetValue: string, keyValue: string | 
  * FR-38 (05 section 4.3; CHA-63): the judge on the `cha` answers an FR-37 key names, against claim-level labels. Every check
  * comes before the egress notice and any model call (04 section 5.4). Record or replay only: every prompt sent is then in a
  * cassette (SEC-10), and replay regenerates the results with no key (05:453). The results file is new (wx), also when the
- * run is incomplete.
+ * run is incomplete. In record, each prompt is also appended, before its call, to a sent log beside the results file (new,
+ * wx), with the run id and the answer, so a failed cassette write or an interrupted run still leaves it attributable.
  */
 async function judgeCommand(set: QuestionSet, questionsFile: string, dbFile: string, v: { key?: string; labels?: string[]; out?: string },
     env: NodeJS.ProcessEnv): Promise<{ judged: JudgeResults; file: string }> {
@@ -519,6 +523,7 @@ async function judgeCommand(set: QuestionSet, questionsFile: string, dbFile: str
   if (mode === 'live') {
     throw new ChaError('invalid', 'bad_setting', 'CHA_LLM_MODE must be record or replay for --judge, so every prompt it sends is a cassette (05 section 4.3).');
   }
+  const sentLog = mode === 'record' ? newFile(undefined, '--out', '.jsonl', file.replace(/\.json$/, '.sent.jsonl')) : null;
   const startedAt = Date.now();
   const db = open(dbFile, { create: false });
   let input: ReturnType<typeof loadJudgeInput>;
@@ -546,18 +551,30 @@ async function judgeCommand(set: QuestionSet, questionsFile: string, dbFile: str
   // The judge model takes the generation model's place for this command, so it is the model called and the one in each
   // cassette key, with no change to llm.ts (Q10; a CLI process runs one command).
   startModel({ ...config, generationModel: config.judgeModel }, env);
-  const answers = await judgeAll(input.items, policy, (line) => process.stderr.write(`cha: ${clean(line)}\n`));
+  const runId = randomUUID();
+  mkdirSync(dirname(file), { recursive: true });
+  let sent: JudgeOptions['sent'];
+  if (sentLog !== null) {
+    const key = env.GEMINI_API_KEY!; // record: llm.configure refused a missing key
+    const line = (o: object) => `${JSON.stringify(o).replaceAll(key, '[REDACTED:api-key]')}\n`; // as llm.ts filters a cassette
+    writeFileSync(sentLog, line({ run_id: runId, started_at: startedAt, results: shown(file), mode, provider: config.provider, judge_model: config.judgeModel,
+      questions_sha256: set.sha256, key_sha256: input.key_sha256, labels_sha256: input.labels_sha256, max_input_tokens: config.maxInputTokens }), { flag: 'wx' });
+    // ponytail: appendFileSync survives an interrupted process, not a power cut (no fsync, as cassettes).
+    sent = (item, prompt) => appendFileSync(sentLog, line({ run_id: runId, at: Date.now(), row: item.row, eval_run: item.eval_run, qa_id: item.qa_id,
+      question_id: item.question_id, prompt }));
+  }
+  const answers = await judgeAll(input.items, policy, { maxInputTokens: config.maxInputTokens, log: (line) => process.stderr.write(`cha: ${clean(line)}\n`), sent });
   const agreed = agreement(answers);
   const judged: JudgeResults = {
     run: {
       mode, provider: config.provider, judge_model: config.judgeModel, generation_models: generation, temperature: 0, questions_file: shown(questionsFile),
       questions_sha256: set.sha256, key_sha256: input.key_sha256, labels_sha256: input.labels_sha256, cassette_dir: shown(cassettes),
-      cha_commit: await chaCommit(env), node: process.version, started_at: startedAt, finished_at: Date.now(),
+      cha_commit: await chaCommit(env), node: process.version, started_at: startedAt, finished_at: Date.now(), run_id: runId,
+      sent_log: sentLog && shown(sentLog), max_input_tokens: config.maxInputTokens,
     },
     constants: CONSTANTS, answers, not_judged: input.not_judged, ignored_label_rows: input.ignored_label_rows, agreement: agreed,
     faithfulness: faithfulness(answers, agreed), complete: agreed.errors === 0,
   };
-  mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify(judged, null, 2)}\n`, { flag: 'wx' });
   return { judged, file };
 }
@@ -713,7 +730,7 @@ function printJudge(r: JudgeResults, file: string, json: boolean): void {
       `results ${file}`,
     ].join('\n')}\n`));
   }
-  if (!r.complete) process.stderr.write(`cha: the judge run is incomplete (${a.errors} errors): rerun it; its verdict is unusable.\n`);
+  if (!r.complete) process.stderr.write(`cha: the judge run is incomplete (${a.errors} errors): ${incompleteAdvice(r)}; its verdict is unusable.\n`);
 }
 
 /** CHA-49: metric 3's counts next to its rate (05 section 3.8), and the second grader's kappa. */
