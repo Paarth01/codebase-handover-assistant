@@ -177,7 +177,7 @@ export async function readStatus(): Promise<Status> {
  * cassette folder is CHA_CASSETTE_DIR, which must be absolute here (the host's working folder is not CHA's), or
  * <globalStorageUri>/cassettes (never a working-folder path).
  * ponytail: record mode (a developer and test mode, env only) writes redacted prompts to the cassette folder, which Purge does
- * not delete (design F2; README); refusing record outside Development and Test extensionMode is the upgrade path.
+ * not delete (design F2; docs/DEVELOPMENT.md); refusing record outside Development and Test extensionMode is the upgrade path.
  */
 export async function modelMode(): Promise<{ mode: LlmMode; dir: string }> {
   const { ChaError, llmModeFromEnv } = await import('../core/config.js');

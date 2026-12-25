@@ -19,8 +19,8 @@ which results it invalidates (05 section 3.6).
 ## Writing `dev_v1.jsonl`
 
 1. **Pin PetClinic (CHA-09).** `git clone -c core.autocrlf=false https://github.com/spring-projects/spring-petclinic <pc>`,
-   pick a commit and record its full 40-character SHA (`git -C <pc> rev-parse HEAD`) in the root README. Every line of
-   the file uses that one `repo_url` and `sha`.
+   pick a commit and record its full 40-character SHA (`git -C <pc> rev-parse HEAD`) in the developer guide's CLI
+   quickstart ([docs/DEVELOPMENT.md](../../docs/DEVELOPMENT.md)). Every line of the file uses that one `repo_url` and `sha`.
 2. **Write from the code, before any CHA output** (05 sections 3.2 and 3.7): in VS Code with CHA disabled, one information
    need per question, at most 2 sentences and 2,000 characters, code or configuration only (not README-only), no question
    answerable from a file name alone, neutral wording, no personal data. At most 7 of the 14 locate and trace questions may
