@@ -386,7 +386,8 @@ describe('cha risk (CHA-24; FR-13, FR-17, FR-32; TC-21, TC-26, TC-68, TC-70)', (
       d.close();
     }
     expect(r.files.filter((f) => f.main_author).every((f) => typeof f.main_author_inactive === 'boolean')).toBe(true);
-    expect(r.files.every((f) => f.hotspot_rank === 'not computed')).toBe(true); // unbuilt metric (CHA-37, M4)
+    expect(r.files.map((f) => [f.path, f.hotspot_rank])).toEqual([['README.md', 1], ['src/owner/OwnerDefaults.java', 4], ['src/owner/OwnerMapper.java', 3], // CHA-37, TC-24 (b)
+      ['src/owner/OwnerService.java', 2], ['src/owner/OwnerValidator.java', 1], ['src/vet/VetRepository.java', 2], ['src/vet/VetSchedule.java', 1]]);
     expect(r.excluded_identities).toEqual(['dependabot[bot]']); // TC-18
   });
 
@@ -407,7 +408,7 @@ describe('cha risk (CHA-24; FR-13, FR-17, FR-32; TC-21, TC-26, TC-68, TC-70)', (
     expect(await risk([])).toBe(0);
     expect(out).toContain('# Knowledge risk');
     expect(out).toContain('| owner | 4 | 3 (75%) | 0 | 1 (25%) | inconclusive |');
-    expect(out).toContain('| src/vet/VetRepository.java | vet | 1 | Asha Rao | 2026-01-11 | yes | no | not computed |');
+    expect(out).toContain('| src/vet/VetRepository.java | vet | 1 | Asha Rao | 2026-01-11 | yes | no | 2 |');
     expect(out).toContain('Excluded identities (bots): dependabot\\[bot\\]');
     expect([gitCalls(), fetches, err]).toEqual([0, 0, '']);
   });

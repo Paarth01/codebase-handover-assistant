@@ -48,6 +48,8 @@ describe('Knowledge Risk tree in the history workspace (CHA-77; FR-43, SEC-12)',
     assert.deepEqual(owner.children!.map((f) => f.data), cli.files);
     assert.equal(owner.description, '75% islands (3 of 4) · truck factor inconclusive');
     assert.deepEqual(owner.children!.map((f) => f.description!.split(' · ')[0]), ['no clear author', 'island', 'island', 'island']);
+    // CHA-37 (TC-24 b, 06 3.2): OwnerDefaults, OwnerMapper, OwnerService, OwnerValidator by path rank 4, 3, 2, 1.
+    assert.deepEqual(owner.children!.map((f) => f.description!.split(' · ').at(-1)), ['hotspot 4', 'hotspot 3', 'hotspot 2', 'hotspot 1']);
     assert.equal(tree[0]!.description, `truck factor inconclusive · commit ${exp.heads.history.slice(0, 7)}`);
     const warnings = tree[1]!.children!.map((w) => w.label);
     assert.equal(warnings.length, 2);

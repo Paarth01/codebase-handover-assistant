@@ -186,8 +186,8 @@ export function renderPack(p: PackContent): string {
 
 /**
  * FR-28 (04 section 3.12.3, Week 5 templates): a file's one risk question, the first kind that matches, or none. Plain text (each
- * output escapes it); the name is contact information only (SEC-12) and never reaches a model. Hotspots need CHA-37's rank: while
- * it is 'not computed' no hotspot question is made, and rule 5 applies unchanged once it is a number.
+ * output escapes it); the name is contact information only (SEC-12) and never reaches a model. Rule 5 (DD-05) reads CHA-37's
+ * rank, which every kept file has, source or not (DL-38).
  */
 export function riskQuestion(f: FileRisk, module: string): Omit<NewQuestion, 'repo_id'> | undefined {
   const q = (risk_kind: RiskKind, priority: number, question: string) =>
@@ -201,10 +201,22 @@ export function riskQuestion(f: FileRisk, module: string): Omit<NewQuestion, 're
   if (f.knowledge_island && main) {
     return q('island', 4, `${f.path} is known mainly by ${main.display_name}. What are its known pitfalls, and who else can review changes?`);
   }
-  if (typeof f.hotspot_rank === 'number' && f.hotspot_rank <= 5 && f.revisions >= 10) {
+  if (f.hotspot_rank <= 5 && f.revisions >= 10) {
     return q('hotspot', 5, `${f.path} is one of the most-changed files in ${module} (${f.revisions} revisions). Why does it change so often, and what usually breaks?`);
   }
   return undefined;
+}
+
+/**
+ * 04 section 3.12.3's order for one module's pack (CHA-37): priority, then a risk question's hotspot rank in that snapshot's report,
+ * then store order (path, creation). Refusals and paths the report lacks (an older snapshot's question) come after the ranked ones
+ * of their priority. Only a pack has a report: the file-wide lists (`cha pack --questions`, the Open Questions tree) pick no
+ * snapshot (G6) and keep store order.
+ */
+function byHotspot(questions: QuestionView[], report: RiskReport): QuestionView[] {
+  const ranks = new Map(report.files.map((f) => [f.path, f.hotspot_rank]));
+  const rank = (q: QuestionView) => (q.source === 'risk' ? ranks.get(q.files[0]!) : undefined) ?? Number.MAX_SAFE_INTEGER;
+  return questions.sort((a, b) => a.priority - b.priority || rank(a) - rank(b)); // stable, so equal keys keep store order
 }
 
 /**
@@ -299,7 +311,8 @@ export async function generate(db: Database, snapshot: RepoRow, module: string, 
     const created = insertQuestions(db, candidates, now);
     const version = nextPackVersion(db, module);
     const counts = storeCounts(db, module)[0] ?? { module, open: 0, answered: 0, escalated: 0, dropped: 0 };
-    const markdown = renderPack({ sha: snapshot.sha, at: now, version, module, summary, report, counts, questions: storeQuestions(db, module).map(questionView) });
+    const markdown = renderPack({ sha: snapshot.sha, at: now, version, module, summary, report, counts,
+      questions: byHotspot(storeQuestions(db, module).map(questionView), report) });
     const id = insertPack(db, { repo_id: snapshot.id, module, version, qa_id: summary.qa_id, markdown, created_at: now,
       claims: summary.refused ? [] : qaValidation(db, summary.qa_id).filter((c) => c.ok === true) }); // a refusal shows no claim (model_not_found logs ok ones)
     return { pack: getPack(db, id), created, counts, markdown };
