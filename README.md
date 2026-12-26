@@ -14,8 +14,8 @@ CHA is an educational capstone and research project. It is not a product.
 
 ## Status
 
-- **Built:** the CLI core, the VS Code extension, handover packs, the freshness recheck, churn hotspots and the evaluation tooling. They were built between 22 and 25 December 2026 and merged to `main` through 9 pull requests, ahead of the plan's January 2027 start. The `study-v1` tag marks the planned peer-study build: `main` after Week 4 (extension v1 and the study tools). Packs, the recheck, hotspots and the Week 6 evaluation tools were merged after it.
-- **Tested:** on generated fixture repositories, with recorded or scripted model replies and no API key. CI is green on `main` at `20e7d0c`. These tests check the pipeline, not the quality of answers.
+- **Built:** the CLI core, the VS Code extension, handover packs, the freshness recheck, churn hotspots and the evaluation tooling. They were built between 22 and 25 December 2026 and merged to `main` through 11 pull requests, ahead of the plan's January 2027 start. The `study-v1` tag marks the planned peer-study build: `main` after Week 4 (extension v1 and the study tools). Packs, the recheck, hotspots and the Week 6 evaluation tools were merged after it.
+- **Tested:** on generated fixture repositories, with recorded or scripted model replies and no API key. CI is green on `main` at `7079e35`. These tests check the pipeline, not the quality of answers.
 - **Not done yet:** no live run on a real repository with an API key, no development question set, no peer study. **No evaluation results exist.** Every target in the evaluation plan is a proposed target.
 
 ## The problem
